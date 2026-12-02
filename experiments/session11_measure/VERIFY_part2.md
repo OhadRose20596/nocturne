@@ -90,3 +90,13 @@ From `TM_p3_7b_r1`, both ranks receiving at once from the M5: the Air 5.285 GB i
 2. The Air has 22 GB of slices in `~/.nocturne/cache` (the 7B placements and the 1.5B model) and 14 GB of free disk. Delete the cache there only if the space is needed; the next 7B run then ships again.
 3. The M5 and gtx clocks are 100 ms or more from the NTP server. The run numbers do not depend on it. `scripts/17_timesync.sh --set` needs sudo.
 4. `llama-server` is not built on gtx. Only the llama.cpp cells need it.
+
+## 8. X32, the 32B run added by Ohad after the matrix
+
+- Asked through the parent session at about 22:45, after the records were pushed and after the keep-awake step had already been done. The Air and gtx still answered, so the runs were made; the operator started `caffeinate` again on both Macs.
+- Plan: `X32_pp3_q4km_32b.yaml` passes the planner at the default limits. Disk before the run: gtx 831 GB free, the Air 15 GB.
+- Deviation from the request: run 1 did not use `--cold-cache`. That option removes its folder when the run ends, so the warm run would have shipped again, and every run that ships this model hangs afterwards (section 3). Run 1 used the normal cache, which held nothing of this model.
+- `X32_cold_r1`: shipping completed in 499.5 s. The warm-up request then hung. After 3 minutes the link gtx to M5 was `CLOSED` on the M5 and `ESTABLISHED` on gtx, GPU load on gtx 1 percent. Ended with SIGTERM to the coordinator. This is the third run lost to the idle link bug (`TM_p3_7b_r1`, `PS_h2_7b_r1`).
+- `X32_warm_r1`: completed. `check_run.py` reports one failure, "no reference was compared". No 32B reference exists. Every other check passes.
+- Stop rule of the request: no decode step over 60 s (19 s), no added swap on the M5, no lost link in the warm run.
+- After the runs: no engine process on any host, no folder under `~/.nocturne/cache_cold`.

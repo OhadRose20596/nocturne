@@ -694,3 +694,64 @@ The numbers added before round 1: `P3_off` 4 to 6 tokens per second (5.76, holds
 
 `A5_*` (phase A check runs, 1.5B), `TM_p3_7b_r1` (hung, ended by hand) and `TM_p3_7b_r2` (layer timing), `PS_*` (cache fill runs; `PS_h2_7b_r1` failed with a lost link). All are described in `VERIFY_part2.md`.
 Link probe drift between rounds, as the work prompt asks: of 178 probes per round, 7 in round 2 and 4 in round 3 differ from round 1 by more than a factor of two (largest 5.4). `experiments/session11_measure/probe_drift.py` prints them.
+
+## Session 11, X32: one 32B run on three machines, shipping time and compute time (2026-12-02)
+
+Asked by Ohad after the matrix. Not part of E1 to E6. One run of each kind, so no mean and no change rule.
+
+- Model: Qwen2.5-32B-Instruct Q4_K_M (19.85 GB, sha256 2e5f6daea180dbc5). The file is on the M5 only, so the two workers get their slices over the Wi-Fi.
+- Placement `experiments/session11_measure/placements/X32_pp3_q4km_32b.yaml`: PP, m5 layers 0 to 25 and the embedding, gtx 26 to 43, air 44 to 63 and the head. Context 512.
+- Memory policy: the default on every host (M5 `iogpu.wired_limit_mb` 0, no sudo). Planner: m5 8.65 GB, gtx 5.70 GB of a 6.5 GB budget, air 7.12 GB.
+- Engine commit `8683de5`, engine hash `6c87d19856f07c15` on all three hosts. Coordinator on the M5.
+- Workload `experiments/session11_measure/workload_x32.json`: 2 prompts of 8 fixed tokens each, one warm-up prompt of 2 tokens. Flags: `--timeline --link-probe --warmup 1 --network wifi --ship-weights`.
+
+### Shipping (run `X32_cold_r1`)
+
+Both worker caches held 0 bytes of this model before the run (`cache_bytes` 0 in the record). Both ranks receive at once from the M5.
+
+| rank | bytes sent | seconds | MB/s | link probe of the same run, M5 to the rank (8 MiB) |
+|---|---|---|---|---|
+| gtx | 5.165 GB (1,356 chunks) | 499.5 | 10.3 | 19.8 MB/s |
+| air | 6.580 GB (1,714 chunks) | 243.5 | 27.0 | 29.9 MB/s |
+| both | 11.745 GB | 499.5 (the whole ship time) | 23.5 | |
+
+- Before sending, the M5 hashed the 458 slices of the two ranks in 17.3 s.
+- gtx received at about half its probe rate. It stayed near 10 MB/s also after the Air had finished. The cause was not measured.
+- The run then hung in its warm-up request and was ended by hand (`ABORTED.txt` in its folder). The link between gtx and the M5 had been idle for the 500 s of shipping and was dead: the finding of `VERIFY_part2.md` section 3. No token was produced, so this run has no compute numbers.
+
+### Compute (run `X32_warm_r1`, the same placement and workload, caches filled by the run above)
+
+| what | value |
+|---|---|
+| bytes sent | 0 to both ranks (0.09 s) |
+| setup, start to first counted request | 60.9 s: bring up and load 15.0 s (load per rank: m5 2.8 s, gtx 9.7 s, air 3.6 s), link probe 4.3 s, warm-up request 41.5 s |
+| prefill, first token of a prompt | 20.2 s for 46 prompt tokens and 20.0 s for 41 (462 ms per prompt token) |
+| decode step | 18.98 s (18.95 and 19.02 s in the two prompts, 14 steps) |
+| compute per decode step | m5 7.62 s (26 layers), gtx 2.04 s (18 layers), air 9.25 s (20 layers and the head) |
+| compute seconds per token, per device, over the window | m5 7.64, gtx 2.12, air 9.28; sum 19.04 |
+| device seconds per token | 57.4 |
+| tokens per second, prefill included | 0.052 (16 tokens in 305.9 s) |
+| partition of the inference window, percent | m5: compute 39.9, wait for a peer 59.9. gtx: compute 11.1, wait for a peer 85.8, idle 3.1. air: compute 48.6, wait for a peer 51.2. Transfer and wait for data in flight: under 0.3 on every device |
+| bytes per decode step | 20,544 |
+| memory | m5 footprint 10.76 GB (plan 8.65). air footprint 8.48 GB (plan 7.12). gtx peak allocated 5.50 GB, VRAM free 1.73 GB. M5 swap in use 6.6 GB before the run and 6.5 GB after it |
+| answers | "936" and "Paris", then filler up to 8 tokens |
+| checks | frames per step 3 of 3, prefill frames 6 of 6, partition exact, every link matched, clock bound 3.96 ms |
+
+What this says.
+
+- Shipping the two shards of a 20 GB model took 8 minutes 20 seconds over this Wi-Fi, once. The second run sent nothing.
+- A decode step takes 19 s, and nearly all of it is compute on the three devices in turn. The network is under 0.3 percent of the time.
+- A decode step of one token costs about as much as the prefill of 41 to 46 tokens. So the step time hardly depends on the number of tokens.
+- Per layer and step: m5 0.29 s, gtx 0.11 s, air 0.46 s. On the 7B bf16 model the same devices need 4.8, 3.0 and 6.5 ms per layer (`placements/README.md`). A 32B layer has about twice the parameters.
+- The engine keeps the Q4_K_M blocks in memory and expands a tensor each time it is used (`nocturne/engines/torch_tp/quant.py`). How much of the 19 s that is was not measured.
+- Against the earlier 32B row (`R5b_gguf_pp3_q8_32b_c512_m5raised_r1`, Q8_0, raised M5 limit, about 45 s per token with 9 to 10 GB of swap): this run needs no raised limit and adds no swap.
+
+Not measured.
+
+- A cold run that also computes. The cold run hung before its first token, so "first decode step of the cold run" does not exist.
+- `--cold-cache` was not used. That option removes its folder at the end of the run, and the warm run would then ship again. Run 1 used the normal cache, which was empty for this model.
+- Token correctness against a reference. No single machine run of 32B exists. Only the two answers above were read.
+- Repeats. One run of each kind.
+- Any overlap option, TP, or a second placement on 32B.
+
+The 32B slices are still in the worker caches: 4.9 GB on gtx, 6.6 GB on the Air (12 GB free there). They are removed only when Ohad says so.

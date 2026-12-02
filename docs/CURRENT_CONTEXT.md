@@ -6,6 +6,7 @@ Updated: 2026-11-02. This is a handoff note. It is not an ADR and not an experim
 
 1. 48 runs on the M5, the Air and gtx over the home Wi-Fi, three per config: 42 of the 7B model, 6 of the 1.5B model for the shipping question. Best PP (three stages, three requests in flight) gives 15.1 tokens per second, best TP 0.69, the M5 alone 8.0. Six interleaved stages lose to three. A warm run ships 0 bytes. Tables: `experiments/RESULTS.md`, last section. One page: `experiments/session11_measure/FOR_CHEN.md`.
 2. Open: a link that is idle for more than about 300 s can be dead afterwards and the engine does not notice (`experiments/session11_measure/VERIFY_part2.md` section 3). A cold 7B run needs a cache fill run first until the engine gets a keepalive. That fix is not made and needs approval.
+3. One 32B run (Q4_K_M, PP over the three machines, default memory limits): shipping 11.7 GB to the two workers took 500 s, once. A decode step takes 19 s, nearly all of it compute. `experiments/RESULTS.md`, section X32.
 
 ## What changed on 2026-12-02 (session 11, part 1, one measurement for every run)
 

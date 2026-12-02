@@ -1,0 +1,166 @@
+{
+ "ok": true,
+ "specs": [
+  {
+   "gid": 0,
+   "name": "s0/0",
+   "stage": 0,
+   "stage_name": "s0",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    0,
+    26
+   ],
+   "q0": 0,
+   "q1": 40,
+   "m0": 0,
+   "m1": 27648,
+   "kv0": 0,
+   "kv1": 8,
+   "embed_rows": [
+    0,
+    152064
+   ],
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 8099680256,
+    "kv": 54525952,
+    "workspace": 494485504,
+    "total": 8648691712,
+    "layer_bytes": 294682151,
+    "vocab_bytes": 437944320,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 8648691712
+   }
+  },
+  {
+   "gid": 1,
+   "name": "s1/0",
+   "stage": 1,
+   "stage_name": "s1",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "gtx",
+   "device": "cuda",
+   "port": 50070,
+   "layers": [
+    26,
+    44
+   ],
+   "q0": 0,
+   "q1": 40,
+   "m0": 0,
+   "m1": 27648,
+   "kv0": 0,
+   "kv1": 8,
+   "embed_rows": null,
+   "head_rows": null,
+   "final_norm": false,
+   "budget": 6500000000,
+   "planned": {
+    "weights": 5164535808,
+    "kv": 37748736,
+    "workspace": 494485504,
+    "total": 5696770048,
+    "layer_bytes": 286918656,
+    "vocab_bytes": 0,
+    "kv_heads_replicated": 0,
+    "mps_floor": 0,
+    "footprint": 5696770048
+   }
+  },
+  {
+   "gid": 2,
+   "name": "s2/0",
+   "stage": 2,
+   "stage_name": "s2",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "air",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    44,
+    64
+   ],
+   "q0": 0,
+   "q1": 40,
+   "m0": 0,
+   "m1": 27648,
+   "kv0": 0,
+   "kv1": 8,
+   "embed_rows": null,
+   "head_rows": [
+    0,
+    152064
+   ],
+   "final_norm": true,
+   "budget": null,
+   "planned": {
+    "weights": 6578903040,
+    "kv": 41943040,
+    "workspace": 495397888,
+    "total": 7116243968,
+    "layer_bytes": 297011200,
+    "vocab_bytes": 638668800,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 7116243968
+   }
+  }
+ ],
+ "frames_predicted": {
+  "token": 0,
+  "embed": 0,
+  "layers": 0,
+  "hops": 2,
+  "head": 1,
+  "total": 3
+ },
+ "model_dir": "/Users/orosentswaig/models/Qwen2.5-32B-Instruct-Q4_K_M.gguf",
+ "reduce_dtype": "float32",
+ "table": "| rank | host | device | layers | heads | KV heads | MLP rows | vocab rows | weights MB | KV MB | workspace MB | total MB | budget MB |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| s0/0 | m5 | mps | 0-26 | 0-40 (40) | 0-8 | 0-27648 (27648) | 0-152064 E | 8099.7 | 54.5 | 494.5 | 8648.7 | - |\n| s1/0 | gtx | cuda | 26-44 | 0-40 (40) | 0-8 | 0-27648 (27648) | - | 5164.5 | 37.7 | 494.5 | 5696.8 | 6500 |\n| s2/0 | air | mps | 44-64 | 0-40 (40) | 0-8 | 0-27648 (27648) | 0-152064 H | 6578.9 | 41.9 | 495.4 | 7116.2 | - |\n\nFrames per decode step: 3 (token 0, embedding 0, layers 0, hops 2, head 1); bytes per step about 0.021 MB.",
+ "planner_host": "MMF4FWRG4R",
+ "hosts": {
+  "m5": {
+   "ranks": [
+    "s0/0"
+   ],
+   "planned": 8648691712,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 8858406912,
+   "budget": null,
+   "unchecked": false
+  },
+  "gtx": {
+   "ranks": [
+    "s1/0"
+   ],
+   "planned": 5696770048,
+   "processes": 1,
+   "process_overhead": 157286400,
+   "total": 5854056448,
+   "budget": null,
+   "unchecked": false
+  },
+  "air": {
+   "ranks": [
+    "s2/0"
+   ],
+   "planned": 7116243968,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 7325959168,
+   "budget": null,
+   "unchecked": false
+  }
+ }
+}
