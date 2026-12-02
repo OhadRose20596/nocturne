@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run timeline</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface: #fcfcfb; --panel: #f4f3f0; --text: #0b0b0b; --text2: #52514e; --grid: #e2e1dc;
+  --compute: #6b6a66; --copy: #c4c3bc; --other: #e6e5e0;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948; --s9: #8a8983;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #1a1a19; --panel: #232322; --text: #f0efec; --text2: #c3c2b7; --grid: #363531;
+    --compute: #a8a79f; --copy: #5c5b55; --other: #3a3935;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767; --s9: #7d7c76;
+  }
+}
+body { background: var(--surface); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; margin: 0; padding: 24px 16px 48px; }
+main { max-width: 1160px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 2px; }
+h2 { font-size: 15px; margin: 34px 0 4px; }
+p.sub, p.note { color: var(--text2); margin: 0 0 10px; max-width: 80ch; }
+svg { display: block; width: 100%; height: auto; }
+svg text { fill: var(--text2); font-size: 11px; }
+svg text.lab { fill: var(--text); font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 8px 0 6px; color: var(--text2); font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { display: inline-block; width: 14px; height: 12px; border-radius: 2px; }
+.sw.wait { height: 6px; opacity: .5; align-self: flex-end; margin-bottom: 3px; }
+.zoom { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.zoom button { font: inherit; font-size: 12px; color: var(--text); background: var(--panel); border: 1px solid var(--grid); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+.zoom button[aria-pressed="true"] { border-color: var(--text2); font-weight: 600; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 12.5px; margin: 6px 0; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 12px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text2); font-weight: 600; }
+th:first-child, td:first-child, td.l, th.l { text-align: left; }
+tr.total td { font-weight: 600; border-top: 1px solid var(--text2); }
+#tip { position: fixed; pointer-events: none; background: var(--panel); color: var(--text); border: 1px solid var(--grid); border-radius: 6px; padding: 6px 9px; font-size: 12px; display: none; max-width: 300px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Run timeline</h1>
+<p class="sub" id="sub"></p>
+
+<h2>Time per decode step, by rank</h2>
+<p class="note" id="bars-note"></p>
+<div class="legend" id="legend1"></div>
+<div id="bars"></div>
+<div class="scroll"><table id="bars-table"></table></div>
+
+<h2>Busy share and overlap share</h2>
+<p class="note" id="ov-note"></p>
+<div class="legend" id="legend3"></div>
+<div id="ov"></div>
+<div class="scroll"><table id="ov-table"></table></div>
+
+<h2 id="tl-title">Timeline</h2>
+<p class="note" id="tl-note">Each rank has a compute row and a communication row. The compute row is device time, closed by a device sync. The communication row shows sends, waits and copies between the device and the host. The row "in flight" shows every frame from the start of its send until the receiver has read it: the upper half is a frame this rank sent, the lower half one addressed to it. A color is the other rank. All times are on the coordinator clock.</p>
+<div class="legend" id="legend2"></div>
+<div class="zoom" id="zoom"></div>
+<div id="tl"></div>
+
+<h2>Bytes per link</h2>
+<p class="note">Bytes on the wire, frame headers included, counted by the sender. Decode steps only, then the whole run with prefill.</p>
+<div class="scroll"><table id="links"></table></div>
+
+<h2>Clock alignment</h2>
+<p class="note">Each rank's clock minus the coordinator's clock, from 16 round trips on the control link at the start and at the end of the run. The error is at most half the round trip. The table shows the wall clocks. Events are aligned with the same measurement of the monotonic clocks. The last column compares with the NTP measurement of the two hosts before the run.</p>
+<div class="scroll"><table id="clock"></table></div>
+
+<h2>Samplers per host</h2>
+<div class="scroll"><table id="hosts"></table></div>
+</main>
+<div id="tip"></div>
+<script>
+const D = {"info":{"run_id":"P6_s3_r2","model":"qwen2.5-7b-bf16","placement":"experiments/session11_measure/placements/P6_7b_bf16_pp6_interleaved.yaml","date":"2026-12-02T20:58:17+0200"},"ranks":[{"name":"a0/0","host":"m5","device":"mps","aligned":true},{"name":"b0/0","host":"gtx","device":"cuda","aligned":true},{"name":"c0/0","host":"air","device":"mps","aligned":true},{"name":"a1/0","host":"m5","device":"mps","aligned":true},{"name":"b1/0","host":"gtx","device":"cuda","aligned":true},{"name":"c1/0","host":"air","device":"mps","aligned":true}],"kinds":["compute","host_copy","send","recv_wait","allreduce_wait","other","tx_wait","tx_send"],"window":{"first_step":60,"last_step":66,"ms":560.648667,"req":10,"step_starts_ms":[0.0,114.136875,146.063042,182.246209,302.366417,336.284625,372.320459]},"spans":[[0,0,-1,0.1194,29.196,0,60,10,1],[0,1,-1,29.196,29.5922,0,60,10,1],[0,2,1,29.5922,29.7514,7192,60,10,1],[0,3,5,29.7514,114.1369,16,58,12,2],[0,0,-1,114.2469,138.7154,0,61,12,2],[0,1,-1,138.7154,139.1723,0,61,12,2],[0,2,1,139.1723,139.3205,7192,61,12,2],[0,3,5,139.3205,146.063,16,59,11,0],[0,0,-1,146.1678,170.9593,0,62,11,0],[0,1,-1,170.9593,171.4026,0,62,11,0],[0,2,1,171.4026,171.5498,7192,62,11,0],[0,3,5,171.5498,182.2462,16,60,10,1],[0,0,-1,182.3478,214.2148,0,63,10,1],[0,1,-1,214.2148,214.5263,0,63,10,1],[0,2,1,214.5263,214.6045,7192,63,10,1],[0,3,5,214.6045,302.3664,16,61,12,2],[0,0,-1,302.4911,326.8827,0,64,12,2],[0,1,-1,326.8827,327.3615,0,64,12,2],[0,2,1,327.3615,327.5327,7192,64,12,2],[0,3,5,327.5327,336.2846,16,62,11,0],[0,0,-1,336.4278,362.8487,0,65,11,0],[0,1,-1,362.8487,363.2273,0,65,11,0],[0,2,1,363.2273,363.3463,7192,65,11,0],[0,3,5,363.3463,372.3205,16,63,10,1],[0,0,-1,372.4532,406.6305,0,66,10,1],[0,1,-1,406.6305,406.9225,0,66,10,1],[0,2,1,406.9225,407.0665,7192,66,10,1],[0,3,5,407.0665,492.4786,16,64,12,2],[0,0,-1,492.5599,515.4497,0,67,12,2],[0,1,-1,515.4497,515.9112,0,67,12,2],[0,2,1,515.9112,516.0663,7192,67,12,2],[0,3,5,516.0663,524.5189,16,65,11,0],[0,0,-1,524.6737,550.2931,0,68,11,0],[0,1,-1,550.2931,550.7674,0,68,11,0],[0,2,1,550.7674,550.9264,7192,68,11,0],[0,3,5,550.9264,560.6487,16,66,10,1],[1,0,-1,0.0,8.3752,0,59,11,0],[1,1,-1,8.3752,8.6191,0,59,11,0],[1,2,2,8.6191,8.6898,7192,59,11,0],[1,3,0,8.6898,33.6033,7192,60,10,1],[1,1,-1,33.6033,33.9335,0,60,10,1],[1,0,-1,33.9335,58.6306,0,60,10,1],[1,1,-1,58.6306,58.8404,0,60,10,1],[1,2,2,58.8404,58.9163,7192,60,10,1],[1,3,0,58.9163,141.8735,7192,61,12,2],[1,1,-1,141.8735,142.286,0,61,12,2],[1,0,-1,142.286,160.9487,0,61,12,2],[1,1,-1,160.9487,161.2096,0,61,12,2],[1,2,2,161.2096,161.2695,7192,61,12,2],[1,3,0,161.2695,173.7027,7192,62,11,0],[1,1,-1,173.7027,174.1297,0,62,11,0],[1,0,-1,174.1297,193.0147,0,62,11,0],[1,1,-1,193.0147,193.2502,0,62,11,0],[1,2,2,193.2502,193.3464,7192,62,11,0],[1,3,0,193.3464,217.5697,7192,63,10,1],[1,1,-1,217.5697,218.007,0,63,10,1],[1,0,-1,218.007,248.4867,0,63,10,1],[1,1,-1,248.4867,248.8091,0,63,10,1],[1,2,2,248.8091,248.873,7192,63,10,1],[1,3,0,248.873,330.2812,7192,64,12,2],[1,1,-1,330.2812,330.6443,0,64,12,2],[1,0,-1,330.6443,350.606,0,64,12,2],[1,1,-1,350.606,350.828,0,64,12,2],[1,2,2,350.828,350.9037,7192,64,12,2],[1,3,0,350.9037,367.0114,7192,65,11,0],[1,1,-1,367.0114,367.4478,0,65,11,0],[1,0,-1,367.4478,385.8506,0,65,11,0],[1,1,-1,385.8506,386.1196,0,65,11,0],[1,2,2,386.1196,386.1902,7192,65,11,0],[1,3,0,386.1902,413.4204,7192,66,10,1],[1,1,-1,413.4204,413.7529,0,66,10,1],[1,0,-1,413.7529,437.467,0,66,10,1],[1,1,-1,437.467,437.7565,0,66,10,1],[1,2,2,437.7565,437.8275,7192,66,10,1],[1,3,0,437.8275,518.0669,7192,67,12,2],[1,1,-1,518.0669,518.4918,0,67,12,2],[1,0,-1,518.4918,538.5306,0,67,12,2],[1,1,-1,538.5306,538.6596,0,67,12,2],[1,2,2,538.6596,538.7148,7192,67,12,2],[1,3,0,538.7148,554.1792,7192,68,11,0],[1,1,-1,554.1792,554.8368,0,68,11,0],[1,0,-1,554.8368,560.6487,0,68,11,0],[2,0,-1,0.0,12.5419,0,58,12,2],[2,1,-1,12.5419,12.9897,0,58,12,2],[2,2,3,12.9897,13.1209,7192,58,12,2],[2,3,1,13.1209,13.3751,7192,59,11,0],[2,1,-1,13.3751,13.8352,0,59,11,0],[2,0,-1,13.8352,32.0994,0,59,11,0],[2,1,-1,32.0994,32.5409,0,59,11,0],[2,2,3,32.5409,32.659,7192,59,11,0],[2,3,1,32.659,63.5724,7192,60,10,1],[2,1,-1,63.5724,64.6131,0,60,10,1],[2,0,-1,64.6131,83.3031,0,60,10,1],[2,1,-1,83.3031,83.8986,0,60,10,1],[2,2,3,83.8986,84.0529,7192,60,10,1],[2,3,1,84.0529,165.6558,7192,61,12,2],[2,1,-1,165.6558,166.7307,0,61,12,2],[2,0,-1,166.7307,189.4553,0,61,12,2],[2,1,-1,189.4553,189.8692,0,61,12,2],[2,2,3,189.8692,190.0089,7192,61,12,2],[2,3,1,190.0089,197.6431,7192,62,11,0],[2,1,-1,197.6431,198.5606,0,62,11,0],[2,0,-1,198.5606,216.8643,0,62,11,0],[2,1,-1,216.8643,217.2937,0,62,11,0],[2,2,3,217.2937,217.4116,7192,62,11,0],[2,3,1,217.4116,252.6663,7192,63,10,1],[2,1,-1,252.6663,253.833,0,63,10,1],[2,0,-1,253.833,273.2933,0,63,10,1],[2,1,-1,273.2933,273.9209,0,63,10,1],[2,2,3,273.9209,274.1127,7192,63,10,1],[2,3,1,274.1127,355.8237,7192,64,12,2],[2,1,-1,355.8237,356.5289,0,64,12,2],[2,0,-1,356.5289,379.8356,0,64,12,2],[2,1,-1,379.8356,380.2883,0,64,12,2],[2,2,3,380.2883,380.4274,7192,64,12,2],[2,3,1,380.4274,392.0635,7192,65,11,0],[2,1,-1,392.0635,393.0509,0,65,11,0],[2,0,-1,393.0509,411.2123,0,65,11,0],[2,1,-1,411.2123,411.6444,0,65,11,0],[2,2,3,411.6444,411.763,7192,65,11,0],[2,3,1,411.763,441.9228,7192,66,10,1],[2,1,-1,441.9228,442.929,0,66,10,1],[2,0,-1,442.929,461.4311,0,66,10,1],[2,1,-1,461.4311,461.8999,0,66,10,1],[2,2,3,461.8999,462.046,7192,66,10,1],[2,3,1,462.046,543.9749,7192,67,12,2],[2,1,-1,543.9749,544.7021,0,67,12,2],[2,0,-1,544.7021,560.6487,0,67,12,2],[3,3,2,0.0,17.4638,7192,58,12,2],[3,1,-1,17.4638,17.9543,0,58,12,2],[3,0,-1,17.9543,43.8784,0,58,12,2],[3,1,-1,43.8784,44.2793,0,58,12,2],[3,2,4,44.2793,44.3873,7192,58,12,2],[3,3,2,44.3873,44.4926,7192,59,11,0],[3,1,-1,44.4926,44.8883,0,59,11,0],[3,0,-1,44.8883,69.2756,0,59,11,0],[3,1,-1,69.2756,69.6805,0,59,11,0],[3,2,4,69.6805,69.811,7192,59,11,0],[3,3,2,69.811,89.5208,7192,60,10,1],[3,1,-1,89.5208,90.4546,0,60,10,1],[3,0,-1,90.4546,115.3646,0,60,10,1],[3,1,-1,115.3646,115.7226,0,60,10,1],[3,2,4,115.7226,115.8606,7192,60,10,1],[3,3,2,115.8606,196.0778,7192,61,12,2],[3,1,-1,196.0778,196.4641,0,61,12,2],[3,0,-1,196.4641,225.292,0,61,12,2],[3,1,-1,225.292,225.5861,0,61,12,2],[3,2,4,225.5861,225.6684,7192,61,12,2],[3,3,2,225.6684,225.7302,7192,62,11,0],[3,1,-1,225.7302,225.9746,0,62,11,0],[3,0,-1,225.9746,248.4295,0,62,11,0],[3,1,-1,248.4295,248.8766,0,62,11,0],[3,2,4,248.8766,249.0098,7192,62,11,0],[3,3,2,249.0098,279.7822,7192,63,10,1],[3,1,-1,279.7822,280.8843,0,63,10,1],[3,0,-1,280.8843,305.4421,0,63,10,1],[3,1,-1,305.4421,305.7637,0,63,10,1],[3,2,4,305.7637,305.867,7192,63,10,1],[3,3,2,305.867,385.9007,7192,64,12,2],[3,1,-1,385.9007,386.5896,0,64,12,2],[3,0,-1,386.5896,417.6715,0,64,12,2],[3,1,-1,417.6715,418.1525,0,64,12,2],[3,2,4,418.1525,418.3049,7192,64,12,2],[3,3,2,418.3049,418.4274,7192,65,11,0],[3,1,-1,418.4274,418.8782,0,65,11,0],[3,0,-1,418.8782,442.1792,0,65,11,0],[3,1,-1,442.1792,442.712,0,65,11,0],[3,2,4,442.712,442.8815,7192,65,11,0],[3,3,2,442.8815,466.2521,7192,66,10,1],[3,1,-1,466.2521,467.6869,0,66,10,1],[3,0,-1,467.6869,493.1497,0,66,10,1],[3,1,-1,493.1497,493.4796,0,66,10,1],[3,2,4,493.4796,493.5926,7192,66,10,1],[3,3,2,493.5926,560.6487,7192,67,12,2],[4,3,3,0.0,47.0569,7192,58,12,2],[4,1,-1,47.0569,47.3702,0,58,12,2],[4,0,-1,47.3702,70.8236,0,58,12,2],[4,1,-1,70.8236,71.1231,0,58,12,2],[4,2,5,71.1231,71.2059,7192,58,12,2],[4,3,3,71.2059,73.2412,7192,59,11,0],[4,1,-1,73.2412,73.4787,0,59,11,0],[4,0,-1,73.4787,91.839,0,59,11,0],[4,1,-1,91.839,92.103,0,59,11,0],[4,2,5,92.103,92.1712,7192,59,11,0],[4,3,3,92.1712,119.2004,7192,60,10,1],[4,1,-1,119.2004,119.586,0,60,10,1],[4,0,-1,119.586,137.8213,0,60,10,1],[4,1,-1,137.8213,138.0775,0,60,10,1],[4,2,5,138.0775,138.1366,7192,60,10,1],[4,3,3,138.1366,231.0432,7192,61,12,2],[4,1,-1,231.0432,231.5587,0,61,12,2],[4,0,-1,231.5587,258.8137,0,61,12,2],[4,1,-1,258.8137,259.1086,0,61,12,2],[4,2,5,259.1086,259.1679,7192,61,12,2],[4,3,3,259.1679,259.2458,7192,62,11,0],[4,1,-1,259.2458,259.534,0,62,11,0],[4,0,-1,259.534,277.9184,0,62,11,0],[4,1,-1,277.9184,278.1755,0,62,11,0],[4,2,5,278.1755,278.2368,7192,62,11,0],[4,3,3,278.2368,310.2531,7192,63,10,1],[4,1,-1,310.2531,310.7128,0,63,10,1],[4,0,-1,310.7128,329.0989,0,63,10,1],[4,1,-1,329.0989,329.467,0,63,10,1],[4,2,5,329.467,329.5847,7192,63,10,1],[4,3,3,329.5847,427.4506,7192,64,12,2],[4,1,-1,427.4506,427.812,0,64,12,2],[4,0,-1,427.812,450.5723,0,64,12,2],[4,1,-1,450.5723,450.8819,0,64,12,2],[4,2,5,450.8819,450.9484,7192,64,12,2],[4,3,3,450.9484,451.0321,7192,65,11,0],[4,1,-1,451.0321,451.2428,0,65,11,0],[4,0,-1,451.2428,469.4915,0,65,11,0],[4,1,-1,469.4915,469.6875,0,65,11,0],[4,2,5,469.6875,469.7454,7192,65,11,0],[4,3,3,469.7454,495.4611,7192,66,10,1],[4,1,-1,495.4611,495.8389,0,66,10,1],[4,0,-1,495.8389,514.0142,0,66,10,1],[4,1,-1,514.0142,514.2502,0,66,10,1],[4,2,5,514.2502,514.3061,7192,66,10,1],[4,3,3,514.3061,560.6487,7192,67,12,2],[5,3,4,0.0,75.6785,7192,58,12,2],[5,1,-1,75.6785,76.391,0,58,12,2],[5,0,-1,76.391,110.3056,0,58,12,2],[5,2,0,110.3056,110.4156,16,58,12,2],[5,3,4,110.4156,110.508,7192,59,11,0],[5,1,-1,110.508,110.9231,0,59,11,0],[5,0,-1,110.9231,141.9961,0,59,11,0],[5,2,0,141.9961,142.1226,16,59,11,0],[5,3,4,142.1226,143.7687,7192,60,10,1],[5,1,-1,143.7687,144.6226,0,60,10,1],[5,0,-1,144.6226,178.2603,0,60,10,1],[5,2,0,178.2603,178.4114,16,60,10,1],[5,3,4,178.4114,263.9882,7192,61,12,2],[5,1,-1,263.9882,264.8121,0,61,12,2],[5,0,-1,264.8121,299.8169,0,61,12,2],[5,2,0,299.8169,299.9365,16,61,12,2],[5,3,4,299.9365,300.0321,7192,62,11,0],[5,1,-1,300.0321,300.4587,0,62,11,0],[5,0,-1,300.4587,331.799,0,62,11,0],[5,2,0,331.799,331.9171,16,62,11,0],[5,3,4,331.9171,334.0148,7192,63,10,1],[5,1,-1,334.0148,334.8839,0,63,10,1],[5,0,-1,334.8839,369.4359,0,63,10,1],[5,2,0,369.4359,369.5535,16,63,10,1],[5,3,4,369.5535,456.367,7192,64,12,2],[5,1,-1,456.367,456.9731,0,64,12,2],[5,0,-1,456.9731,488.8852,0,64,12,2],[5,2,0,488.8852,488.996,16,64,12,2],[5,3,4,488.996,489.0859,7192,65,11,0],[5,1,-1,489.0859,489.4975,0,65,11,0],[5,0,-1,489.4975,520.5977,0,65,11,0],[5,2,0,520.5977,520.7179,16,65,11,0],[5,3,4,520.7179,520.8148,7192,66,10,1],[5,1,-1,520.8148,521.2252,0,66,10,1],[5,0,-1,521.2252,557.6188,0,66,10,1],[5,2,0,557.6188,557.7649,16,66,10,1],[5,3,4,557.7649,560.6487,7192,67,12,2]],"flights":[[0,1,29.5922,33.6033,7192,10,1],[0,1,139.1723,141.8735,7192,12,2],[0,1,171.4026,173.7027,7192,11,0],[0,1,214.5263,217.5697,7192,10,1],[0,1,327.3615,330.2812,7192,12,2],[0,1,363.2273,367.0114,7192,11,0],[0,1,406.9225,413.4204,7192,10,1],[0,1,515.9112,518.0669,7192,12,2],[0,1,550.7674,554.1792,7192,11,0],[3,4,44.2793,47.0569,7192,12,2],[3,4,69.6805,73.2412,7192,11,0],[3,4,115.7226,119.2004,7192,10,1],[3,4,225.5861,231.0432,7192,12,2],[3,4,248.8766,259.2458,7192,11,0],[3,4,305.7637,310.2531,7192,10,1],[3,4,418.1525,427.4506,7192,12,2],[3,4,442.712,451.0321,7192,11,0],[3,4,493.4796,495.4611,7192,10,1],[1,2,8.6191,13.3751,7192,11,0],[1,2,58.8404,63.5724,7192,10,1],[1,2,161.2096,165.6558,7192,12,2],[1,2,193.2502,197.6431,7192,11,0],[1,2,248.8091,252.6663,7192,10,1],[1,2,350.828,355.8237,7192,12,2],[1,2,386.1196,392.0635,7192,11,0],[1,2,437.7565,441.9228,7192,10,1],[1,2,538.6596,543.9749,7192,12,2],[4,5,71.1231,75.6785,7192,12,2],[4,5,92.103,110.508,7192,11,0],[4,5,138.0775,143.7687,7192,10,1],[4,5,259.1086,263.9882,7192,12,2],[4,5,278.1755,300.0321,7192,11,0],[4,5,329.467,334.0148,7192,10,1],[4,5,450.8819,456.367,7192,12,2],[4,5,469.6875,489.0859,7192,11,0],[4,5,514.2502,520.8148,7192,10,1],[2,3,12.9897,17.4638,7192,12,2],[2,3,32.5409,44.4926,7192,11,0],[2,3,83.8986,89.5208,7192,10,1],[2,3,189.8692,196.0778,7192,12,2],[2,3,217.2937,225.7302,7192,11,0],[2,3,273.9209,279.7822,7192,10,1],[2,3,380.2883,385.9007,7192,12,2],[2,3,411.6444,418.4274,7192,11,0],[2,3,461.8999,466.2521,7192,10,1],[5,0,110.3056,114.1369,16,12,2],[5,0,141.9961,146.063,16,11,0],[5,0,178.2603,182.2462,16,10,1],[5,0,299.8169,302.3664,16,12,2],[5,0,331.799,336.2846,16,11,0],[5,0,369.4359,372.3205,16,10,1],[5,0,488.8852,492.4786,16,12,2],[5,0,520.5977,524.5189,16,11,0],[5,0,557.6188,560.6487,16,10,1]],"overlap":{"window_ms":27443.237042,"per_rank":{"a0/0":{"busy_share":0.3588967881203786,"overlap_share":0.021115901911029376,"overlap_out_share":0.015971298400556954,"overlap_in_share":0.0051446035104724215,"in_flight_share":0.14827734847149596,"compute_ms":9849.28963,"host":"m5","device":"mps"},"b0/0":{"busy_share":0.40050270187437753,"overlap_share":0.07688938884179901,"overlap_out_share":0.018960606595120486,"overlap_in_share":0.06037775779790971,"in_flight_share":0.19806342863020626,"compute_ms":10991.0905835,"host":"gtx","device":"cuda"},"c0/0":{"busy_share":0.3077278211823347,"overlap_share":0.0571911844404678,"overlap_out_share":0.014343088240559607,"overlap_in_share":0.04441215694634308,"in_flight_share":0.1932367140516827,"compute_ms":8445.047541125,"host":"air","device":"mps"},"a1/0":{"busy_share":0.34940956939180673,"overlap_share":0.061461821467383874,"overlap_out_share":0.017987065522082662,"overlap_in_share":0.045785251918879666,"in_flight_share":0.20542679983403833,"compute_ms":9588.9296375625,"host":"m5","device":"mps"},"b1/0":{"busy_share":0.3875893353741852,"overlap_share":0.07854783827800602,"overlap_out_share":0.016670973090740684,"overlap_in_share":0.06414677238351421,"in_flight_share":0.22469586384571813,"compute_ms":10636.706005625,"host":"gtx","device":"cuda"},"c1/0":{"busy_share":0.4517237821845725,"overlap_share":0.07001008194193989,"overlap_out_share":0.009294049303828478,"overlap_in_share":0.06163746864022369,"in_flight_share":0.160630187484936,"compute_ms":12396.762832,"host":"air","device":"mps"}},"per_device":{"m5 mps":{"busy_share":0.5365612235913325,"overlap_share":0.13853698639145398,"overlap_out_share":0.06296503839153407,"overlap_in_share":0.08128618143100176,"in_flight_share":0.3425678847301121,"compute_ms":14724.9768465625,"ranks":["a0/0","a1/0"]},"gtx cuda:0":{"busy_share":0.5725458453849878,"overlap_share":0.20909544713258466,"overlap_out_share":0.06875776810192522,"overlap_in_share":0.1517727592548774,"in_flight_share":0.3987674518134201,"compute_ms":15712.5113523125,"ranks":["b0/0","b1/0"]},"air mps":{"busy_share":0.569581525384654,"overlap_share":0.18549527674237912,"overlap_out_share":0.05733139559227585,"overlap_in_share":0.13891240242917333,"in_flight_share":0.3334477310838075,"compute_ms":15631.160815875,"ranks":["c0/0","c1/0"]}},"links":{"a0/0 -> b0/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":9.456878590234375},"a1/0 -> b1/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":10.949641368945311},"b0/0 -> c0/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":8.727243212890626},"b1/0 -> c1/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":10.78877825625},"c0/0 -> a1/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":8.631123390429687},"c1/0 -> a0/0":{"frames":320,"warmup_frames":8,"sent":328,"received":328,"bytes_match":true,"in_flight_ms_mean":3.95287396015625}},"unmatched_links":[],"async_send":false},"per_step":[{"compute":30.202625825242716,"host_copy":0.4157692653721683,"other":0.11610664077669904,"send":{"b0/0":0.12953775728155334},"wait":{"c1/0":45.93311855339805}},{"compute":30.694777232807443,"host_copy":0.7239335689724918,"other":0.0,"send":{"c0/0":0.07199892455501626},"wait":{"a0/0":50.332521674757295}},{"compute":25.41796563996764,"host_copy":1.4589712694174757,"other":0.0,"send":{"a1/0":0.14661376011326857},"wait":{"b0/0":53.978333087783156}},{"compute":29.47216904712783,"host_copy":1.1914090155744337,"other":0.0,"send":{"b1/0":0.12442221844660191},"wait":{"c0/0":49.73998463794497}},{"compute":29.534998265169904,"host_copy":0.7190358274676375,"other":0.0,"send":{"c1/0":0.07129070813106796},"wait":{"a1/0":47.662268739077675}},{"compute":37.60819825080906,"host_copy":0.8942958697411003,"other":0.0,"send":{"a0/0":0.12112084385113271},"wait":{"b1/0":38.54381851618125}}],"links":[{"from":"a0/0","to":"b0/0","bytes_per_step":7192.0,"bytes":2222328},{"from":"b0/0","to":"c0/0","bytes_per_step":7192.0,"bytes":2222328},{"from":"c0/0","to":"a1/0","bytes_per_step":7192.0,"bytes":2222328},{"from":"a1/0","to":"b1/0","bytes_per_step":7192.0,"bytes":2222328},{"from":"b1/0","to":"c1/0","bytes_per_step":7192.0,"bytes":2222328},{"from":"c1/0","to":"a0/0","bytes_per_step":16.0,"bytes":4944}],"decode_steps":309,"decode_bytes_per_step":35976.0,"decode_bytes_total":11116584,"all_bytes":{"a0/0 -> b0/0":6781440,"b0/0 -> c0/0":6781440,"c0/0 -> a1/0":6781440,"a1/0 -> b1/0":6781440,"b1/0 -> c1/0":6781440,"c1/0 -> a0/0":3350572},"clock":{"a0/0":{"start":{"offset_mono_ns":0,"offset_wall_ns":0,"rtt_ns":0,"rtt_median_ns":0,"rounds":0,"at_mono_ns":0,"at_wall_ns":0},"end":{"offset_mono_ns":0,"offset_wall_ns":0,"rtt_ns":0,"rtt_median_ns":0,"rounds":0,"at_mono_ns":0,"at_wall_ns":0},"drift":null,"host":"m5","os":{"os_predicted_ns":0,"gap_ns":0,"disagree":false,"same_host":true}},"b0/0":{"start":{"offset_mono_ns":-474774766417166,"offset_wall_ns":10459255,"rtt_ns":5460583,"rtt_median_ns":5991792,"rounds":16,"at_mono_ns":484647993488666,"at_wall_ns":1796237920355221291},"end":{"offset_mono_ns":-474774766072912,"offset_wall_ns":10713906,"rtt_ns":5803542,"rtt_median_ns":6057583,"rounds":16,"at_mono_ns":484681063388812,"at_wall_ns":1796237953425214771},"drift":{"drift_ns":344254,"span_s":33.069900146,"ppm":10.4098893096186,"wall_minus_mono_change_ns":-89603},"host":"gtx","os":{"os_predicted_ns":11951804,"gap_ns":-1237898,"disagree":false,"os_bound_ns":69213986}},"c0/0":{"start":{"offset_mono_ns":658662200428063,"offset_wall_ns":99735105,"rtt_ns":7939791,"rtt_median_ns":8031667,"rounds":16,"at_mono_ns":484648156385520,"at_wall_ns":1796237920518118895},"end":{"offset_mono_ns":658662200556771,"offset_wall_ns":99666479,"rtt_ns":7831042,"rtt_median_ns":8104708,"rounds":16,"at_mono_ns":484681224623354,"at_wall_ns":1796237953586450521},"drift":{"drift_ns":128708,"span_s":33.068237834,"ppm":3.8921940941063813,"wall_minus_mono_change_ns":-197334},"host":"air","os":{"os_predicted_ns":101742744,"gap_ns":-2076265,"disagree":true,"os_bound_ns":69309950}},"a1/0":{"start":{"offset_mono_ns":792,"offset_wall_ns":542,"rtt_ns":232916,"rtt_median_ns":274959,"rounds":16,"at_mono_ns":484648214937708,"at_wall_ns":1796237920576671458},"end":{"offset_mono_ns":-3875,"offset_wall_ns":-4125,"rtt_ns":174250,"rtt_median_ns":223500,"rounds":16,"at_mono_ns":484681338067833,"at_wall_ns":1796237953699895125},"drift":{"drift_ns":-4667,"span_s":33.123130125,"ppm":-0.14089851962624564,"wall_minus_mono_change_ns":0},"host":"m5","os":{"os_predicted_ns":0,"gap_ns":-4125,"disagree":false,"same_host":true}},"b1/0":{"start":{"offset_mono_ns":-474774765943283,"offset_wall_ns":10933695,"rtt_ns":5369166,"rtt_median_ns":6017833,"rounds":16,"at_mono_ns":484648217776083,"at_wall_ns":1796237920579509583},"end":{"offset_mono_ns":-474774765535058,"offset_wall_ns":11251692,"rtt_ns":5838166,"rtt_median_ns":6061667,"rounds":16,"at_mono_ns":484681441699958,"at_wall_ns":1796237953803527083},"drift":{"drift_ns":408225,"span_s":33.223923875,"ppm":12.287079681975102,"wall_minus_mono_change_ns":-90228},"host":"gtx","os":{"os_predicted_ns":11951804,"gap_ns":-700112,"disagree":false,"os_bound_ns":69213986}},"c1/0":{"start":{"offset_mono_ns":658662200179479,"offset_wall_ns":99485271,"rtt_ns":7303458,"rtt_median_ns":7975584,"rounds":16,"at_mono_ns":484648324933062,"at_wall_ns":1796237920686666729},"end":{"offset_mono_ns":658662200501417,"offset_wall_ns":99608667,"rtt_ns":7896667,"rtt_median_ns":8025375,"rounds":16,"at_mono_ns":484681584955249,"at_wall_ns":1796237953946783333},"drift":{"drift_ns":321938,"span_s":33.260022187,"ppm":9.679428299534704,"wall_minus_mono_change_ns":-198542},"host":"air","os":{"os_predicted_ns":101742744,"gap_ns":-2134077,"disagree":true,"os_bound_ns":69309950}}},"hosts":{"m5":{"ranks":{"a0/0":{"process_cpu_cores":0.10738814208178875,"samples":2302,"interval_ms_mean":20.02887032811821},"a1/0":{"process_cpu_cores":0.050882872211357136,"samples":2275,"interval_ms_mean":20.00132682519789}},"notes":[],"host_cpu_busy_fraction":0.0923482235939722,"net":{"en0":{"rx_bytes":73118720,"tx_bytes":76727296}}},"gtx":{"ranks":{"b0/0":{"process_cpu_cores":0.3312746752037343,"samples":2262,"interval_ms_mean":19.999678492868203},"b1/0":{"process_cpu_cores":0.30800534323724926,"samples":2264,"interval_ms_mean":19.999538267592797}},"notes":[],"host_cpu_busy_fraction":0.06544038560571581,"net":{"eth0":{"rx_bytes":66672394,"tx_bytes":64857475}},"gpu":{"0":{"util_mean_percent":35.0445434298441,"mem_used_max_mib":6657.0,"samples":449}},"gpu_util_mean_percent":35.0445434298441,"gpu_mem_used_max_mib":6657.0,"gpu_samples":449},"air":{"ranks":{"c0/0":{"process_cpu_cores":0.07319652502656641,"samples":2272,"interval_ms_mean":20.001354137219288},"c1/0":{"process_cpu_cores":0.046724821595146675,"samples":2272,"interval_ms_mean":20.00063656423382}},"notes":[],"host_cpu_busy_fraction":0.036600340048101414,"net":{"en0":{"rx_bytes":59002880,"tx_bytes":55353344}}}}};
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const col = i => i < 0 ? "var(--s9)" : `var(--s${Math.min(i, 8) + 1})`;
+const f = (x, d = 2) => x == null ? "n/a" : Number(x).toFixed(d);
+const bytes = b => b == null ? "n/a" : b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(1) + " kB" : Math.round(b) + " B";
+const tip = $("tip");
+function showTip(ev, html) { tip.innerHTML = html; tip.style.display = "block"; const w = tip.offsetWidth; tip.style.left = Math.min(ev.clientX + 14, innerWidth - w - 8) + "px"; tip.style.top = (ev.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+const R = D.ranks, names = R.map(r => r.name);
+const i = D.info || {};
+$("title").textContent = "Run timeline" + (i.run_id ? ": " + i.run_id : "");
+$("sub").textContent = [i.model && "model " + i.model, i.placement && "placement " + i.placement, i.date, R.length + " ranks", D.decode_steps + " decode steps recorded"].filter(Boolean).join(" · ");
+
+function legend(el, withShapes) {
+  let h = `<span><i class="sw" style="background:var(--compute)"></i>compute</span><span><i class="sw" style="background:var(--copy)"></i>copy between device and host</span>`;
+  R.forEach((r, k) => { h += `<span><i class="sw" style="background:${col(k)}"></i>send to ${esc(r.name)}</span><span><i class="sw wait" style="background:${col(k)}"></i>wait for ${esc(r.name)}</span>`; });
+  if (!withShapes) h += `<span><i class="sw" style="background:var(--other)"></i>other</span>`;
+  el.innerHTML = h;
+}
+
+// ---- stacked bars: mean ms per decode step ----
+(function () {
+  const segs = D.per_step.map((p, k) => {
+    const a = [["compute", "var(--compute)", 1, p.compute, null], ["copy between device and host", "var(--copy)", 1, p.host_copy, null]];
+    names.forEach((n, j) => { if (p.send[n]) a.push(["send to " + n, col(j), 1, p.send[n], n]); if (p.wait[n]) a.push(["wait for " + n, col(j), .5, p.wait[n], n]); });
+    if (p.other > 0) a.push(["other", "var(--other)", 1, p.other, null]);
+    return a;
+  });
+  const tot = segs.map(a => a.reduce((s, x) => s + x[3], 0)), max = Math.max(...tot, 1e-9);
+  const W = 1100, L = 190, Rm = 80, rowH = 26, gap = 12, H = R.length * (rowH + gap) + 34, pw = W - L - Rm;
+  const ticks = niceTicks(0, max, 6);
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mean time per decode step by rank">`;
+  ticks.forEach(t => { const x = L + t / max * pw; s += `<line x1="${x}" x2="${x}" y1="0" y2="${H - 30}" stroke="var(--grid)"/><text x="${x}" y="${H - 16}" text-anchor="middle">${f(t, t < 10 ? 1 : 0)}</text>`; });
+  s += `<text x="${L + pw / 2}" y="${H - 2}" text-anchor="middle">mean time per decode step (ms)</text>`;
+  R.forEach((r, k) => {
+    const y = k * (rowH + gap) + 2; let x = L;
+    s += `<rect x="6" y="${y + 7}" width="10" height="12" rx="2" fill="${col(k)}"/><text class="lab" x="22" y="${y + 12}">${esc(r.name)}</text><text x="22" y="${y + 25}">${esc(r.host)} · ${esc(r.device)}</text>`;
+    segs[k].forEach((g, j) => { const w = g[3] / max * pw; if (w > 0) s += `<rect data-b="${k},${j}" x="${x + 1}" y="${y}" width="${Math.max(w - 2, .5)}" height="${rowH}" rx="2" fill="${g[1]}" opacity="${g[2]}"/>`; x += w; });
+    s += `<text class="lab" x="${x + 6}" y="${y + 17}">${f(tot[k])} ms</text>`;
+  });
+  $("bars").innerHTML = s + "</svg>";
+  $("bars").addEventListener("mousemove", ev => { const b = ev.target.getAttribute && ev.target.getAttribute("data-b"); if (!b) return hideTip(); const [k, j] = b.split(",").map(Number), g = segs[k][j]; showTip(ev, `<b>${esc(R[k].name)}</b><br>${esc(g[0])}<br>${f(g[3], 3)} ms per step (${f(100 * g[3] / tot[k], 1)}%)`); });
+  $("bars").addEventListener("mouseleave", hideTip);
+  $("bars-note").textContent = `Mean over ${D.decode_steps} decode steps. A step of a rank starts when the frame that triggers it arrives, so the wait before it is part of the step.`;
+  let t = "<tr><th>rank</th><th>total ms</th><th>compute</th><th>copy</th><th>send</th><th>wait</th><th>other</th><th>compute share</th></tr>";
+  D.per_step.forEach((p, k) => { const sd = Object.values(p.send).reduce((a, b) => a + b, 0), wt = Object.values(p.wait).reduce((a, b) => a + b, 0); t += `<tr><td>${esc(R[k].name)} (${esc(R[k].host)})</td><td>${f(tot[k])}</td><td>${f(p.compute)}</td><td>${f(p.host_copy)}</td><td>${f(sd)}</td><td>${f(wt)}</td><td>${f(p.other)}</td><td>${f(100 * p.compute / (tot[k] || 1), 1)}%</td></tr>`; });
+  $("bars-table").innerHTML = t;
+  legend($("legend1"), false);
+})();
+
+function niceTicks(a, b, n) { const span = b - a || 1, raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = [1, 2, 5, 10].find(m => m * p >= raw) * p, out = []; for (let t = Math.ceil(a / m) * m; t <= b + 1e-9; t += m) out.push(Math.round(t / m) * m); return out; }
+
+// ---- busy and overlap share ----
+(function () {
+  const o = D.overlap;
+  if (!o) { $("ov").innerHTML = "<p class='note'>No request interval was recorded.</p>"; return; }
+  const pc = x => x == null ? "n/a" : f(100 * x, 1) + "%";
+  const known = !(o.unmatched_links && o.unmatched_links.length);
+  $("legend3").innerHTML = `<span><i class="sw" style="background:var(--text)"></i>computing while a frame of this rank is in flight</span><span><i class="sw" style="background:var(--compute)"></i>computing, nothing in flight</span><span><i class="sw" style="background:var(--other)"></i>not computing</span>`;
+  const W = 1100, L = 190, Rm = 190, rowH = 22, gap = 12, H = R.length * (rowH + gap) + 34, pw = W - L - Rm;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Busy share and overlap share by rank">`;
+  [0, 25, 50, 75, 100].forEach(t => { const x = L + t / 100 * pw; s += `<line x1="${x}" x2="${x}" y1="0" y2="${H - 30}" stroke="var(--grid)"/><text x="${x}" y="${H - 16}" text-anchor="middle">${t}%</text>`; });
+  s += `<text x="${L + pw / 2}" y="${H - 2}" text-anchor="middle">share of the time in which a request was in work</text>`;
+  R.forEach((r, k) => {
+    const v = o.per_rank[r.name] || { busy_share: 0, overlap_share: 0 }, y = k * (rowH + gap) + 2;
+    const a = (v.overlap_share || 0) * pw, b = (v.busy_share - (v.overlap_share || 0)) * pw;
+    s += `<rect x="6" y="${y + 5}" width="10" height="12" rx="2" fill="${col(k)}"/><text class="lab" x="22" y="${y + 10}">${esc(r.name)}</text><text x="22" y="${y + 23}">${esc(r.host)} · ${esc(r.device)}</text>`;
+    s += `<rect x="${L}" y="${y}" width="${pw}" height="${rowH}" rx="2" fill="var(--other)"/>`;
+    if (a > 0) s += `<rect data-o="${k},0" x="${L}" y="${y}" width="${Math.max(a - 1, .5)}" height="${rowH}" rx="2" fill="var(--text)"/>`;
+    if (b > 0) s += `<rect data-o="${k},1" x="${L + a + 1}" y="${y}" width="${Math.max(b - 1, .5)}" height="${rowH}" rx="2" fill="var(--compute)"/>`;
+    s += `<text class="lab" x="${L + pw + 8}" y="${y + 15}">busy ${pc(v.busy_share)} · overlap ${pc(v.overlap_share)}</text>`;
+  });
+  $("ov").innerHTML = s + "</svg>";
+  $("ov").addEventListener("mousemove", ev => { const d = ev.target.getAttribute && ev.target.getAttribute("data-o"); if (!d) return hideTip(); const [k, j] = d.split(",").map(Number), v = o.per_rank[R[k].name];
+    showTip(ev, `<b>${esc(R[k].name)}</b><br>${!known ? "computing: " + pc(v.busy_share) : j ? "computing, nothing in flight: " + pc(v.busy_share - v.overlap_share) : "computing with a frame in flight: " + pc(v.overlap_share)}<br>compute ${f(v.compute_ms, 1)} ms of ${f(o.window_ms, 1)} ms`); });
+  $("ov").addEventListener("mouseleave", hideTip);
+  let t = "<tr><th>rank or device</th><th>busy share</th><th>overlap share</th><th>with a frame it sent</th><th>with a frame addressed to it</th><th>a frame in flight</th><th>compute ms</th></tr>";
+  const row = (n, v) => `<tr><td>${esc(n)}</td><td>${pc(v.busy_share)}</td><td>${pc(v.overlap_share)}</td><td>${pc(v.overlap_out_share)}</td><td>${pc(v.overlap_in_share)}</td><td>${pc(v.in_flight_share)}</td><td>${f(v.compute_ms, 1)}</td></tr>`;
+  R.forEach(r => { if (o.per_rank[r.name]) t += row(r.name + " (" + r.host + ")", o.per_rank[r.name]); });
+  Object.entries(o.per_device || {}).forEach(([n, v]) => { t += row("device " + n + ": " + v.ranks.join(", "), v); });
+  $("ov-table").innerHTML = t;
+  $("ov-note").textContent = `Over the ${f(o.window_ms, 1)} ms in which at least one request was in work. Busy: the rank computes. Overlap: it computes while a frame it sent, or one addressed to it, is in flight. A frame is in flight from the start of its send until the receiver has read it (so a frame that waits in the buffer of a busy receiver counts), on aligned clocks (error at most half a round trip).`
+    + (o.async_send ? " This run sent off the compute thread: a compute span is the time of the compute thread, not of the device." : "")
+    + (known ? "" : " Sends and receives do not match on: " + o.unmatched_links.join(", ") + ". The frames in flight of this run are therefore not known, and it has no overlap share: the bars show the busy share only.");
+})();
+
+// ---- timeline ----
+(function () {
+  const w = D.window;
+  if (!w) { $("tl").innerHTML = "<p class='note'>No decode steps were recorded.</p>"; return; }
+  $("tl-title").textContent = `Timeline of decode steps ${w.first_step} to ${w.last_step} (request ${w.req})`;
+  legend($("legend2"), true);
+  if (D.overlap && D.overlap.async_send) $("tl-note").textContent += " This run sent off the compute thread: the compute row is the time of the compute thread, which no longer waits for the device, and the sender thread has its own row.";
+  const K = D.kinds, isTx = k => K[k] === "tx_wait" || K[k] === "tx_send";
+  const hasTx = D.spans.some(sp => isTx(sp[1])), hasFl = (D.flights || []).length > 0;
+  const rowNames = ["compute", "communication"].concat(hasTx ? ["sending thread"] : []).concat(hasFl ? ["in flight"] : []);
+  const txRow = hasTx ? 2 : -1, flRow = hasFl ? rowNames.length - 1 : -1, nr = rowNames.length;
+  const rows = R.map(() => rowNames.map(() => []));
+  D.spans.forEach(sp => rows[sp[0]][K[sp[1]] === "compute" ? 0 : isTx(sp[1]) ? txRow : 1].push(sp));
+  // a frame in flight shows on both ends: [rank, "out" or "in", other rank, t0, t1, bytes, null, request, slot]
+  (D.flights || []).forEach(fl => { rows[fl[0]][flRow].push([fl[0], "out", fl[1], fl[2], fl[3], fl[4], null, fl[5], fl[6]]); rows[fl[1]][flRow].push([fl[1], "in", fl[0], fl[2], fl[3], fl[4], null, fl[5], fl[6]]); });
+  rows.forEach(r => r.forEach(x => x.sort((a, b) => a[3] - b[3])));
+  const W = 1100, L = 190, Rm = 14, rh = 20, pair = nr * rh + (nr - 1) * 6, gap = 14, top = 6, H = top + R.length * (pair + gap) + 34, pw = W - L - Rm;
+  const starts = w.step_starts_ms.concat([w.ms]);
+  let dom = [0, w.ms];
+  const zb = [["all " + (starts.length - 1) + " steps", 0, w.ms]].concat(starts.slice(0, -1).map((s, k) => ["step " + (w.first_step + k), s, starts[k + 1]]));
+  $("zoom").innerHTML = zb.map((z, k) => `<button data-z="${k}" aria-pressed="${k === 0}">${z[0]}</button>`).join("");
+  $("zoom").addEventListener("click", ev => { const k = ev.target.getAttribute("data-z"); if (k == null) return; dom = [zb[k][1], zb[k][2]]; [...$("zoom").children].forEach((b, j) => b.setAttribute("aria-pressed", j == k)); draw(); });
+  const X = t => L + (t - dom[0]) / (dom[1] - dom[0]) * pw;
+  const kindOf = sp => typeof sp[1] === "string" ? sp[1] : K[sp[1]];
+  function draw() {
+    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Timeline per rank"><defs><clipPath id="cp"><rect x="${L}" y="0" width="${pw}" height="${H}"/></clipPath></defs>`;
+    niceTicks(dom[0], dom[1], 8).forEach(t => { s += `<line x1="${X(t)}" x2="${X(t)}" y1="0" y2="${H - 30}" stroke="var(--grid)"/><text x="${X(t)}" y="${H - 16}" text-anchor="middle">${f(t, (dom[1] - dom[0]) < 20 ? 1 : 0)}</text>`; });
+    s += `<text x="${L + pw / 2}" y="${H - 2}" text-anchor="middle">time since the start of step ${w.first_step} (ms), coordinator clock</text>`;
+    starts.slice(0, -1).forEach((t, k) => { if (t >= dom[0] && t <= dom[1]) s += `<line x1="${X(t)}" x2="${X(t)}" y1="0" y2="${H - 30}" stroke="var(--text2)" stroke-dasharray="3 3"/>`; });
+    R.forEach((r, k) => {
+      const y = top + k * (pair + gap);
+      s += `<rect x="6" y="${y + 4}" width="10" height="12" rx="2" fill="${col(k)}"/><text class="lab" x="22" y="${y + 14}">${esc(r.name)}</text><text x="22" y="${y + 27}">${esc(r.host)} · ${esc(r.device)}${r.aligned ? "" : " · clock not aligned"}</text>`;
+      rowNames.forEach((n, ri) => { s += `<text x="${L - 6}" y="${y + ri * (rh + 6) + 14}" text-anchor="end">${n}</text><rect x="${L}" y="${y + ri * (rh + 6)}" width="${pw}" height="${rh}" fill="var(--panel)"/>`; });
+      s += `<g clip-path="url(#cp)">`;
+      rows[k].forEach((row, ri) => row.forEach(sp => {
+        if (sp[4] < dom[0] || sp[3] > dom[1]) return;
+        const x = X(sp[3]), wd = Math.max(X(sp[4]) - x, .6), kind = kindOf(sp), y0 = y + ri * (rh + 6);
+        if (kind === "compute") s += `<rect x="${x}" y="${y0}" width="${wd}" height="${rh}" fill="var(--compute)"/>`;
+        else if (kind === "host_copy" || kind === "tx_wait") s += `<rect x="${x}" y="${y0}" width="${wd}" height="${rh}" fill="var(--copy)"/>`;
+        else if (kind === "send" || kind === "tx_send") s += `<rect x="${x}" y="${y0}" width="${wd}" height="${rh}" fill="${col(sp[2])}"/>`;
+        else if (kind === "out") s += `<rect x="${x}" y="${y0}" width="${wd}" height="${rh / 2 - 1}" fill="${col(sp[2])}"/>`;
+        else if (kind === "in") s += `<rect x="${x}" y="${y0 + rh / 2 + 1}" width="${wd}" height="${rh / 2 - 1}" fill="${col(sp[2])}" opacity=".5"/>`;
+        else s += `<rect x="${x}" y="${y0 + rh / 2}" width="${wd}" height="${rh / 2}" fill="${col(sp[2])}" opacity=".5"/>`;
+      }));
+      s += "</g>";
+    });
+    $("tl").innerHTML = s + "</svg>";
+  }
+  draw();
+  const label = { compute: "compute", host_copy: "copy between device and host", send: "send to", recv_wait: "wait for", allreduce_wait: "wait for (all-reduce)",
+                  tx_wait: "sender thread: wait for the tensor on the host", tx_send: "sending thread: send to", out: "frame in flight to", in: "frame in flight from" };
+  $("tl").addEventListener("mousemove", ev => {
+    const svg = $("tl").querySelector("svg"), bb = svg.getBoundingClientRect(), sx = W / bb.width, px = (ev.clientX - bb.left) * sx, py = (ev.clientY - bb.top) * sx;
+    const k = Math.floor((py - top) / (pair + gap)); if (k < 0 || k >= R.length || px < L) return hideTip();
+    const yy = py - top - k * (pair + gap), ri = yy >= 0 && yy < pair && yy % (rh + 6) < rh ? Math.floor(yy / (rh + 6)) : -1; if (ri < 0) return hideTip();
+    const t = dom[0] + (px - L) / pw * (dom[1] - dom[0]), tol = (dom[1] - dom[0]) / pw * 2;
+    let best = null; for (const sp of rows[k][ri]) { if (sp[3] - tol <= t && t <= sp[4] + tol && (!best || sp[4] - sp[3] < best[4] - best[3])) best = sp; if (sp[3] > t + tol) break; }
+    if (!best) return hideTip();
+    const kind = kindOf(best);
+    showTip(ev, `<b>${esc(R[k].name)}</b>${best[6] != null ? " · step " + best[6] : ""} · request ${best[7]}, slot ${best[8]}<br>${label[kind]}${best[2] >= 0 ? " " + esc(names[best[2]]) : ""}<br>${f(best[4] - best[3], 3)} ms${best[5] ? " · " + bytes(best[5]) : ""}<br>at ${f(best[3], 3)} ms`);
+  });
+  $("tl").addEventListener("mouseleave", hideTip);
+})();
+
+// ---- tables ----
+(function () {
+  let t = "<tr><th>link (sender to receiver)</th><th>bytes per decode step</th><th>decode total</th><th>whole run</th></tr>", all = 0;
+  const seen = new Set();
+  D.links.forEach(l => { const k = l.from + " -> " + l.to; seen.add(k); const a = D.all_bytes[k] || 0; t += `<tr><td>${esc(l.from)} to ${esc(l.to)}</td><td>${bytes(l.bytes_per_step)}</td><td>${bytes(l.bytes)}</td><td>${bytes(a)}</td></tr>`; });
+  Object.entries(D.all_bytes).forEach(([k, a]) => { all += a; if (!seen.has(k)) t += `<tr><td>${esc(k.replace(" -> ", " to "))}</td><td>0 B</td><td>0 B</td><td>${bytes(a)}</td></tr>`; });
+  t += `<tr class="total"><td>this configuration, all links</td><td>${bytes(D.decode_bytes_per_step)}</td><td>${bytes(D.decode_bytes_total)}</td><td>${bytes(all)}</td></tr>`;
+  $("links").innerHTML = t;
+  let c = "<tr><th>rank</th><th class='l'>host</th><th>offset at start (ms)</th><th>round trip (ms)</th><th>offset at end (ms)</th><th>drift during the run (µs)</th><th>drift (ppm)</th><th>gap to the OS time sync (ms)</th><th>bound of the OS sync (ms)</th></tr>";
+  Object.entries(D.clock || {}).forEach(([n, v]) => { const s = v.start || {}, e = v.end, d = v.drift, o = v.os || {};
+    c += `<tr><td>${esc(n)}</td><td class="l">${esc(v.host || "")}</td><td>${f(s.offset_wall_ns / 1e6, 3)}</td><td>${f(s.rtt_ns / 1e6, 3)}</td><td>${e ? f(e.offset_wall_ns / 1e6, 3) : "n/a"}</td><td>${d ? f(d.drift_ns / 1e3, 1) : "n/a"}</td><td>${d && d.ppm != null ? f(d.ppm, 2) : "n/a"}</td><td>${o.gap_ns != null ? f(o.gap_ns / 1e6, 2) + (o.disagree ? " (over 2 ms)" : "") : "n/a"}</td><td>${o.os_bound_ns != null ? f(o.os_bound_ns / 1e6, 1) : (o.same_host ? "same host" : "n/a")}</td></tr>`; });
+  $("clock").innerHTML = c;
+  let h = "<tr><th>host</th><th>host CPU busy</th><th class='l'>process CPU (cores) per rank</th><th class='l'>network bytes in / out</th><th>GPU util mean</th><th class='l'>notes</th></tr>";
+  Object.entries(D.hosts || {}).forEach(([n, v]) => {
+    const pr = Object.entries(v.ranks || {}).map(([r, x]) => `${esc(r)} ${f(x.process_cpu_cores)}`).join(", ");
+    const net = Object.entries(v.net || {}).map(([k, x]) => `${esc(k)} ${bytes(x.rx_bytes)} / ${bytes(x.tx_bytes)}`).join(", ");
+    h += `<tr><td>${esc(n)}</td><td>${v.host_cpu_busy_fraction != null ? f(100 * v.host_cpu_busy_fraction, 1) + "%" : "n/a"}</td><td class="l">${pr}</td><td class="l">${net || "n/a"}</td><td>${v.gpu_util_mean_percent != null ? f(v.gpu_util_mean_percent, 1) + "%" : "n/a"}</td><td class="l">${esc((v.notes || []).join("; "))}</td></tr>`; });
+  $("hosts").innerHTML = h;
+})();
+</script>
+</body>
+</html>
