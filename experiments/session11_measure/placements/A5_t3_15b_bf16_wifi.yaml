@@ -1,0 +1,18 @@
+# Session 11 part 2, check A5b (not a result row): 1.5B bf16, one TP group over m5, gtx and air (4, 4, 4 heads), home Wi-Fi.
+# A pipeline frame never leaves on a helper thread, an all-reduce frame does: this is the run that sends such frames from Linux.
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+allow_mixed_devices: true
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+      - {host: gtx, device: cuda, port: 50070}
+      - {host: air, device: mps, port: 50070}

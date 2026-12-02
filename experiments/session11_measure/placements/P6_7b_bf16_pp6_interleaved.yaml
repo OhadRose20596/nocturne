@@ -1,0 +1,35 @@
+# Session 11 part 2, P6: the layers per host of P3 (10, 12, 6), cut into two stages per host: m5, gtx, air, m5, gtx, air
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 7.0, gtx: 6.5, air: 6.0}
+stages:
+  - name: a0
+    layers: [0, 5]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: b0
+    layers: [5, 11]
+    ranks:
+      - {host: gtx, device: cuda, port: 50070}
+  - name: c0
+    layers: [11, 14]
+    ranks:
+      - {host: air, device: mps, port: 50070}
+  - name: a1
+    layers: [14, 19]
+    ranks:
+      - {host: m5, device: mps, port: 50071}
+  - name: b1
+    layers: [19, 25]
+    ranks:
+      - {host: gtx, device: cuda, port: 50071}
+  - name: c1
+    layers: [25, 28]
+    lm_head: true
+    ranks:
+      - {host: air, device: mps, port: 50071}

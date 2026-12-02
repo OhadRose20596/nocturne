@@ -1,0 +1,23 @@
+# Session 11 part 2, P3: 7B bf16, pipeline m5 (10 layers, embedding) then gtx (12 layers) then air (6 layers, output head). Why these layers: placements/README.md
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 7.0, gtx: 6.5, air: 6.0}
+stages:
+  - name: s0
+    layers: [0, 10]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [10, 22]
+    ranks:
+      - {host: gtx, device: cuda, port: 50070}
+  - name: s2
+    layers: [22, 28]
+    lm_head: true
+    ranks:
+      - {host: air, device: mps, port: 50070}

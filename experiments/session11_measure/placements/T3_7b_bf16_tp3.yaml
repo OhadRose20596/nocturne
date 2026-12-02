@@ -1,0 +1,18 @@
+# Session 11 part 2, T3: 7B bf16, one TP group over m5, gtx and air. Shares 10, 11, 7 of 28: the speed ratio, with gtx held at its budget (placements/README.md)
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 7.0, gtx: 6.5, air: 6.0}
+allow_mixed_devices: true
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50070, weight: 10}
+      - {host: gtx, device: cuda, port: 50070, weight: 11}
+      - {host: air, device: mps, port: 50070, weight: 7}
