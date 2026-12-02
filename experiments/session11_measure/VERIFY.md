@@ -3,6 +3,7 @@
 Host: the M5 (Mac, 24 GB, MPS). Engine Python 3.12.15 with torch 2.14.1 (`~/dev/nocturne-torch`, not changed). Repo `.venv` with matplotlib 3.11.2 (already there) for the figures.
 Start SHA `043ac92`. The runs of this part were made before its commit, so every record says `git_dirty`. Engine hash of the final code: `ca5efc57700e` (first 12 digits of the preflight value), the same in all 24 runs of the final series.
 Task text: `01_BUILD_MEASURE.md`. Definitions: `docs/MEASUREMENT.md` sections 9 to 15.
+Sections 1 to 7 are the state at commit `1e9821f`. The Codex review of the same day changed the code. Section 8 is the state after it: where the two differ, section 8 holds.
 
 ## Gate
 
@@ -70,9 +71,9 @@ New compute share against the stored busy share.
 
 What the runs show under the new partition.
 
-- K2 (three machines, PP, Wi-Fi): each machine computes 19 to 46 percent of the window. Nearly all the rest is waiting for a peer that still computes, 51 to 74 percent. Waiting with data in flight is 1 to 3 percent. This is the pipeline bubble: with one request at a time two of three stages wait. The network is a small part. gtx shows 6 percent idle, in the decode steps.
+- K2 (three machines, PP, Wi-Fi): each machine computes 19 to 46 percent of the window. Nearly all the rest is waiting for a peer that has not started to send, 51 to 74 percent (the peer computes, or waits itself; corrected after the Codex review, section 8). Waiting with data in flight is 1 to 3 percent. This is the pipeline bubble: with one request at a time two of three stages wait. The network is a small part. gtx shows 6 percent idle, in the decode steps.
 - One card, four processes: the options turn 2 percent of plain wait into nothing and raise transfer to 12 percent, and 60 percent of the window has a frame of the device in flight while it computes. Compute share falls from 96 to 88 percent while tokens per second rise from 12.3 to 18.6: the share of one device says how busy it is, not how fast the system is.
-- TP of two over Wi-Fi: 31 to 37 percent compute, 8 to 11 percent transfer, about 60 percent waiting. The division of that wait into the two kinds is not reliable here: 29 percent of the window, nearly all the wait, lies within one clock bound of the split point. Read the sum.
+- TP of two over Wi-Fi: 31 to 37 percent compute, 8 to 11 percent transfer, about 60 percent waiting. The division of that wait into the two kinds is not reliable here: 29 percent of the window, which is 48 percent of the wait on gtx and 57 percent on pc, lies within one clock bound of the split point (corrected after the Codex review, section 8; the first text said "nearly all the wait"). Read the sum.
 - `OVc_pair_tp2_pair_r1` has one link whose sends and receives do not match (`s0/1 -> s0/0`, a file from before the channel column). The wait of gtx on it is not divided and is counted as wait with data in flight (66 percent). The card and the report say so. Its record has no `timeline` key.
 
 ## 3. The flags on the M5 loopback
@@ -183,7 +184,7 @@ Open: finding 12, a prediction in `02_EXPERIMENTS.md` (see below).
 2. **Two Pythons.** The engine's Python has no matplotlib, and it was not installed there. `hybrid_run` builds the card through the repo's `.venv`. The report and the dashboard run with `.venv`.
 3. **The card is built only for runs with `--timeline`.** A run without it has the config block and nothing to draw.
 4. **Per phase windows go by time, not by the step tag.** The tag rule showed a waiting stage as idle (K2: gtx 43 percent idle in prefill; by time 73 percent waiting for a peer). The compute by tag is kept beside it (`tagged_compute_ns`).
-5. **TP over Wi-Fi: read the sum of the two waits.** Their division is inside the clock bound (section 2). For PP it is sound. This limits what Chen's "communication against idle" can say for TP between machines; compute and transfer do not depend on it.
+5. **TP over Wi-Fi: read the sum of the two waits.** About half of that wait time is inside the clock bound of its division (section 2; 48 and 57 percent on the saved pair run). For PP it is sound. This limits what Chen's "communication against idle" can say for TP between machines; compute and transfer do not depend on it.
 6. **`setup` holds the warm-up.** It ends where the inference window starts. `warmup_s` is given beside it.
 7. **Workload w1** uses 96 fixed tokens for the three long prompts, as the l3 runs of session 10 did. Its sha256 is `4c2ae640f7cd`. Another number of tokens is another file and another hash.
 8. **The guard is strict.** Runs with another dtype, another TP share, another cache state or another option set are another config. A cold run that did not send everything is labelled `cold asked, not all sent`.
@@ -191,3 +192,172 @@ Open: finding 12, a prediction in `02_EXPERIMENTS.md` (see below).
 10. **The first probed link reads low on a fast link** by a one time cost of about 20 ms. On Wi-Fi it is a few percent of one link.
 11. **One equivalent mutant** was dropped (section 5).
 12. No process is left running. The dashboard was started for the check and stopped. Nothing binds `0.0.0.0`.
+
+## 8. After the Codex review (2026-12-02, afternoon)
+
+**Final state of part 1 and part 1b: code commit `a98d8c2`, engine hash `6c87d19856f0`.** Part 2 pulls this commit or a later one with the same engine hash. This section describes the state after the first Codex review (engine hash `8d0daed5f6a4`, series `LG`). Section 9 has what came after it and the checks on the final code.
+
+`REVIEW_CODEX.md` has 22 findings, 5 of them high. All were confirmed and fixed. The table of answers, the fresh review of the fixes (no high, 2 medium, 13 low, all answered) and what is still not shown by a run are at the end of that file.
+
+What changed for a reader of this record.
+
+- **Workload.** A run is named by the prompts it executed (`workload.id`), not by its arguments. The dashboard check run and the nine prompt runs are now different experiments.
+- **Guard.** It also holds the output head rows and embedding rows of every rank, the link probe with its size, and the number of warm-up requests. `cuda` and `cuda:0` are one device.
+- **Report.** A run folder counts once. Runs that did not complete are left out before grouping and named.
+- **Recorder.** A frame that leaves on a helper thread has its own span from the moment its transport starts. A head frame's wait ends when the reader thread has it. Timeline files recorded before this change keep the old marking.
+- **Phases.** New phase `post`, from the last token to the teardown. Setup, inference, post and teardown add up to the run.
+- **Peer wait.** The label is "wait, peer has not started to send". It does not say that the peer computes. Sections 2 and 7 above were corrected for this and for the share near the split (48 and 57 percent of the wait, not "nearly all").
+- **Cold cache.** The folder is `<run id>.<8 hex digits>` and belongs to one invocation.
+- **Card command.** It needs `--out DIR` or `--in-place`.
+
+Checks on the final code. Engine hash `8d0daed5f6a4`, one hash in all 24 runs. The records say `git_dirty` at `1e9821f`.
+
+```bash
+PRE=LG bash experiments/session11_measure/loopback_series.sh pp3
+```
+
+```bash
+PRE=LG bash experiments/session11_measure/loopback_series.sh tp3
+```
+
+```bash
+PRE=LG ~/dev/nocturne-torch/bin/python experiments/session11_measure/check_flags.py
+```
+
+```bash
+.venv/bin/python -m nocturne.engines.torch_tp.report --config "pp3=experiments/session11_measure/runs/LG_pp3_all_r*" --config "tp3=experiments/session11_measure/runs/LG_tp3_all_r*" --baseline pp3 --out experiments/session11_measure/report_loopback_LG
+```
+
+| gate | result |
+|---|---|
+| Tests pass | Engine Python: 535 passed, 8 skipped (3 need CUDA, 5 need matplotlib and run in `.venv`). `.venv`: 74 passed. Session 11 files: 38 tests in `test_session11_report.py`, 30 in `test_session11_measure.py` |
+| Partition exact on every run | 12 timeline runs of `LG_*` and the 5 rebuilt runs: sum minus window is 0 ns for the window, prefill and decode |
+| Tokens identical with the flags | 20 of 20 flagged runs: the same tokens, first step logits with difference 0, the same frames and bytes as the base run. `flag_check.json` is the `LG` result; the `LF` result is kept as `flag_check_LF.json` |
+| The gate itself | On temporary copies of the records it fails for a missing warm-up block, a missing probe block, TP hashes that differ, no hash at all, a workload file hash that is missing, and a network label that is missing |
+| Mutations caught | Round 5 on the final code: 131 of 132. The miss was a real test gap (a cold folder with the right name outside the cold root). Test added, round 5b: 8 of 8 cold cache mutations caught. Round 4 (after the Codex fixes, before the fresh review): 122 of 123, the miss an equivalent mutant, dropped |
+| No open high finding | yes. Codex: 5 high, all fixed. Fresh review of the fixes: none high |
+
+Report on three repeats of each placement (`report_loopback_LG/`, 148 rows in the csv and in the json). Function check only: three processes share one GPU.
+
+| metric | pp3, mean (min to max, n = 3) | tp3 | verdict by the change rule |
+|---|---|---|---|
+| tokens per second | 2.364 (2.354 to 2.377) | 2.284 (2.245 to 2.304) | lower |
+| ms per decode step | 421.8 (419.5 to 423.2) | 435.5 (431.7 to 443.2) | higher |
+| compute share of the window, m5 mps | 99.62 (99.62 to 99.62) | 93.90 (93.84 to 93.99) | lower |
+| transfer share | 0.27 | 5.73 | higher |
+| bytes per decode step | 6,208 | 1,058,920 | higher |
+| bytes per run, counted requests | 9,169,200 | 997,732,000 | higher |
+| setup s (warm-up inside) | 9.11 (8.89 to 9.29) | 9.47 (8.97 to 10.11) | no clear change |
+| post s (last token to teardown) | 0.664 (0.657 to 0.670) | 0.677 (0.653 to 0.721) | no clear change |
+| time near the split, % of the two waits | 36.8 (14.4 to 54.9) | 58.6 (56.1 to 63.3) | higher |
+
+The bytes and the frames are those of the `LF` series. The times are 2 to 3 percent slower than in the `LF` series. The runs with no flag at all, whose code path did not change, moved by 1 to 4 percent between the two series, and the first series of the day (`LV`) lies between them. So this is the spread between series on this machine, not a cost of the changes. Time is background (T1). On loopback the two waits together are 0.1 percent of the window in pp3, so the last row is a share of a very small time there.
+
+What part 2 must know, in addition to section 7.
+
+1. **New engine hash.** `8d0daed5f6a4` at the time of this section. It is `6c87d19856f0` now (section 9). Pull on the Air and gtx before any run; the preflight compares the hash.
+2. **Helper thread frames.** No frame of the `LG` series left on a helper thread. The reason, corrected: an all-reduce frame of the 1.5B model is 3072 bytes per prompt token on the wire (1536 values in bfloat16), the Macs send up to 1 MiB inline, and the placements cap a prefill at 256 tokens, so the largest frame is under 1 MiB. Section 9 has a model run that does send such frames on a helper thread (`LI_tp3_hp_tl`). On gtx and pc the inline limit is 212992 bytes; no run on those hosts was made with this code.
+3. **Old timeline files** keep the old marking of helper thread frames. Do not compare the wait split of a TP prefill between a run from before 2026-12-02 and a run after it.
+4. **Warm-up notes** come after the counted requests and name only what the counted requests really did more than the warm-up.
+5. **Compare with the same flags.** A run with `--link-probe` and one without are two configs now. So are runs with another number of warm-up requests.
+6. No process is left running. Nothing binds `0.0.0.0`. No dependency was added.
+
+## 9. After the Codex recheck, a fresh review of its fixes, and part 1b (2026-12-02, evening)
+
+Code commit `a98d8c2`. Engine hash `6c87d19856f0`. All 30 `LI_*` runs were made after that commit, from a clean tree: every record has that SHA, `dirty` false and that one hash.
+
+What changed since section 8.
+
+- **Codex recheck, six findings (1 high, 3 medium, 2 low).** All confirmed and fixed. Answers at the end of `REVIEW_CODEX.md`.
+- **Fresh review of those fixes.** No high, 2 medium, 6 low. All answered in the same place.
+- **Part 1b (`01b_BEFORE_PART2.md`).** Work per token. The wait split rule. Rank rows in stage order. The totals at the right of a bar say compute, transfer, wait and idle.
+
+What a reader of the numbers must know.
+
+- **Older runs stand alone.** A record with no workload id, no job file and no workload file hash is averaged with no other run. 62 completed runs are in this state, all from before session 10. The page and the dashboard say so.
+- **Work per token.** `compute_s_per_token` per device and summed, `device_s_per_token`, `useful_share`, and `efficiency_vs_single` when the baseline is one machine (`docs/MEASUREMENT.md` section 10).
+- **Wait split rule.** When more than 20 percent of the two waits of a device lies within one clock bound of their split point, the bar has one wait segment and the communication and idle groups are ranges. `report.csv` has the column `split_reliable`.
+- **The flag gate is stricter.** `check_flags.py` takes the intended flags from a table that mirrors the series script, needs the exact probe link set, every planned rank in the partition, no unmatched link, the base run's other arguments, and base runs with no flag.
+
+```bash
+PRE=LI bash experiments/session11_measure/loopback_series.sh pp3
+```
+
+```bash
+PRE=LI bash experiments/session11_measure/loopback_series.sh tp3
+```
+
+```bash
+PRE=LI ~/dev/nocturne-torch/bin/python experiments/session11_measure/check_flags.py
+```
+
+```bash
+.venv/bin/python experiments/session11_measure/gate_cases.py . /tmp/gate_li LI
+```
+
+```bash
+.venv/bin/python -m nocturne.engines.torch_tp.report --config "pp3=experiments/session11_measure/runs/LI_pp3_all_r*" --config "tp3=experiments/session11_measure/runs/LI_tp3_all_r*" --baseline pp3 --out experiments/session11_measure/report_loopback_LI
+```
+
+| gate | result on the final code |
+|---|---|
+| Tests pass | Engine Python, all of `tests/`: 539 passed, 12 skipped (3 need CUDA, 9 need matplotlib and run in `.venv`). `.venv` (report, dashboard, placement): 81 passed |
+| Partition exact on every run | 12 timeline runs of the `LI` series, the 6 extra runs below and the 5 rebuilt runs: sum minus window is 0 ns for the window, prefill and decode |
+| Tokens identical with the flags | 20 of 20 flagged runs of the `LI` series: the same tokens, first step logits with difference 0, the same frames and bytes as the base run. `flag_check.json` is the `LI` result; `flag_check_LG.json` and `flag_check_LF.json` are the earlier ones |
+| The gate itself | `gate_cases.py` on copies of the `LI` records: the unchanged copy passes, each of 12 broken copies fails (one probe link left, a wrong link, a lost flag with its block, an extra flag, a lost rank, an unmatched link, another probe size, another argument, more slots, wrong warm-up tokens, a base run with an option, no warm-up) |
+| Mutations caught | Round 8, the whole list on the final code: 164 mutations, 161 caught. The other 3 did not apply: their text was older than the code. Their text was brought up to date and round 8b caught 3 of 3. Among the 164: 14 for the recheck, 4 for the fresh review, 14 for part 1b (items 2, 3 and 4). `mutations_round6.json` to `mutations_round8b.json` |
+| No open high finding | yes. Recheck: 1 high, fixed. Fresh review: none high |
+
+Report on three repeats of each placement (`report_loopback_LI/`, 162 rows in the csv and in the json). A function check: three processes share one GPU, so there is one device.
+
+| metric | pp3, mean (min to max, n = 3) | tp3 | verdict by the change rule |
+|---|---|---|---|
+| tokens per second | 2.346 (2.322 to 2.372) | 2.262 (2.223 to 2.310) | lower |
+| ms per decode step | 425.2 (420.6 to 429.5) | 439.9 (430.4 to 447.8) | higher |
+| compute share of the window, m5 mps | 99.57 (99.56 to 99.58) | 93.72 (93.60 to 93.86) | lower |
+| transfer share | 0.32 | 5.93 | higher |
+| compute seconds per token, all devices | 0.4245 (0.4199 to 0.4289) | 0.4143 (0.4063 to 0.4210) | no clear change |
+| device seconds per token | 0.4263 (0.4216 to 0.4307) | 0.4421 (0.4328 to 0.4498) | higher |
+| useful share, percent | 99.57 | 93.72 | lower |
+| bytes per decode step | 6,208 | 1,058,920 | higher |
+| bytes per run, counted requests | 9,169,200 | 997,732,000 | higher |
+| time near the split, % of the two waits | 17.5 (15.7 to 20.9) | 65.2 (58.3 to 69.5) | higher |
+
+The bytes and the frames are those of the `LG` and `LF` series. Both placements are over the 20 percent limit in the window (pp3 by its worst run, 20.9), so their wait is drawn as one segment. On loopback the two waits together are under 1 percent of the window, so this changes nothing visible. `efficiency_vs_single` is not in this report: neither config is a single machine.
+
+Work per token checked by hand on `LI_tp3_all_r1`: window 138,506,559,958 ns, compute 130,007,707,946 ns, 320 counted tokens. Compute per token 0.40627 s, device seconds per token 0.43283 s, useful share 93.864 percent. The tool gives the same three numbers.
+
+The five rebuilt cards (`rebuilt/`, `partition_summary.json`): the five states of every device are the numbers of section 2. New in them:
+
+| run | compute share | compute s per token | device s per token | wait split |
+|---|---|---|---|---|
+| `OVc3_gtx_pp4_off_l3_r1` | 95.95 | 0.0778 | 0.0811 | not separable in the window (48.9 percent of a wait of 2 percent) |
+| `OVc3_gtx_pp4_s3_async_l3_r1` | 87.64 | 0.0471 | 0.0537 | not separable (22.7 percent) |
+| `OVc_pair_tp2_off_r1` | gtx 30.91, pc 36.99 | 0.3698 (sum) | 1.0893 | not separable on both devices (47.9 and 56.7 percent, bound 2.79 ms) |
+| `OVc_pair_tp2_pair_r1` | gtx 26.61, pc 35.88 | 0.3785 (sum) | 1.2113 | kept on gtx, not separable on pc (52.1 percent, bound 2.96 ms) |
+| `K2_m5coord_gtx_air_pp3_7b_q8_r1` | m5 30.16, gtx 19.09, air 45.65 | 2.134 (sum, 8 tokens) | 6.746 | kept on all three devices (under 1.1 percent) |
+
+The first two rows are the example of `01b_BEFORE_PART2.md`: the compute share falls from 96 to 88 percent and the compute time per token falls from 0.078 s to 0.047 s.
+
+Verified by a run of the 1.5B model on the M5 (commit `a98d8c2`), beyond the series.
+
+| what | run | result |
+|---|---|---|
+| A large all-reduce frame leaves on a helper thread, without `--async-send` | `LI_tp3_hp_tl` against `LI_tp3_hp_base` (placement `placements/S11_q8_15b_tp3_p512.yaml`, one prompt of 415 tokens) | 342 `tx_send` spans, the largest frame 1,274,904 bytes. Tokens identical to the base, logit difference 0. Partition exact, all links matched, the four phases add up to the run. `criterion_met` is false in the record only because the workload has no eval prompt (0 of 0) |
+| Two requests in flight with `--timeline` | `LI_pp3_s2_tl`, `LI_tp3_s2_tl` | 2 in flight. Tokens identical to the one slot base, logit difference 0. Partition exact, links matched |
+| `--async-send` with the copy made inline (MPS) | `LI_pp3_async_tl`, `LI_tp3_async_tl` | Tokens identical, logit difference 0. The stored summary and the card both say `async_send` true. Partition exact. The compute share is 57.8 and 16.7 percent: with this option compute is the time of the compute thread (section 3.1 of the doc), so do not read it as device time |
+
+Not verified by a run.
+
+- Any run on the Air, gtx or pc with this code. Part 2 starts with the preflight on all three.
+- Helper thread frames on Linux (limit 212992 bytes) and `tx_wait` spans on CUDA.
+- The probe time limits, a hard kill of a cold run, and Python 3.11 (not installed here; the syntax is checked by a scan in the tests).
+- `efficiency_vs_single` on real runs. It is tested on synthetic runs only; part 2 has the first single machine baseline.
+- The Transformers reference (`--transformers`) on a model. Its loop is tested with a stand-in model.
+
+Deviations and notes.
+
+- The dashboard's own device state chart still shows the two waits apart. The wait rule is in the card and in the report, as `01b_BEFORE_PART2.md` asks.
+- During this work `/usr/bin/git` and `/usr/bin/python3` stopped with "You have not agreed to the Xcode license agreements". The engine calls `git` to record the SHA. The series was run with `/opt/homebrew/bin` first in `PATH`. Ohad must run `sudo xcodebuild -license` once on the M5, or a run started from a plain shell records no SHA.
+- The four `LH_*` runs are a first try at the helper thread and two slot checks, on the engine before the last fixes (the `LG` hash, dirty tree). Their workload `workload_w2_long_prefill.json` has prompts of about 200 tokens, which stay under 1 MiB, so no frame left on a helper thread; the note inside that file says float32 and is wrong (the wire is bfloat16). The file is left as it is because two records hold its hash. The `LI` runs above replace them.
+- No process is left running. Nothing binds `0.0.0.0`. No dependency was added.
