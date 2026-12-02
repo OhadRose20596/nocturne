@@ -40,6 +40,12 @@ sudo systemctl enable --now ssh
 
 The M5:
 1. Power cable in. Close heavy apps. VPN client disconnected.
-2. Start Claude Code in the `nocturne` repo and give it `experiments/session11_measure/02_EXPERIMENTS.md`.
+2. Once, in Terminal (else `/usr/bin/git` stops and a run records no SHA):
+
+```bash
+sudo xcodebuild -license accept
+```
+
+3. Commit and push this README and `02_EXPERIMENTS.md` (edited by Cowork after part 1b), then start Claude Code in the `nocturne` repo and give it `experiments/session11_measure/02_EXPERIMENTS.md`.
 
 Claude Code asks before any sudo step (clock set) and before deleting a cache folder.

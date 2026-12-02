@@ -40,7 +40,7 @@ A1. Same git SHA on all three, engine hash equal. Torch versions recorded.
 A2. Join check on the Air and gtx (`15_join.sh` check mode). Addresses in `~/.nocturne/peers.yaml` current.
 A3. Clocks: `scripts/17_timesync.sh` on every host. Ask Ohad before `--set`. Record.
 A4. Unit tests: the new test files of part 1 on the Air (MPS) and on gtx (`NOCTURNE_TEST_DEVICE=cuda`).
-A5. One check run: P3 on 1.5B with every new flag on (`--timeline --link-probe --warmup 1 --workload workload_w1.json --network wifi`). Card renders, partition exact, probe numbers present. Not a result row.
+A5. One check run: P3 on 1.5B with every new flag on (`--timeline --link-probe --warmup 1 --workload workload_w1.json --network wifi`). Card renders, partition exact, probe numbers present. Not a result row. Its prefill frames from and to gtx exceed the Linux inline limit (212992 bytes), so this is the first real run of the helper thread path on Linux: check that gtx shows `tx_send` spans, every link is matched, and tokens equal the same run on the M5 loopback. Stop if not.
 
 ## 4. Phase B: runs
 
@@ -74,7 +74,7 @@ Run the report tool (part 1, M7) into `experiments/session11_measure/reports/`:
 | `E5_hybrid` | `H2_*`, `P3_off`, `T3_off` | `P3_off` |
 | `E6_pp_vs_tp` | `S1_off`, best PP, best TP, `P3_off`, `T3_off` | `S1_off` |
 
-Best PP and best TP: the config with the highest mean system tokens per second within its family; a tie under the change rule goes to the higher mean compute utilization. Rule fixed now, before the runs.
+Best PP and best TP: the config with the highest mean system tokens per second within its family; a tie under the change rule goes to the lower mean device seconds per token. Rule fixed now, before the runs. (Changed 2026-12-02 before any run: with `--async-send` on a Mac the compute span is the time of the compute thread, not device time, `VERIFY.md` section 9, so compute share and compute seconds per token of the Air and the M5 are not comparable between a config with that option and one without it. Device seconds per token and tokens per second do not depend on the spans. In every table, mark the compute numbers of Mac devices in async configs as "thread time".)
 For E1, also a small chart: per rank shipped bytes and time, cold against warm, and the inference metrics side by side. It answers Chen's question directly: was the model sent again or not.
 For E6, `compare.html` and one PNG for Chen: per device rows on one time scale for best PP and best TP (5 decode steps), with the totals of compute, communication and idle per device next to them.
 
@@ -83,9 +83,10 @@ For E6, `compare.html` and one PNG for Chen: per device rows on one time scale f
 1. E1: warm runs ship 0 bytes. Cold shipping sends to all ranks at once from the M5, so the probe of one link is an upper bound: ship time per rank is at least shard bytes divided by the probe MB/s of its link, and the sum of all shards divided by the whole ship time is at most the M5's best single link probe. Inference metrics: no clear change between cold and warm. (Changed 2026-12-02 before any run, after `VERIFY.md` section 7 item 9.)
 2. E2: `P3_off` gives each device a compute utilization near its stage time over the sum of stage times, about a third. `P3_s3` raises it by 2 to 3 times unless the network wait grows. System tokens per second rises by about the same factor.
 3. E3: at the same option set, P6 shows no clear change against P3, or a loss: twice the hops per token over Wi-Fi.
-4. E4: `T3_off` compute utilization under 20 percent on every device, the rest mostly `net_wait` and `peer_wait`. Bytes per decode step about 100 times those of P3. Interleave 2 raises utilization by less than 2 times. Async send helps on gtx more than on the Macs.
+4. E4: `T3_off` compute utilization under 20 percent on every device, the rest mostly wait (one segment where the split rule of part 1b says the two waits are not separable). Bytes per decode step about 100 times those of P3. Interleave 2 raises utilization by less than 2 times. Async send helps on gtx more than on the Macs.
 5. E5: between P3 and T3 on every number.
 6. E6: best PP compute utilization above best TP on every device. Best PP system tokens per second above best TP. S1 above both in tokens per second, as one machine needs no network.
+7. Added 2026-12-02 before any run (part 1b metrics): best PP has fewer device seconds per token than best TP, and a higher `efficiency_vs_single`. Both below 1 against S1.
 
 ## 7. Records and push
 

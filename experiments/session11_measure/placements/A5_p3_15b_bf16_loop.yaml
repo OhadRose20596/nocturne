@@ -1,0 +1,22 @@
+# Session 11 part 2, check A5 (not a result row): the layers of A5_p3_15b_bf16_wifi with all three ranks on the M5 loopback
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 9]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [9, 19]
+    ranks:
+      - {host: m5, device: mps, port: 50071}
+  - name: s2
+    layers: [19, 28]
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50072}
