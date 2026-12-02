@@ -530,3 +530,167 @@ No experiment row in this part. It builds the measurement that part 2 uses (`doc
 - Shipping differed between the two sides by accident and is not in the chart: `OVc_pair_il_off_r1` and `OVc_pair_tp2_off_r1` hashed and sent slices (32 s and 69 s of shipping), the other four runs found everything cached (under 0.1 s).
 - Each bar is a single run. By the change rule of `docs/MEASUREMENT.md` section 14, a difference needs two or more runs on each side with ranges that do not overlap. The two pair rows differ by under 5 percent in single runs on Wi-Fi: no claim either way. The one card row (12.33 against 18.61) agrees with the repeated rows of session 10 part 3, which stay as recorded.
 - Part 2 (`experiments/session11_measure/02_EXPERIMENTS.md`) measures the two things apart, with repeats: shipping (cold cache against warm cache) and overlap (options off against on).
+
+## Session 11: one measurement, three machines (part 2, 2026-12-02)
+
+Work prompt: `experiments/session11_measure/02_EXPERIMENTS.md`. Checks and deviations: `experiments/session11_measure/VERIFY_part2.md`. Predictions with outcomes: `experiments/session11_measure/PREDICTIONS.md`. Reports: `experiments/session11_measure/reports/E1_shipping` to `E6_pp_vs_tp` (`compare.html`, `report.csv`).
+
+- Hosts: the M5 (MPS, torch 2.14.1; operator, coordinator and a rank), the Air (MPS, torch 2.15.0), gtx (GTX 1070, CUDA, WSL2, torch 2.14.1+cu126). Home Wi-Fi.
+- Engine: our torch engine at commit `1a1dec4`, engine hash `6c87d19856f07c15` on all three hosts, clean tree in every record. llama.cpp is not used in this session.
+- Model: Qwen2.5 7B Instruct bf16 (15.23 GB of weights) for E2 to E6. Qwen2.5 1.5B Instruct bf16 for E1 (reason: `VERIFY_part2.md` section 3).
+- Budgets: m5 7.0 GB, gtx 6.5 GB, air 6.0 GB. No host and no pair of hosts holds the 7B model. Placements: `experiments/session11_measure/placements/README.md`.
+- Every run: `--timeline --link-probe --warmup 1 --workload experiments/session11_measure/workload_w1.json --ship-weights`. The workload is 8 eval prompts (up to 32 tokens) and 3 long prompts (96 tokens each), 320 counted tokens.
+- Three repeats per config, run in three rounds (19:57 to 22:25, 48 runs, none failed, none left out). Run ids: `<config>_r1` to `_r3` under `experiments/session11_measure/runs/`.
+- Tokens per second: the counted tokens over the wall time of all counted prompts, prefill included. With several requests in flight it is the system rate.
+- A cell is the mean of three runs with the minimum and the maximum. "higher" and "lower" follow the change rule of `docs/MEASUREMENT.md` section 14: the ranges of the two configs do not overlap.
+- Shares are percent of the inference window per device. "transfer + wait" is the transfer share and the sum of the two wait shares. The idle share is under 1 percent in every row.
+- "thread time": the config sends in the background (`--async-send`). Its compute spans are the time of the compute thread, not device time (`docs/MEASUREMENT.md` section 3.1). The work prompt names the Macs; the same holds on CUDA. Those compute shares are not comparable with the other rows.
+- Clock alignment inside a run: bound 3.6 to 4.0 ms in every run (the probe of the run's own links). The two kinds of wait are separable only where the report says so (`split_reliable` in `report.csv`).
+
+### E1. Weight shipping, cold cache against warm cache (1.5B, pipeline m5 9 layers, gtx 10, air 9)
+
+| metric | cold cache | warm cache | cold against warm |
+|---|---|---|---|
+| GB sent to gtx | 0.936 (0.936 to 0.936) | 0.000 (0.000 to 0.000) | higher |
+| GB sent to the Air | 1.309 (1.309 to 1.309) | 0.000 (0.000 to 0.000) | higher |
+| seconds to send to gtx | 91.2 (76.7 to 100.8) | 0.0 (0.0 to 0.0) | higher, +324961% |
+| seconds to send to the Air | 45.1 (36.8 to 53.2) | 0.0 (0.0 to 0.0) | higher, +164995% |
+| setup seconds (bring up, ship, load) | 99.6 (84.4 to 109.0) | 10.0 (9.5 to 10.4) | higher, +893% |
+| tokens per second | 11.04 (10.09 to 12.13) | 10.48 (9.92 to 10.82) | no clear change |
+| ms per decode step | 86.9 (78.3 to 95.4) | 91.6 (88.5 to 97.5) | no clear change |
+| prefill ms per prompt token | 3.58 (3.42 to 3.79) | 3.55 (3.34 to 3.85) | no clear change |
+| device seconds per token | 0.273 (0.247 to 0.297) | 0.287 (0.277 to 0.302) | no clear change |
+
+- Was the model sent again? No. A warm run sends 0 bytes to both ranks. A cold run sends 2.245 GB once, before the first request (0.936 GB to gtx, 1.309 GB to the Air).
+- No inference number changes between cold and warm under the change rule.
+- Rates of the cold runs: the Air 24.6, 29.0 and 35.6 MB/s; gtx 9.7, 9.3 and 12.2 MB/s (both ranks receive at once from the M5).
+- The link probe of the same runs (8 MiB, M5 to the rank): the Air 29.7, 22.8, 28.7 MB/s; gtx 19.0, 16.3, 20.1 MB/s. The Air received faster than its probe in two of three runs.
+- Every cold run used its own folder under `~/.nocturne/cache_cold/` and removed it at the end.
+
+### E2. Pipeline of three stages (P3: m5 layers 0 to 9, gtx 10 to 21, air 22 to 27), overlap options
+
+Baseline `P3_off`. `P3_s2`: 2 requests in flight. `P3_s3`: 3 requests in flight. `P3_all`: 3 in flight, prefill in chunks of 16, background sends.
+
+| config | runs | tokens per second | against the baseline | ms per decode step | compute share of the window, percent | transfer + wait, percent | device seconds per token |
+|---|---|---|---|---|---|---|---|
+| `P3_off` | 3 | 5.76 (5.36 to 6.01) | baseline | 162 (154 to 175) | m5 28, gtx 25, air 32 | m5 0 + 72, gtx 1 + 74, air 1 + 67 | 0.522 (0.500 to 0.560) |
+| `P3_s2` | 3 | 8.90 (8.30 to 9.39) | higher, +55% | 164 (155 to 178) | m5 42, gtx 38, air 46 | m5 1 + 57, gtx 1 + 61, air 1 + 53 | 0.338 (0.320 to 0.362) |
+| `P3_s3` | 3 | 15.14 (12.08 to 18.26) | higher, +163% | 182 (148 to 217) | m5 68, gtx 62, air 73 | m5 1 + 32, gtx 2 + 36, air 1 + 26 | 0.204 (0.164 to 0.248) |
+| `P3_all` | 3 | 14.04 (13.32 to 14.46) | higher, +144% | 170 (161 to 184) | m5 69, gtx 42, air 6 (thread time) | m5 0 + 31, gtx 36 + 21, air 7 + 86 | 0.214 (0.207 to 0.225) |
+
+- Three requests in flight give 2.6 times the tokens per second of the options off run. The compute share rises from 28, 25, 32 to 68, 62, 73 percent.
+- Chunked prefill and background sends on top of that add nothing: `P3_all` against `P3_s3` is no clear change (ranges overlap), and its prefill costs 22.3 ms per prompt token against 11.4.
+- `P3_s3` has the widest spread of the table (12.08 to 18.26). The round 2 run is the low one.
+
+### E3. Pipeline of six interleaved stages (P6: the same layers per host, two stages each) against P3
+
+Baseline `P3_off`.
+
+| config | runs | tokens per second | against the baseline | ms per decode step | compute share of the window, percent | transfer + wait, percent | device seconds per token | bytes per decode step |
+|---|---|---|---|---|---|---|---|---|
+| `P3_off` | 3 | 5.76 (5.36 to 6.01) | baseline | 162 (154 to 175) | m5 28, gtx 25, air 32 | m5 0 + 72, gtx 1 + 74, air 1 + 67 | 0.522 (0.500 to 0.560) | 14,400 |
+| `P3_s2` | 3 | 8.90 (8.30 to 9.39) | higher, +55% | 164 (155 to 178) | m5 42, gtx 38, air 46 | m5 1 + 57, gtx 1 + 61, air 1 + 53 | 0.338 (0.320 to 0.362) | 14,400 |
+| `P3_s3` | 3 | 15.14 (12.08 to 18.26) | higher, +163% | 182 (148 to 217) | m5 68, gtx 62, air 73 | m5 1 + 32, gtx 2 + 36, air 1 + 26 | 0.204 (0.164 to 0.248) | 14,400 |
+| `P3_all` | 3 | 14.04 (13.32 to 14.46) | higher, +144% | 170 (161 to 184) | m5 69, gtx 42, air 6 (thread time) | m5 0 + 31, gtx 36 + 21, air 7 + 86 | 0.214 (0.207 to 0.225) | 14,400 |
+| `P6_off` | 3 | 4.46 (3.86 to 5.13) | lower, -23% | 212 (181 to 244) | m5 23, gtx 22, air 25 | m5 1 + 76, gtx 1 + 76, air 2 + 73 | 0.682 (0.585 to 0.778) | 35,976 |
+| `P6_s2` | 3 | 6.63 (5.88 to 7.96) | no clear change | 234 (186 to 264) | m5 32, gtx 34, air 35 | m5 1 + 66, gtx 1 + 65, air 2 + 63 | 0.461 (0.377 to 0.510) | 35,976 |
+| `P6_s3` | 3 | 10.37 (9.65 to 11.66) | higher, +80% | 272 (237 to 290) | m5 47, gtx 50, air 51 | m5 1 + 51, gtx 2 + 48, air 2 + 47 | 0.291 (0.257 to 0.311) | 35,976 |
+| `P6_all` | 3 | 9.08 (8.36 to 10.01) | higher, +58% | 282 (246 to 307) | m5 48, gtx 27, air 30 (thread time) | m5 1 + 52, gtx 38 + 35, air 4 + 66 | 0.332 (0.300 to 0.359) | 35,976 |
+
+- At every option set P6 is slower than P3, with ranges that do not overlap: off 4.46 against 5.76, 2 in flight 6.63 against 8.90, 3 in flight 10.37 against 15.14, all options 9.08 against 14.04.
+- P6 sends 35,976 bytes per decode step over 5 hops, P3 14,400 over 2.
+- Inside P6 the options help in the same order as inside P3.
+
+### E4. One TP group over the three hosts (T3: shares 10, 11, 7 of 28 for m5, gtx, air)
+
+Baseline `T3_off`. `T3_pair`: 2 requests in flight, interleaved in the group. `T3_pair_async`: the same with background sends.
+
+| config | runs | tokens per second | against the baseline | ms per decode step | compute share of the window, percent | transfer + wait, percent | device seconds per token | bytes per decode step |
+|---|---|---|---|---|---|---|---|---|
+| `T3_off` | 3 | 0.63 (0.51 to 0.72) | baseline | 1,424 (1,244 to 1,773) | m5 15, gtx 20, air 12 | m5 7 + 78, gtx 6 + 74, air 7 + 80 | 4.859 (4.191 to 5.883) | 2,459,750 |
+| `T3_pair` | 3 | 0.64 (0.58 to 0.72) | no clear change | 2,338 (2,154 to 2,555) | m5 15, gtx 19, air 11 | m5 7 + 78, gtx 7 + 74, air 7 + 82 | 4.692 (4.183 to 5.196) | 2,459,750 |
+| `T3_pair_async` | 3 | 0.69 (0.68 to 0.70) | no clear change | 2,170 (2,108 to 2,213) | m5 5, gtx 6, air 3 (thread time) | m5 5 + 91, gtx 23 + 71, air 5 + 92 | 4.333 (4.259 to 4.424) | 2,459,750 |
+
+- No option changes the tokens per second under the change rule. Two requests in lockstep make a step about 1.6 times longer and carry two tokens.
+- A decode step moves 2.46 MB between the hosts, 171 times the bytes of P3.
+- With the options off each device computes for 12 to 20 percent of the window. The rest is transfer and wait. The two waits are not separable on any device in `T3_off`.
+
+### E5. Hybrid (H2: stage 0 on the m5, layers 0 to 9; stage 1 a TP group of air and gtx, layers 10 to 27)
+
+Baseline `P3_off`. `H2_best` uses the option set of the fastest P3 config of round 1 (`--slots 3`).
+
+| config | runs | tokens per second | against the baseline | ms per decode step | compute share of the window, percent | transfer + wait, percent | device seconds per token | bytes per decode step |
+|---|---|---|---|---|---|---|---|---|
+| `P3_off` | 3 | 5.76 (5.36 to 6.01) | baseline | 162 (154 to 175) | m5 28, gtx 25, air 32 | m5 0 + 72, gtx 1 + 74, air 1 + 67 | 0.522 (0.500 to 0.560) | 14,400 |
+| `H2_off` | 3 | 2.36 (2.26 to 2.51) | lower, -59% | 381 (360 to 402) | m5 12, gtx 21, air 28 | m5 0 + 88, gtx 8 + 70, air 13 + 59 | 1.275 (1.197 to 1.330) | 532,240 |
+| `H2_best` | 3 | 2.74 (2.70 to 2.76) | lower, -52% | 1,008 (986 to 1,038) | m5 14, gtx 27, air 33 | m5 0 + 86, gtx 10 + 63, air 15 + 53 | 1.094 (1.085 to 1.111) | 532,240 |
+| `T3_off` | 3 | 0.63 (0.51 to 0.72) | lower, -89% | 1,424 (1,244 to 1,773) | m5 15, gtx 20, air 12 | m5 7 + 78, gtx 6 + 74, air 7 + 80 | 4.859 (4.191 to 5.883) | 2,459,750 |
+
+- H2 is between P3 and T3 in tokens per second, step time, bytes per step and device seconds per token.
+- The exception is the compute share of the M5: 12 percent, below both P3 (28) and T3 (15). It holds 10 layers and waits for the group.
+- Three requests in flight raise H2 from 2.36 to 2.74 tokens per second (ranges do not overlap).
+
+### E6. Best PP against best TP, and one machine
+
+Best PP: `P3_s3` (highest mean tokens per second of the P3 and P6 configs; `P3_all` overlaps it, and `P3_s3` has the lower device seconds per token).
+Best TP: `T3_pair_async` (the three T3 configs overlap in tokens per second; it has the lowest device seconds per token).
+Baseline `S1_off`: the whole model on the M5, one request at a time, no budget.
+
+| config | runs | tokens per second | against the baseline | ms per decode step | compute share of the window, percent | transfer + wait, percent | device seconds per token | compute seconds per token, all devices | efficiency against one machine |
+|---|---|---|---|---|---|---|---|---|---|
+| `S1_off` | 3 | 8.01 (7.98 to 8.04) | baseline | 122 (122 to 123) | m5 100 | m5 0 + 0 | 0.125 (0.124 to 0.125) | 0.125 (0.124 to 0.125) | 1.000 (0.996 to 1.004) |
+| `P3_s3` | 3 | 15.14 (12.08 to 18.26) | higher, +89% | 182 (148 to 217) | m5 68, gtx 62, air 73 | m5 1 + 32, gtx 2 + 36, air 1 + 26 | 0.204 (0.164 to 0.248) | 0.135 (0.130 to 0.138) | 0.630 (0.503 to 0.760) |
+| `T3_pair_async` | 3 | 0.69 (0.68 to 0.70) | lower, -91% | 2,170 (2,108 to 2,213) | m5 5, gtx 6, air 3 (thread time) | m5 5 + 91, gtx 23 + 71, air 5 + 92 | 4.333 (4.259 to 4.424) | 0.207 (0.195 to 0.220) | 0.029 (0.028 to 0.029) |
+| `P3_off` | 3 | 5.76 (5.36 to 6.01) | lower, -28% | 162 (154 to 175) | m5 28, gtx 25, air 32 | m5 0 + 72, gtx 1 + 74, air 1 + 67 | 0.522 (0.500 to 0.560) | 0.147 (0.146 to 0.147) | 0.240 (0.223 to 0.250) |
+| `T3_off` | 3 | 0.63 (0.51 to 0.72) | lower, -92% | 1,424 (1,244 to 1,773) | m5 15, gtx 20, air 12 | m5 7 + 78, gtx 6 + 74, air 7 + 80 | 4.859 (4.191 to 5.883) | 0.757 (0.689 to 0.894) | 0.026 (0.021 to 0.030) |
+
+- Best PP gives 22 times the tokens per second of best TP, and 21 times fewer device seconds per token.
+- Best PP is above the single machine in tokens per second (15.14 against 8.01). `S1_off` serves one request at a time; no single machine run with three requests in flight was in the table, so this is not a like for like comparison of the option.
+- With the options off the pipeline is below the single machine (5.76 against 8.01), and it needs 4.2 times the device seconds per token.
+- Efficiency against one machine (its compute seconds per token over this config's device seconds per token): 0.63 for best PP, 0.03 for best TP.
+- Chart: `experiments/session11_measure/reports/E6_pp_vs_tp/E6_best_pp_best_tp.png`. It adds `T3_off` as a third panel, because its compute rows are device time.
+
+### Correctness
+
+Rules of session 10 part 3. "every token": the reference has the same numerics. Otherwise 7 of 8 eval prompts must be identical and the first divergence of the long prompts is reported.
+
+| config | against the single machine run `S1_off_r1` | against a run of the same placement (options off, or round 1 of the same config) |
+|---|---|---|
+| `S1_off` | 8 of 8 eval prompts, long prompts differ from token 96 (`R0_qwen2.5-7b-bf16_mps_r3`) | every token, 8 of 8 prompts (`S1_off_r1`) |
+| `E1_cold` | none | every token, 8 of 8 prompts (`A5_p3_15b_wifi_r1`) |
+| `E1_warm` | none | every token, 8 of 8 prompts (`A5_p3_15b_wifi_r1`) |
+| `P3_off` | 8 of 8 eval prompts, long prompts differ from token 38 (`S1_off_r1`) | every token, 8 of 8 prompts (`P3_off_r1`) |
+| `P3_s2` | 8 of 8 eval prompts, long prompts differ from token 38 (`S1_off_r1`) | every token, 8 of 8 prompts (`P3_off_r1`) |
+| `P3_s3` | 8 of 8 eval prompts, long prompts differ from token 38 (`S1_off_r1`) | every token, 8 of 8 prompts (`P3_off_r1`) |
+| `P3_all` | 8 of 8 eval prompts, long prompts differ from token 29 (`S1_off_r1`) | 8 of 8 eval prompts, long prompts differ from token 29 (`P3_off_r1`) |
+| `P6_off` | 8 of 8 eval prompts, long prompts differ from token 27 (`S1_off_r1`) | every token, 8 of 8 prompts (`P6_off_r1`) |
+| `P6_s2` | 8 of 8 eval prompts, long prompts differ from token 27 (`S1_off_r1`) | every token, 8 of 8 prompts (`P6_off_r1`) |
+| `P6_s3` | 8 of 8 eval prompts, long prompts differ from token 27 (`S1_off_r1`) | every token, 8 of 8 prompts (`P6_off_r1`) |
+| `P6_all` | 8 of 8 eval prompts, long prompts differ from token 29 (`S1_off_r1`) | 8 of 8 eval prompts, long prompts differ from token 27 (`P6_off_r1`) |
+| `T3_off` | 8 of 8 eval prompts, long prompts differ from token 2 (`S1_off_r1`) | every token, 8 of 8 prompts (`T3_off_r1`) |
+| `T3_pair` | 8 of 8 eval prompts, long prompts differ from token 2 (`S1_off_r1`) | every token, 8 of 8 prompts (`T3_off_r1`) |
+| `T3_pair_async` | 8 of 8 eval prompts, long prompts differ from token 2 (`S1_off_r1`) | every token, 8 of 8 prompts (`T3_off_r1`) |
+| `H2_off` | 8 of 8 eval prompts, long prompts differ from token 2 (`S1_off_r1`) | every token, 8 of 8 prompts (`H2_off_r1`) |
+| `H2_best` | 8 of 8 eval prompts, long prompts differ from token 2 (`S1_off_r1`) | every token, 8 of 8 prompts (`H2_off_r1`) |
+
+- `S1_off_r1` was compared with the single machine run of session 6 (`R0_qwen2.5-7b-bf16_mps_r3`): 8 of 8 eval prompts identical.
+- Every repeat of a config gives the tokens of its round 1 run. The largest first step logit difference against the single machine run is 0.5 (T3).
+
+### Predictions against outcomes
+
+| # | prediction (short) | outcome |
+|---|---|---|
+| 1 | E1: warm ships 0 bytes; the link probe bounds the ship rate from above; no clear change in inference | 0 bytes: holds. No clear change: holds. The bound: holds for gtx in 3 of 3 runs, fails for the Air in 2 of 3 (it received at 29.0 and 35.6 MB/s with a probe of 22.8 and 28.7). The whole rate against the best probe: 23.4 against 29.7, 22.3 against 22.8, 29.3 against 28.7 MB/s (fails in round 3 by 2 percent) |
+| 2 | E2: `P3_off` compute share about a third; `P3_s3` raises it 2 to 3 times; tokens per second by about the same | Holds. 28, 25, 32 percent. Raised 2.3 to 2.5 times. Tokens per second 2.6 times |
+| 3 | E3: P6 against P3, no clear change or a loss | Holds as a loss, at all four option sets |
+| 4 | E4: `T3_off` compute under 20 percent; waits not separable; bytes about 100 times P3; interleave under 2 times; async helps gtx more | Compute 15, 20, 12 percent (gtx 19.6 mean, 20.4 in one run). Not separable: holds. Bytes: 171 times. Interleave: no rise at all. The async part cannot be decided: tokens per second show no clear change, and the compute shares of that config are thread time |
+| 5 | E5: H2 between P3 and T3 on every number | Holds, except the compute share of the M5 (12 percent, below both) |
+| 6 | E6: best PP above best TP in compute share and tokens per second; S1 above both | First two hold. The third fails for best PP: 15.14 against 8.01 for S1 (three requests in flight against one). It holds for the pipeline with the options off (5.76) |
+| 7 | Best PP has fewer device seconds per token and a higher efficiency than best TP; both under 1 | Holds. 0.204 against 4.333 s. 0.63 against 0.03 |
+
+The numbers added before round 1: `P3_off` 4 to 6 tokens per second (5.76, holds), `T3_off` 0.7 to 1.0 (0.63, below), `S1_off` 6 to 8 (8.01, at the edge), 2.46 MB per TP decode step (holds).
+
+### Not result rows of this session
+
+`A5_*` (phase A check runs, 1.5B), `TM_p3_7b_r1` (hung, ended by hand) and `TM_p3_7b_r2` (layer timing), `PS_*` (cache fill runs; `PS_h2_7b_r1` failed with a lost link). All are described in `VERIFY_part2.md`.
+Link probe drift between rounds, as the work prompt asks: of 178 probes per round, 7 in round 2 and 4 in round 3 differ from round 1 by more than a factor of two (largest 5.4). `experiments/session11_measure/probe_drift.py` prints them.

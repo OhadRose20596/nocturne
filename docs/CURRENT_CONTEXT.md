@@ -2,6 +2,11 @@
 
 Updated: 2026-11-02. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## What changed on 2026-12-02, night (session 11, part 2, PP against TP on three machines)
+
+1. 48 runs on the M5, the Air and gtx over the home Wi-Fi, three per config: 42 of the 7B model, 6 of the 1.5B model for the shipping question. Best PP (three stages, three requests in flight) gives 15.1 tokens per second, best TP 0.69, the M5 alone 8.0. Six interleaved stages lose to three. A warm run ships 0 bytes. Tables: `experiments/RESULTS.md`, last section. One page: `experiments/session11_measure/FOR_CHEN.md`.
+2. Open: a link that is idle for more than about 300 s can be dead afterwards and the engine does not notice (`experiments/session11_measure/VERIFY_part2.md` section 3). A cold 7B run needs a cache fill run first until the engine gets a keepalive. That fix is not made and needs approval.
+
 ## What changed on 2026-12-02 (session 11, part 1, one measurement for every run)
 
 1. Every run of our torch engine can now give the same files and the same page: phases of the run, per device compute, transfer, two kinds of wait and idle that add up to the window exactly, per link bytes with a probed link speed, the config block, the run card, and a report across repeated runs with a fixed change rule. Flags: `--timeline --link-probe --warmup N --workload FILE --network LABEL --cold-cache`, all off by default. Definitions: `docs/MEASUREMENT.md` sections 9 to 15. Checks: `experiments/session11_measure/VERIFY.md`.
