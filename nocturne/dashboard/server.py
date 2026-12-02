@@ -1,0 +1,249 @@
+"""HTTP layer of the dashboard: static pages, a JSON API over runs, peers, placements and the join tool, run files.
+Standard library only. Every request must carry the Host the server was started on; a POST also needs the header
+X-Nocturne-Dashboard, which a page of another site cannot send. No authentication (ADR-009): bind it on purpose.
+Session 11: /palette.css (the colors of palette.py), POST /api/compare (the report tool over the ticked runs, written
+under experiments/dashboard/compare/<id>/) and /compare/<id>/<file>."""
+import hashlib
+import http.server
+import json
+import mimetypes
+import os
+import re
+import socketserver
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+from ..engines.torch_tp import palette, report
+from . import autoplace, jobs, join, peers
+from .runs import RunIndex, brief
+from .store import Store
+
+STATIC = Path(__file__).with_name("static")
+FILE_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json", ".log": "text/plain; charset=utf-8",
+              ".csv": "text/csv; charset=utf-8", ".yaml": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8"}
+COMPARE_FILES = {"compare.html": "text/html; charset=utf-8", "report.json": "application/json", "report.csv": "text/csv; charset=utf-8",
+                 "compare_timeline.png": "image/png", "compare_states.png": "image/png"}
+COMPARE_ID = re.compile(r"^[0-9a-f]{12}$")
+MAX_COMPARE = 60
+
+
+def code_id() -> str:
+    """A hash of the Python files this server is made of, to tell a copy started before an update from a current one."""
+    h = hashlib.sha256()
+    for d in (Path(__file__).parent, Path(__file__).parents[1] / "placement"):
+        for f in sorted(d.glob("*.py")):
+            h.update(f.name.encode() + f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+CODE = code_id()          # read once, when the server starts: the code it runs, not what is on disk later
+
+
+class App:
+    """The state one server shares between its request threads."""
+
+    def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0):
+        self.store, self.peers_path = store, peers_path
+        models = peers.load_peers(peers_path).get("models") or {}
+        self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
+                                       if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
+        self.listener = join.Listener()
+        self.prober = peers.Prober(store, peers_path, probe_interval or 60.0)
+        self.probing = bool(probe_interval)
+        if self.probing:
+            self.prober.start()
+
+    # ---- GET -------------------------------------------------------------------------------------------------------------
+    def get(self, path: str, q: dict):
+        if path == "/api/version":
+            return {"pid": os.getpid(), "code": CODE}
+        if path == "/api/runs":
+            return {"runs": [brief(s) for s in self.index.all()], "jobs": self.store.jobs()}
+        if path.startswith("/api/runs/"):
+            parts = path.split("/")
+            s = self.index.get(parts[3], parts[4]) if len(parts) == 5 else None
+            return s or (404, {"error": "no such run"})
+        if path == "/api/peers":
+            hours = min(max(float(q.get("hours", 24)), 1.0), 24.0 * 30)
+            return {"peers": peers.overview(self.store, self.index.all(), self.peers_path, hours=hours),
+                    "models": sorted((peers.load_peers(self.peers_path).get("models") or {}).keys()),
+                    "probing": self.probing, "interval_s": self.prober.interval, "hours": hours}
+        if path == "/api/placements":
+            return {"placements": jobs.placements()}
+        if path == "/api/models":
+            return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, self.store.latest()),
+                    "contexts": autoplace.CONTEXTS}
+        if path == "/api/active":
+            return {"active": jobs.live(self.store)}
+        if path == "/api/join":
+            return {"invite": join.invite() if q.get("invite") else None, "listener": self.listener.status(),
+                    "inbox": join.inbox(self.peers_path), "peers": sorted(peers.load_peers(self.peers_path)["peers"])}
+        return 404, {"error": "not found"}
+
+    # ---- POST ------------------------------------------------------------------------------------------------------------
+    def post(self, path: str, body: dict):
+        try:
+            if path == "/api/peers/probe":
+                return {"probes": self.prober.once()}
+            if path == "/api/peers/check":
+                data = peers.load_peers(self.peers_path)["peers"]
+                if body.get("peer") not in data:
+                    return 404, {"error": "no such peer"}
+                return peers.deep_check(body["peer"], data[body["peer"]])
+            if path == "/api/placements/auto":
+                return autoplace.decide(body, self.index.all(), self.peers_path, self.store.latest())
+            if path == "/api/estimate":
+                info = body.get("placement_info")
+                if isinstance(info, dict) and all(k in info for k in ("sha256", "model", "mode", "hosts")):
+                    return jobs.estimate(info, body, self.index.all())
+                pl = next((p for p in jobs.placements() if p["file"] == body.get("placement")), None)
+                return jobs.estimate(pl, body, self.index.all()) if pl else (404, {"error": "unknown placement"})
+            if path == "/api/runs/launch":
+                return jobs.launch(body, self.store, self.index.all(), self.peers_path)
+            if path == "/api/runs/stop":
+                if not self.store.job(str(body.get("run_id"))):
+                    return 400, {"error": "this page stops only the runs it started"}
+                return jobs.stop(str(body.get("run_id")))
+            if path == "/api/placements/save":
+                return jobs.save_placement(str(body.get("name")), str(body.get("yaml") or ""), self.peers_path)
+            if path == "/api/join/listen":
+                return self.listener.start() if body.get("on") else self.listener.stop()
+            if path == "/api/compare":
+                return self.compare(body.get("runs"))
+            if path == "/api/join/apply":
+                return join.apply(str(body.get("report")), str(body.get("peer")), dry_run=bool(body.get("dry_run", True)),
+                                  force=bool(body.get("force")))
+        except (jobs.JobError, join.JoinError, report.ReportError) as e:
+            return 400, {"error": str(e)}
+        return 404, {"error": "not found"}
+
+    def compare(self, ids):
+        """The report tool over the ticked runs. Runs that are the same experiment form one config; the config of the
+        oldest run is the baseline. Nothing is written into a run folder."""
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i.count("/") == 1 for i in ids) or not 2 <= len(set(ids)) <= MAX_COMPARE:
+            return 400, {"error": f"tick 2 to {MAX_COMPARE} runs"}
+        rows = []
+        for i in sorted(set(ids)):
+            s, d = self.index.get(*i.split("/")), self.index.run_dir(*i.split("/"))
+            if not s or not d:
+                return 404, {"error": f"no such run: {i}"}
+            rows.append((s["ts"] or 0, i, d))
+        rows.sort()
+        groups = report.group_runs([d for _, _, d in rows])
+        cid = hashlib.sha256("\n".join(i for _, i, _ in rows).encode()).hexdigest()[:12]
+        try:
+            rep = report.build(groups, self.index.experiments / "dashboard" / "compare" / cid, baseline=groups[0][0] if len(groups) > 1 else None)
+        except ImportError as e:
+            return 400, {"error": f"the figures need matplotlib: {e}. Start the console with the repo's .venv"}
+        return {"id": cid, "url": f"/compare/{cid}/compare.html", "baseline": rep["baseline"],
+                "configs": [{"name": n, "runs": c["runs"]} for n, c in rep["configs"].items()]}
+
+    def compare_file(self, cid: str, name: str) -> Path | None:
+        f = self.index.experiments / "dashboard" / "compare" / cid / name
+        return f if COMPARE_ID.match(cid) and name in COMPARE_FILES and f.is_file() else None
+
+    def run_file(self, session: str, run_id: str, name: str) -> Path | None:
+        d = self.index.run_dir(session, run_id)
+        f = d / name if d else None
+        return f if f and Path(name).name == name and f.suffix in FILE_TYPES and f.is_file() else None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    app: App = None
+    hosts: set = set()
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, result):
+        code, data = result if isinstance(result, tuple) else (200, result)
+        self._send(code, json.dumps(data, default=str).encode(), "application/json")
+
+    def _host_ok(self) -> bool:
+        if self.headers.get("Host") in self.hosts:
+            return True
+        self._json((403, {"error": "this server answers only on the address it was started on"}))
+        return False
+
+    def do_GET(self):
+        if not self._host_ok():
+            return
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+        try:
+            if path.startswith("/api/"):
+                return self._json(self.app.get(path, q))
+            if path.startswith("/files/"):
+                parts = path.split("/")
+                f = self.app.run_file(*parts[2:5]) if len(parts) == 5 else None
+                if not f:
+                    return self._json((404, {"error": "no such file"}))
+                return self._send(200, f.read_bytes(), FILE_TYPES[f.suffix])
+            if path.startswith("/compare/"):
+                parts = path.split("/")
+                f = self.app.compare_file(*parts[2:4]) if len(parts) == 4 else None
+                if not f:
+                    return self._json((404, {"error": "no such file"}))
+                return self._send(200, f.read_bytes(), COMPARE_FILES[f.name])
+            if path == "/palette.css":
+                return self._send(200, f":root {{ {palette.css_vars()} }}\n".encode(), "text/css; charset=utf-8")
+            name = "index.html" if path == "/" else path.lstrip("/")
+            f = (STATIC / name).resolve()
+            if f.parent != STATIC.resolve() or not f.is_file():
+                return self._json((404, {"error": "not found"}))
+            self._send(200, f.read_bytes(), (mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+                       + ("; charset=utf-8" if f.suffix in (".html", ".js", ".css") else ""))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:      # noqa: BLE001 - one bad record must not take the page down
+            self._json((500, {"error": f"{type(e).__name__}: {e}"}))
+
+    def do_POST(self):
+        if not self._host_ok():
+            return
+        if self.headers.get("X-Nocturne-Dashboard") != "1":
+            return self._json((403, {"error": "missing X-Nocturne-Dashboard header"}))
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if 0 < n <= 2_000_000 else {}
+            if not isinstance(body, dict):
+                raise ValueError("the body must be a JSON object")
+        except ValueError as e:
+            return self._json((400, {"error": f"bad request body: {e}"}))
+        try:
+            self._json(self.app.post(urllib.parse.urlsplit(self.path).path, body))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:      # noqa: BLE001
+            self._json((500, {"error": f"{type(e).__name__}: {e}"}))
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def serve(app: App, host: str = "127.0.0.1", port: int = 8095) -> tuple[Server, str]:
+    srv = Server((host, port), type("BoundHandler", (Handler,), {"app": app}))
+    port = srv.server_address[1]
+    names = {host} | ({"localhost", "127.0.0.1"} if host in ("127.0.0.1", "localhost") else set())
+    srv.RequestHandlerClass.hosts = {f"{n}:{port}" for n in names}
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://{host}:{port}/"

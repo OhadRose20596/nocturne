@@ -1,0 +1,252 @@
+"""Index of the recorded runs of our engine: every experiments/*/runs/*/record.json, reduced to what the pages show.
+`summarize` is a pure function of one record; `RunIndex` scans the folders and caches by file time and size."""
+import json
+import re
+import statistics
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXPERIMENTS = ROOT / "experiments"
+PROMPT_SETS = ROOT / "nocturne" / "bench" / "prompts"
+PARTS = ("compute", "host_copy", "send", "allreduce_wait", "recv_wait", "other")
+LOG_TIME = re.compile(r"^(\d\d):(\d\d):(\d\d) ")
+
+
+def model_name(key: str) -> str:
+    name = str(key or "").rstrip("/").rsplit("/", 1)[-1]
+    return name[:-5] if name.endswith(".gguf") else name
+
+
+def mode_of(planned: list[dict]) -> str:
+    """single, PP (one rank per stage), TP (one group), or hybrid (a group and more stages)."""
+    sizes = {}
+    for s in planned or []:
+        sizes[s.get("stage", 0)] = max(sizes.get(s.get("stage", 0), 0), int(s.get("group_size") or 1))
+    if not sizes:
+        return "unknown"
+    if sum(sizes.values()) == 1:
+        return "single"
+    if all(v == 1 for v in sizes.values()):
+        return "PP"
+    return "TP" if len(sizes) == 1 else "hybrid"
+
+
+def parse_date(text: str) -> float | None:
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def log_end(log_text: str, start_ts: float) -> float | None:
+    """Wall time of the last stamped line of coordinator.log. The log holds HH:MM:SS only, so days are counted from
+    the start: every time the clock goes backwards between two lines, one day is added."""
+    start = datetime.fromtimestamp(start_ts)
+    day, prev, last = 0, (start.hour, start.minute, start.second), None
+    for line in log_text.splitlines():
+        m = LOG_TIME.match(line)
+        if not m:
+            continue
+        cur = tuple(int(x) for x in m.groups())
+        if cur < prev:
+            day += 1
+        prev, last = cur, cur
+    if last is None:
+        return None
+    end = start.replace(hour=last[0], minute=last[1], second=last[2], microsecond=0) + timedelta(days=day)
+    return end.timestamp()
+
+
+def pooled_ms_per_step(prompts: list[dict]) -> tuple[float | None, int]:
+    """ms per decode step pooled over prompts. A prompt of n tokens has n - 1 decode steps (the first token is prefill)."""
+    steps = ms = 0.0
+    for p in prompts or []:
+        n = max(len(p.get("tokens") or []) - 1, 0)
+        if n and p.get("ms_per_step") is not None:
+            steps += n
+            ms += n * float(p["ms_per_step"])
+    return (ms / steps if steps else None), int(steps)
+
+
+def summarize(rec: dict, session: str = "", prompt_text: dict | None = None, end_ts: float | None = None,
+              files: list[str] | None = None) -> dict:
+    """One record reduced for the pages. `prompt_text` maps prompt id to its text, `end_ts` is the wall time the run
+    ended, `files` the names in the run folder. All three are optional; nothing here reads a file."""
+    prompt_text = prompt_text or {}
+    planned = rec.get("planned") or []
+    ranks = {r.get("name"): r for r in rec.get("ranks") or []}
+    tl = rec.get("timeline") if isinstance(rec.get("timeline"), dict) else {}
+    per_rank_ms = tl.get("per_rank_ms_per_step") or {}
+    ship = (rec.get("shipping") or {}).get("ranks") or {}
+    ts = parse_date(rec.get("date"))
+    prompts = rec.get("prompts") or []
+    ms_step, steps = pooled_ms_per_step(prompts)
+    requests = {r.get("rid"): r for r in rec.get("requests") or []}
+
+    out_ranks = []
+    for s in planned:
+        name = s.get("name")
+        r, t, sh, pl = ranks.get(name) or {}, per_rank_ms.get(name) or {}, ship.get(name) or {}, s.get("planned") or {}
+        row = {"name": name, "host": s.get("host"), "device": s.get("device"), "stage": s.get("stage_name") or s.get("stage"),
+               "group_size": s.get("group_size"), "layers": s.get("layers"), "heads": [s.get("q0"), s.get("q1")],
+               "planned_bytes": pl.get("total"), "weight_bytes": pl.get("weights"), "loaded_bytes": r.get("loaded_tensor_bytes"),
+               "peak_bytes": r.get("lifetime_max_phys_footprint_bytes") or r.get("driver_allocated_bytes"),
+               "load_s": r.get("load_s"), "shipped_bytes": sh.get("shipped_bytes"), "cache_bytes": sh.get("cache_bytes"),
+               "ship_s": sh.get("ship_s")}
+        if t:
+            row["ms"] = {k: t.get(k) for k in PARTS + ("total_ms",)}
+        out_ranks.append(row)
+
+    out_prompts, gen_s, ttft = [], 0.0, []
+    for p in prompts:
+        n = len(p.get("tokens") or [])
+        q = requests.get(p.get("id"))
+        item = {"id": p.get("id"), "kind": p.get("kind"), "prompt": prompt_text.get(p.get("id")), "text": p.get("text"),
+                "prompt_tokens": p.get("prompt_n"), "tokens": n, "finish": p.get("finish"), "ms_per_step": p.get("ms_per_step"),
+                "score": p.get("score")}
+        if q and q.get("t1_mono_ns") and q.get("t0_mono_ns"):
+            item["total_s"] = (q["t1_mono_ns"] - q["t0_mono_ns"]) / 1e9
+            if q.get("first_token_mono_ns"):
+                item["first_token_s"] = (q["first_token_mono_ns"] - q["t0_mono_ns"]) / 1e9
+                ttft.append(item["first_token_s"])
+            gen_s += item["total_s"]
+        elif p.get("ms_per_step") is not None:
+            gen_s += max(n - 1, 0) * float(p["ms_per_step"]) / 1000.0
+        out_prompts.append(item)
+
+    scores = [p["score"] for p in prompts if p.get("score") is not None]
+    corr = None
+    for ref, c in (rec.get("correctness") or {}).items():
+        if isinstance(c, dict) and "identical" in c:
+            corr = {"reference": c.get("reference") or ref, "identical": c.get("identical"), "of": c.get("of"),
+                    "criterion_met": c.get("criterion_met")}
+            break
+    frames = rec.get("frames") or {}
+    hosts = []
+    for s in planned:
+        if s.get("host") not in hosts:
+            hosts.append(s.get("host"))
+    wall_s = end_ts - ts if (end_ts and ts and end_ts >= ts) else None
+    model_key = (rec.get("model") or {}).get("key") or ""
+    return {
+        "id": f"{session}/{rec.get('run_id')}", "session": session, "run_id": rec.get("run_id"), "date": rec.get("date"), "ts": ts,
+        "outcome": rec.get("outcome") or "unfinished", "error": rec.get("error"),
+        "model": model_name(model_key), "model_path": model_key, "mode": mode_of(planned),
+        "coordinator": (rec.get("coordinator") or {}).get("host") or (planned[0].get("host") if planned else None),
+        "hosts": hosts, "n_ranks": len(planned), "placement_file": (rec.get("placement") or {}).get("file"),
+        "placement_sha": (rec.get("placement") or {}).get("sha256"),
+        "prompts_n": len(prompts), "tokens_out": sum(len(p.get("tokens") or []) for p in prompts), "decode_steps": steps,
+        "ms_per_step": ms_step, "tok_per_s": (1000.0 / ms_step) if ms_step else None,
+        "wall_s": wall_s, "load_s": rec.get("load_s"), "gen_s": gen_s or None,
+        "first_token_s": statistics.median(ttft) if ttft else None,
+        "bytes_per_step": frames.get("bytes_per_step"), "frames_per_step": frames.get("measured_per_step"),
+        "frames_predicted": (frames.get("predicted") or {}).get("total"), "formula_holds": frames.get("formula_holds"),
+        "shipped_bytes": sum(int(v.get("shipped_bytes") or 0) for v in ship.values()) if ship else None,
+        "ship_s": (rec.get("shipping") or {}).get("ship_s"),
+        "accuracy": (sum(scores) / len(scores)) if scores else None, "correctness": corr,
+        "has_timeline": bool(per_rank_ms), "timeline_error": tl.get("error"),
+        "has_card": "run_card.html" in (files or []), "states": device_states(tl.get("partition")),
+        "git": (rec.get("git") or {}).get("sha", "")[:7], "args": {k: (rec.get("args") or {}).get(k) for k in
+                                                                  ("subset", "tokens", "long", "fixed", "timeline", "ship_weights")},
+        "ranks": out_ranks, "prompts": out_prompts, "files": files or [],
+    }
+
+
+def device_states(part: dict | None) -> list[dict]:
+    """Per device, the five states of the inference window in ms (timeline.partition, session 11). Empty for older runs."""
+    out = []
+    for name, row in ((part or {}).get("per_device") or {}).items():
+        w = row.get("window") or {}
+        if w.get("window_ns"):
+            out.append({"device": name, "ranks": row.get("ranks"), "window_ms": w["window_ns"] / 1e6, "exact": w.get("exact"),
+                        "ms": {k: v / 1e6 for k, v in (w.get("ns") or {}).items()}})
+    return out
+
+
+def brief(s: dict) -> dict:
+    """The list row: the summary without prompt texts and file names."""
+    return {k: v for k, v in s.items() if k not in ("prompts", "files", "args")}
+
+
+def load_prompt_sets() -> dict:
+    out = {}
+    for f in sorted(PROMPT_SETS.glob("*.jsonl")):
+        for line in f.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("id") and row.get("prompt"):
+                out[row["id"]] = row["prompt"]
+    return out
+
+
+class RunIndex:
+    def __init__(self, experiments: Path = EXPERIMENTS, aliases: dict | None = None):
+        """`aliases` maps a model key of peers.yaml to its path, so a run that named the key and a run that named the
+        file count as the same model."""
+        self.experiments = Path(experiments)
+        self.aliases = aliases or {}
+        self._cache: dict[str, tuple[tuple, dict]] = {}
+        self._lock = threading.Lock()
+        self._sets = None
+        self._listed: tuple[float, list[dict]] = (0.0, [])
+
+    def _prompt_text(self, run_dir: Path) -> dict:
+        if self._sets is None:
+            self._sets = load_prompt_sets()
+        text = dict(self._sets)
+        job = run_dir / "job.json"
+        if job.exists():
+            try:
+                text.update({q["id"]: q["prompt"] for q in json.loads(job.read_text()).get("prompts") or [] if q.get("prompt")})
+            except (ValueError, KeyError, OSError):
+                pass
+        return text
+
+    def _load(self, path: Path) -> dict | None:
+        try:
+            st = path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            hit = self._cache.get(str(path))
+            if hit and hit[0] == key:
+                return hit[1]
+            rec = json.loads(path.read_text())
+            mkey = (rec.get("model") or {}).get("key")
+            if mkey in self.aliases:
+                rec["model"] = {**rec["model"], "key": self.aliases[mkey]}
+            run_dir = path.parent
+            ts = parse_date(rec.get("date"))
+            end = None
+            log = run_dir / "coordinator.log"
+            if ts and log.exists():
+                end = log_end(log.read_text(errors="replace"), ts)
+            s = summarize(rec, session=run_dir.parent.parent.name, prompt_text=self._prompt_text(run_dir), end_ts=end,
+                          files=sorted(f.name for f in run_dir.iterdir() if f.is_file()))
+            self._cache[str(path)] = (key, s)
+            return s
+        except (OSError, ValueError):       # a file still in the cloud, or half written by a run in flight
+            return None
+
+    def all(self, max_age: float = 5.0) -> list[dict]:
+        with self._lock:
+            if time.time() - self._listed[0] < max_age:
+                return self._listed[1]
+            rows = [s for s in (self._load(p) for p in self.experiments.glob("*/runs/*/record.json")) if s]
+            rows.sort(key=lambda s: s["ts"] or 0, reverse=True)
+            self._listed = (time.time(), rows)
+            return rows
+
+    def get(self, session: str, run_id: str) -> dict | None:
+        for s in self.all():
+            if s["session"] == session and s["run_id"] == run_id:
+                return s
+        return None
+
+    def run_dir(self, session: str, run_id: str) -> Path | None:
+        d = (self.experiments / session / "runs" / run_id).resolve()
+        ok = d.is_dir() and d.parent.name == "runs" and d.parent.parent.parent == self.experiments.resolve()
+        return d if ok else None
