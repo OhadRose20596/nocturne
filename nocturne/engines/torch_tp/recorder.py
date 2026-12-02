@@ -30,7 +30,9 @@ from .clock import now_ns
 COLS = ("kind", "t0_ns", "t1_ns", "step", "req", "peer", "bytes", "tokens", "slot", "ch")
 CH_GROUP, CH_PIPE, CH_CTL = "g", "p", "c"      # which socket to that peer: the group link, the pipeline link, the control link
 KINDS = ("compute", "host_copy", "send", "recv_wait", "allreduce_wait", "other")
-ASYNC_KINDS = ("tx_wait", "tx_send")      # spans of the sender thread (--async-send); they overlap the spans above
+ASYNC_KINDS = ("tx_wait", "tx_send")      # spans of a sending thread; they overlap the spans above. tx_wait: only --async-send.
+                                          # tx_send: also an all-reduce frame that left on a thread (hybrid.FrameThread):
+                                          # too large to send inline, or behind a frame that is still leaving
 INTERVAL_S = 0.02
 GPU_INTERVAL_MS = 100
 
@@ -79,6 +81,19 @@ class Recorder:
         t = now_ns()
         self.ev.append((kind, self.t, t, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch))
         self.t = t
+
+    def lap_to(self, kind: str, t1: int, peer: str | None = None, nbytes: int = 0, ch: str | None = None) -> None:
+        """A wait that ended at `t1` on another thread: the reader thread had the frame off the socket then, whenever this
+        thread came to take it. The span runs from the cursor to t1 and the cursor moves there. A frame that was
+        complete before the cursor was not waited for: its span has no length, at t1."""
+        t1 = min(int(t1), now_ns())
+        t0 = min(self.t, t1)
+        self.ev.append((kind, t0, t1, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch))
+        self.t = max(self.t, t1)
+
+    def ctx(self) -> tuple:
+        """The context of the step in work, for a span another thread records later (span)."""
+        return (self.step, self.req, self.tokens, self.slot)
 
     def span(self, kind: str, t0: int, t1: int, ctx: tuple | None, peer: str | None = None, nbytes: int = 0,
              ch: str | None = None) -> None:

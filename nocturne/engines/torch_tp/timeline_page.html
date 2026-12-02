@@ -175,7 +175,7 @@ function niceTicks(a, b, n) { const span = b - a || 1, raw = span / n, p = Math.
   if (D.overlap && D.overlap.async_send) $("tl-note").textContent += " This run sent off the compute thread: the compute row is the time of the compute thread, which no longer waits for the device, and the sender thread has its own row.";
   const K = D.kinds, isTx = k => K[k] === "tx_wait" || K[k] === "tx_send";
   const hasTx = D.spans.some(sp => isTx(sp[1])), hasFl = (D.flights || []).length > 0;
-  const rowNames = ["compute", "communication"].concat(hasTx ? ["sender thread"] : []).concat(hasFl ? ["in flight"] : []);
+  const rowNames = ["compute", "communication"].concat(hasTx ? ["sending thread"] : []).concat(hasFl ? ["in flight"] : []);
   const txRow = hasTx ? 2 : -1, flRow = hasFl ? rowNames.length - 1 : -1, nr = rowNames.length;
   const rows = R.map(() => rowNames.map(() => []));
   D.spans.forEach(sp => rows[sp[0]][K[sp[1]] === "compute" ? 0 : isTx(sp[1]) ? txRow : 1].push(sp));
@@ -216,7 +216,7 @@ function niceTicks(a, b, n) { const span = b - a || 1, raw = span / n, p = Math.
   }
   draw();
   const label = { compute: "compute", host_copy: "copy between device and host", send: "send to", recv_wait: "wait for", allreduce_wait: "wait for (all-reduce)",
-                  tx_wait: "sender thread: wait for the tensor on the host", tx_send: "sender thread: send to", out: "frame in flight to", in: "frame in flight from" };
+                  tx_wait: "sender thread: wait for the tensor on the host", tx_send: "sending thread: send to", out: "frame in flight to", in: "frame in flight from" };
   $("tl").addEventListener("mousemove", ev => {
     const svg = $("tl").querySelector("svg"), bb = svg.getBoundingClientRect(), sx = W / bb.width, px = (ev.clientX - bb.left) * sx, py = (ev.clientY - bb.top) * sx;
     const k = Math.floor((py - top) / (pair + gap)); if (k < 0 || k >= R.length || px < L) return hideTip();

@@ -20,9 +20,12 @@ from pathlib import Path
 
 from . import clock
 from .recorder import ASYNC_KINDS, COLS, KINDS
+from .runconfig import device_key
 
 WAITS = ("recv_wait", "allreduce_wait")
-SENDS = ("send", "tx_send")            # a frame leaves: on the compute thread, or on the sender thread (--async-send)
+SENDS = ("send", "tx_send")            # a frame leaves: on the compute thread, or on a sending thread (--async-send, or an
+                                       # all-reduce frame too large to send inline)
+ASYNC_MARK = "tx_wait"                 # only the sender thread of --async-send records it, and only when it waits for a copy
 ALL_KINDS = KINDS + ASYNC_KINDS
 TEMPLATE = Path(__file__).with_name("timeline_page.html")
 
@@ -191,7 +194,9 @@ def socket_pairs(run: dict) -> dict:
 
 
 def in_flight(run: dict) -> dict:
-    """{"A -> B": {"frames": [[t0, t1, bytes, req, slot], ...], "sent": n, "received": n, "bytes_match": bool}}. A
+    """{"A -> B": {"frames": [[t0, t1, bytes, req, slot], ...], "sends": [[t0, bytes, req], ...], "sent": n,
+    "received": n, "bytes_match": bool}}. `sends` is every frame the sender recorded, matched or not: what a byte
+    total must be made of. A
     frame is in flight from the start of its send at A until B has read it (the end of B's wait for it). The k-th send
     on a socket is the k-th receive on it: a socket keeps its order and each side records its frames in that order. Two
     ranks can share two sockets (a first stage rank with head rows has a group link and a control link to the
@@ -202,17 +207,26 @@ def in_flight(run: dict) -> dict:
     for key in sorted(pairs, key=lambda k: (k[0], k[1], k[2] or "")):
         s, r = pairs[key]
         frames = [[a["t0"], max(a["t0"], b["t1"]), a["bytes"], a["req"], a.get("slot", 0)] for a, b in zip(s, r)]
-        o = out.setdefault(f"{key[0]} -> {key[1]}", {"from": key[0], "to": key[1], "frames": [], "sent": 0, "received": 0, "bytes_match": True})
+        o = out.setdefault(f"{key[0]} -> {key[1]}", {"from": key[0], "to": key[1], "frames": [], "sends": [], "sent": 0, "received": 0,
+                                                     "bytes_match": True})
         o["frames"] += frames
+        o["sends"] += [[a["t0"], a["bytes"], a["req"]] for a in s]
         o["sent"] += len(s)
         o["received"] += len(r)
         o["bytes_match"] = o["bytes_match"] and len(s) == len(r) and all(a["bytes"] == b["bytes"] for a, b in zip(s, r))
     for o in out.values():
         o["frames"].sort()
+        o["sends"].sort()
     return out
 
 
-def overlap(run: dict, requests: list[dict] | None = None, flights: dict | None = None) -> dict | None:
+def sent_in_background(run: dict, async_send: bool | None = None) -> bool:
+    """Did the run send off the compute thread (--async-send)? The record says so (`async_send`). The spans alone show
+    it only when the sender waited for a copy (tx_wait); with the copy made inline (MPS, CPU) they do not."""
+    return bool(async_send) or any(e["kind"] == ASYNC_MARK for rk in run["ranks"] for e in rk["events"])
+
+
+def overlap(run: dict, requests: list[dict] | None = None, flights: dict | None = None, async_send: bool | None = None) -> dict | None:
     """Busy share and overlap share per rank and per device, over the time in which at least one request is in work
     (the union of the requests' intervals on the coordinator clock; without a request list, the coordinator's steps).
     busy: computing. overlap: computing while a frame the rank sent (out), or one addressed to it (in), is in flight."""
@@ -247,18 +261,22 @@ def overlap(run: dict, requests: list[dict] | None = None, flights: dict | None 
         o = [(f[0], f[1]) for l in flights.values() if l["from"] == m["rank"] for f in l["frames"]]
         i = [(f[0], f[1]) for l in flights.values() if l["to"] == m["rank"] for f in l["frames"]]
         per_rank[m["rank"]] = dict(shares(comp, o, i), host=m["host"], device=m["device"])
-        d = dev.setdefault(f"{m['host']} {m['device']}", {"ranks": [], "comp": [], "out": [], "in": []})
+        d = dev.setdefault(device_key(m["host"], m["device"]), {"ranks": [], "comp": [], "out": [], "in": []})
         d["ranks"].append(m["rank"])
         d["comp"] += comp
         d["out"] += o
         d["in"] += i
     per_device = {k: dict(shares(d["comp"], d["out"], d["in"]), ranks=d["ranks"]) for k, d in dev.items()}
-    links = {k: {"frames": len(l["frames"]), "sent": l["sent"], "received": l["received"], "bytes_match": l["bytes_match"],
-                 "in_flight_ms_mean": length([(f[0], f[1]) for f in l["frames"]]) / len(l["frames"]) / 1e6 if l["frames"] and k not in unmatched else None}
-             for k, l in flights.items()}
+    warm = warmup_reqs(requests)        # `sent` and `received` count every frame of the socket (the match needs them all);
+    links = {}                          # `frames` and the mean are of the counted requests only
+    for k, l in flights.items():
+        fr = [f for f in l["frames"] if f[3] not in warm]
+        links[k] = {"frames": len(fr), "warmup_frames": len(l["frames"]) - len(fr), "sent": l["sent"], "received": l["received"],
+                    "bytes_match": l["bytes_match"],
+                    "in_flight_ms_mean": sum(f[1] - f[0] for f in fr) / len(fr) / 1e6 if fr and k not in unmatched else None}
     return {"window_ms": total / 1e6, "per_rank": per_rank, "per_device": per_device, "links": links,
             "unmatched_links": unmatched,
-            "async_send": any(e["kind"] in ASYNC_KINDS for rk in run["ranks"] for e in rk["events"])}
+            "async_send": sent_in_background(run, async_send)}
 
 
 # ---- phases: setup, requests, teardown (session 11, M1) --------------------------------------------------------------------
@@ -298,7 +316,8 @@ def phases(run: dict, requests: list[dict] | None = None) -> dict:
     spans: what each process recorded outside the steps (recorder phases). requests: the prefill and the decode
     interval of every request, warm-up requests marked. inference: the window of the counted requests. setup: from the
     first recorded span to the start of the inference window, so the warm-up requests are inside it. teardown: as
-    recorded by the coordinator.
+    recorded by the coordinator. post: from the last token to the start of the teardown (the counters, the frame checks,
+    the logits file, the end clock measurement), so setup, inference, post and teardown follow each other with no gap.
     A file from before session 11 has no spans: `recorded` is False and only the requests and the window are given."""
     spans = []
     for rk in run["ranks"]:
@@ -319,7 +338,7 @@ def phases(run: dict, requests: list[dict] | None = None) -> dict:
     win = inference_window(run, requests)
     out = {"clock": "coordinator monotonic ns", "recorded": bool(spans), "spans": spans, "requests": reqs,
            "inference": {"start_ns": win[0], "end_ns": win[1], "ms": (win[1] - win[0]) / 1e6} if win else None,
-           "setup": None, "teardown": None}
+           "setup": None, "post": None, "teardown": None}
     first = [r[k]["start_ns"] for r in reqs for k in ("prefill",) if r[k]]
     if spans and (first or win):
         a, b = min(x["start_ns"] for x in spans), win[0] if win else min(first)
@@ -327,6 +346,10 @@ def phases(run: dict, requests: list[dict] | None = None) -> dict:
     td = [x for x in spans if x["name"] == "teardown"]
     if td:
         out["teardown"] = {"start_ns": td[0]["start_ns"], "end_ns": td[0]["end_ns"], "ms": td[0]["ms"]}
+    after = [x["end_ns"] for x in spans if win and x["start_ns"] >= win[1] and x["name"] != "teardown"]
+    if spans and win and (td or after):
+        b = max(td[0]["start_ns"] if td else max(after), win[1])
+        out["post"] = {"start_ns": win[1], "end_ns": b, "ms": (b - win[1]) / 1e6}
     lo = min([x["start_ns"] for x in spans] + ([win[0]] if win else []) + first, default=None)
     hi = max([x["end_ns"] for x in spans] + ([win[1]] if win else []), default=None)
     out["run"] = {"start_ns": lo, "end_ns": hi, "ms": (hi - lo) / 1e6} if lo is not None else None
@@ -394,7 +417,7 @@ def device_states(events: list, win: list, bounds: dict | None = None, own_fligh
       compute    inside a compute span
       transfer   inside a host_copy, send, tx_send or tx_wait span
       net_wait   inside a wait span, after the sender started to send the frame it waits for
-      peer_wait  inside a wait span, before that
+      peer_wait  inside a wait span, before that: the sender had not started to send (it computes, or it waits itself)
       idle       no span, or the coordinator's Python between steps
     Returns the interval lists per state and: `near_split` (time within one clock bound of a split point), `unsplit`
     (wait time on a link whose frames could not be matched; counted as net_wait), `hidden_comm` (compute time during
@@ -436,6 +459,23 @@ def device_states(events: list, win: list, bounds: dict | None = None, own_fligh
     return out
 
 
+SPLIT_LIMIT = 0.20      # more of the two waits than this near their split point: the split is not read
+
+
+def split_reliable(row: dict) -> bool:
+    """Can the two waits of a state row be told apart? Not when more than SPLIT_LIMIT of their time lies within one
+    clock bound of the point that divides them. A row with no wait has nothing to tell apart. Compute and transfer
+    do not depend on it."""
+    s = row.get("near_split_share_of_wait")
+    return s is None or s <= SPLIT_LIMIT
+
+
+def pair_bound_ns(part: dict, dev: str) -> float:
+    """The largest clock bound a wait of this device can have: the bound of one of its ranks plus that of another rank."""
+    b = part.get("bounds_ns") or {}
+    return max(((b.get(r) or 0) + (b.get(q) or 0) for r in part["per_device"][dev]["ranks"] for q in b if q != r), default=0)
+
+
 def _state_row(st: dict, win: list) -> dict:
     total = length(win)
     ns = {k: length(st["intervals"][k]) for k in STATES}
@@ -444,11 +484,14 @@ def _state_row(st: dict, win: list) -> dict:
             "share": {k: ns[k] / total if total else None for k in STATES}, "groups_ns": grp,
             "groups_share": {g: v / total if total else None for g, v in grp.items()},
             "utilization": ns["compute"] / total if total else None,
-            "hidden_comm_ns": st["hidden_comm"], "near_split_ns": st["near_split"], "unsplit_wait_ns": st["unsplit"]}
+            "hidden_comm_ns": st["hidden_comm"], "near_split_ns": st["near_split"], "unsplit_wait_ns": st["unsplit"],
+            # the share of the two waits that lies within one clock bound of their split point: how far the split can be read
+            "wait_ns": ns["net_wait"] + ns["peer_wait"],
+            "near_split_share_of_wait": st["near_split"] / (ns["net_wait"] + ns["peer_wait"]) if ns["net_wait"] + ns["peer_wait"] else None}
 
 
 def partition(run: dict, requests: list[dict] | None = None, clocks: dict | None = None, flights: dict | None = None,
-              intervals: bool = False) -> dict | None:
+              intervals: bool = False, async_send: bool | None = None) -> dict | None:
     """Per device (the union of its ranks): the five states over the inference window, and the same over the prefill
     time and the decode time of the counted requests. The five parts of each add up to their window exactly: all
     times are rounded to whole ns first and the lists are disjoint by construction; `exact` says the sum was checked.
@@ -475,7 +518,7 @@ def partition(run: dict, requests: list[dict] | None = None, clocks: dict | None
     dev: dict[str, dict] = {}
     for rk in run["ranks"]:
         m = rk["meta"]
-        d = dev.setdefault(f"{m['host']} {m['device']}", {"host": m["host"], "device": m["device"], "ranks": [], "events": []})
+        d = dev.setdefault(device_key(m["host"], m["device"]), {"host": m["host"], "device": m["device"], "ranks": [], "events": []})
         d["ranks"].append(m["rank"])
         for e in rk["events"]:
             e["rank"] = m["rank"]
@@ -484,7 +527,7 @@ def partition(run: dict, requests: list[dict] | None = None, clocks: dict | None
            "window": {"start_ns": win[0][0], "end_ns": win[0][1], "ms": length(win) / 1e6},
            "phase_window_ms": {ph: length(v) / 1e6 for ph, v in ph_win.items()},
            "bounds_ns": bounds, "unmatched_links": unmatched, "per_device": {},
-           "async_send": any(e["kind"] in ASYNC_KINDS for rk in run["ranks"] for e in rk["events"])}
+           "async_send": sent_in_background(run, async_send)}
     for name, d in dev.items():
         own = None
         if not any(l["from"] in d["ranks"] for k, l in flights.items() if k in unmatched):
@@ -655,8 +698,9 @@ def write_html(data: dict, path: Path) -> None:
 
 # ---- entry -------------------------------------------------------------------------------------------------------------------
 def build(run_dir: str | Path, clocks: dict | None = None, requests: list[dict] | None = None, info: dict | None = None,
-          req: int | None = None, from_step: int | None = None, steps: int = 3) -> dict | None:
-    """Write the four outputs into the run folder; returns the summary that goes into record.json (None without events)."""
+          req: int | None = None, from_step: int | None = None, steps: int = 3, async_send: bool | None = None) -> dict | None:
+    """Write the four outputs into the run folder; returns the summary that goes into record.json (None without events).
+    `async_send`: whether the run had --async-send, from its record."""
     d = Path(run_dir)
     run = load(d, clocks)
     if not run["ranks"]:
@@ -669,11 +713,11 @@ def build(run_dir: str | Path, clocks: dict | None = None, requests: list[dict] 
         json.dump(trace(run), f, separators=(",", ":"))
     window = pick_window(rows, req, from_step, steps)
     flights = in_flight(run)
-    over = overlap(run, requests, flights)
+    over = overlap(run, requests, flights, async_send)
     write_html(page_data(run, rows, summ, clocks or {}, hosts, info or {}, window, flights, over), d / "timeline.html")
     summ["overlap"] = over
     summ["phases"] = phases(run, requests)
-    summ["partition"] = partition(run, requests, clocks, flights)
+    summ["partition"] = partition(run, requests, clocks, flights, async_send=async_send)
     summ.update({"hosts": hosts, "events": {rk["meta"]["rank"]: len(rk["events"]) for rk in run["ranks"]},
                  "all_bytes": all_bytes(run, warmup_reqs(requests)),
                  "files": ["trace.json.gz", "breakdown.csv", "timeline.html"] + sorted(p.name for p in d.glob("timeline_*.jsonl*")) +
@@ -693,7 +737,8 @@ def main(argv=None) -> int:
     rec = json.loads(rec_path.read_text()) if rec_path.exists() else {}
     info = {"run_id": rec.get("run_id"), "model": (rec.get("model") or {}).get("key"), "placement": (rec.get("placement") or {}).get("file"),
             "date": rec.get("date")}
-    s = build(a.run_dir, rec.get("clock"), rec.get("requests"), info, a.req, a.from_step, a.steps)
+    asyn = bool((rec.get("overlap") or {}).get("async_send") or (rec.get("args") or {}).get("async_send"))
+    s = build(a.run_dir, rec.get("clock"), rec.get("requests"), info, a.req, a.from_step, a.steps, async_send=asyn)
     if s is None:
         print(f"no timeline_*.jsonl.gz in {a.run_dir}")
         return 1

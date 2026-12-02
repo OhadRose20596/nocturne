@@ -33,7 +33,7 @@ Every chart has a table view with the same numbers.
 Session 11 added two things to the Runs page and nothing else.
 
 - A run page has a button "Open run card" when the run folder holds `run_card.html` (a run with `--timeline`, `docs/MEASUREMENT.md` section 13). It also shows a chart "Where the time of each device went": the five device states of section 10, from `timeline.partition` in the record.
-- The runs list has a Compare column. Tick two or more runs and press Compare. The server runs the report tool of section 14 over them and gives a link to the page. Runs of the same experiment become one config, and the config of the oldest run is the baseline. The files go to `experiments/dashboard/compare/<id>/`; no run folder is touched. If the runs cannot be grouped, the page shows the reason the report tool gave.
+- The runs list has a Compare column. Tick two or more runs and press Compare. The server runs the report tool of section 14 over them and gives a link to the page. Runs that did not complete are left out and named next to the link; if none of the ticked runs completed the server answers with that reason. Runs of the same experiment become one config, and the config of the oldest run is the baseline. "The same experiment" goes by the prompts that were executed, so a run with prompts of your own is never averaged with a run of the default set. A run from before session 10 has no record of its prompts (no workload id and no job file). Such a run becomes a config of its own with one run, and the page and the line next to the link say so. The files go to `experiments/dashboard/compare/<id>/`; no run folder is touched. If the runs cannot be grouped, the page shows the reason the report tool gave.
 
 Colors. The device states use the colors of `nocturne/engines/torch_tp/palette.py`, served as `/palette.css`, so the page, the run card and the report agree. The older chart of the four parts of a step per rank keeps its own colors: it shows span kinds per rank, not device states.
 
@@ -141,7 +141,7 @@ The definitions are in `docs/MEASUREMENT.md`. The run page adds only these:
 - Per decode step: pooled over prompts. A prompt of n tokens has n - 1 decode steps.
 - The four parts of a step, per rank: compute (with "other"), copy to host and send, wait for the group (all-reduce), wait for input. They exist only for runs recorded with a timeline.
   Wait for input is mostly the time the other stages compute. It is not network time alone.
-- Device states: `timeline.partition` of the record, the inference window, in ms per device. The run card splits the wait into waiting for a peer and waiting with data in flight (`docs/MEASUREMENT.md` section 10).
+- Device states: `timeline.partition` of the record, the inference window, in ms per device. The run card splits the wait into "wait, peer has not started to send" and wait with data in flight (`docs/MEASUREMENT.md` section 10).
 
 ## Files
 

@@ -314,10 +314,13 @@ class FrameThread(threading.Thread):
     all-reduce frames apart by their order alone, so a frame behind one that failed is not sent. A failure is kept in
     `error` and closes the link: a receive blocked on it wakes on both sides, and recv_sum raises the error."""
 
-    def __init__(self, prev: "FrameThread | None", link: transport.Link, data: bytes, dt: str, shape: tuple, dec: bool):
+    def __init__(self, prev: "FrameThread | None", link: transport.Link, data: bytes, dt: str, shape: tuple, dec: bool,
+                 rec: Recorder | None = None, peer: str | None = None, nbytes: int = 0):
         super().__init__(daemon=True)
         self.prev, self.link, self.frame = prev, link, (data, dt, shape, dec)
         self.error: BaseException | None = None
+        # the span of this frame: its own send time on this thread, with the step it belongs to (taken at the handoff)
+        self.mark = (rec, rec.ctx(), peer, nbytes) if rec else None
         self.start()
 
     def run(self) -> None:
@@ -327,7 +330,11 @@ class FrameThread(threading.Thread):
                 self.prev.join()
                 if self.prev.error is not None:
                     raise ConnectionError("the frame before this one on the link was not sent") from self.prev.error
+            t0 = clock.now_ns() if self.mark else 0
             self.link.send(transport.KIND_ALLREDUCE, data, dt, shape, decode=dec)
+            if self.mark:
+                rec, ctx, peer, nbytes = self.mark
+                rec.span("tx_send", t0, clock.now_ns(), ctx, peer, nbytes, CH_GROUP)
         except BaseException as e:      # noqa: BLE001 - kept for the compute thread; the closed link wakes it
             self.error = e
             self.link.close()
@@ -399,12 +406,14 @@ class GroupComm(Comm):
             self._out[r] = out + len(wire)
             if prev is None and self.links[r].fits_inline(len(wire), out):
                 self.links[r].send(transport.KIND_ALLREDUCE, wire, dt, tuple(xc.shape), decode=dec)
+                if rec:
+                    rec.lap("send", self.names.get(r), nb, CH_GROUP)
             else:
                 # on a thread; behind `prev` when the first frame of a pair is still leaving: it must not be overtaken on the link
-                self._tail[r] = FrameThread(prev, self.links[r], bytes(wire), dt, tuple(xc.shape), dec)
+                self._tail[r] = FrameThread(prev, self.links[r], bytes(wire), dt, tuple(xc.shape), dec, rec, self.names.get(r), nb)
                 pending.append(self._tail[r])
-            if rec:
-                rec.lap("send", self.names.get(r), nb, CH_GROUP)
+                if rec:                 # the handoff is a copy; the frame's send is the thread's own span (tx_send)
+                    rec.lap("host_copy")
         return (x.dtype, xc, pending, tag, len(wire))
 
     def recv_sum(self, ticket) -> torch.Tensor:
@@ -944,8 +953,8 @@ class HeadReader:
     review of part 3, finding 1). This thread reads the control links of the remote head ranks into a queue; the
     scheduler takes the frames from the queue. It touches sockets only, never the device."""
 
-    def __init__(self, links: dict, decode):
-        self.links, self.decode = links, decode       # {socket: (rank spec, Link)}; decode(kind, aux0, aux1) for the counters
+    def __init__(self, links: dict, decode, stamp: bool = False):
+        self.links, self.decode, self.stamp = links, decode, stamp       # {socket: (rank spec, Link)}; decode(kind, aux0, aux1) for the counters; stamp: a recorder wants the read time
         self.q: queue.Queue = queue.Queue()
         self._wake_r, self._wake_w = socket.socketpair()
         self.thread = threading.Thread(target=self._loop, daemon=True, name="nocturne-head-reader")
@@ -961,9 +970,9 @@ class HeadReader:
                 for sock in got:
                     sp, link = self.links[sock]
                     frame = link.recv(decode=self.decode)
-                    self.q.put((sp, link.last_recv, frame))
+                    self.q.put((sp, link.last_recv, frame, clock.now_ns() if self.stamp else 0))      # the time the frame was off the socket
         except BaseException as e:      # noqa: BLE001 - raised by the scheduler when it takes this entry
-            self.q.put((None, 0, e))
+            self.q.put((None, 0, e, 0))
 
     def stop(self) -> None:
         try:
@@ -1328,7 +1337,7 @@ class Coordinator:
             first = block
             while True:
                 try:
-                    sp, nbytes, frame = reader.q.get(first, CTL_TIMEOUT_S if first else None)
+                    sp, nbytes, frame, t_read = reader.q.get(first, CTL_TIMEOUT_S if first else None)
                 except queue.Empty:
                     if first:
                         raise TimeoutError(f"no head result in {CTL_TIMEOUT_S:.0f} s") from None
@@ -1347,14 +1356,14 @@ class Coordinator:
                     raise RuntimeError(f"head frame from {sp.name} for slot {s}, which waits for none")
                 if rec:
                     rec.use(st["ctx"])
-                    rec.lap("recv_wait", sp.name, nbytes, CH_CTL)
+                    rec.lap_to("recv_wait", t_read, sp.name, nbytes, CH_CTL)      # the wait ended when the reader had the frame
                 st["cands"].append((bits_f32(aux1), aux0 & IDX_MASK))
                 if st["want_logits"]:
                     st["parts"].append((sp.head_rows[0], _from_wire(payload, shape, dtype).float()))
                 if len(st["cands"]) == n_heads:
                     complete(s)
 
-        reader = HeadReader({self.ctl[sp.gid].sock: (sp, self.ctl[sp.gid]) for sp in self.head_remote}, head_is_decode) if self.head_remote else None
+        reader = HeadReader({self.ctl[sp.gid].sock: (sp, self.ctl[sp.gid]) for sp in self.head_remote}, head_is_decode, stamp=bool(rec)) if self.head_remote else None
         try:
             for s in range(self.slots):
                 start(s)

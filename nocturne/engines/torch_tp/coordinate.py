@@ -81,6 +81,7 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
     from .hybrid import Coordinator, RankFailed, data_frames, decode_frames
     from .plan import PlanError, chunk_ranges, frames_per_step, frames_prefill, host_totals, listen_addrs, plan
     from .recorder import phase_span
+    from . import clock
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     rec = {"outcome": None, "host": short_hostname(), "torch_coordinator": torch.__version__, "pid": os.getpid(),
@@ -122,6 +123,7 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
         m0 = co.metrics()
         out, logits = [], {}
         all_ids = [ids_of(q) for q in job["prompts"]]
+        chunks_of = [len(chunk_ranges(len(ids), ov["prefill_chunk"])) for ids in all_ids]
         t_gen = time.time()
         if ov["on"]:        # several requests in flight, chunks or pairs: the scheduler takes all prompts at once
             many = co.generate_many([{"ids": ids, "max_tokens": int(q["n"]), "ignore_eos": bool(q.get("ignore_eos")), "rid": q["id"],
@@ -140,13 +142,18 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
             out.append(item)
             log(f"[run] {q['id']}: {len(res['tokens'])} tokens")
         wall = time.time() - t_gen
+        t_res = clock.now_ns() if co.rank.rec else 0          # after the last token: the counters, the frame checks and the logits file
         m1 = co.metrics()
         if ov["on"]:        # how the scheduler really ran: steps in pairs, steps alone, the most units in flight at once
             rec["overlap"] = dict(ov, **co.schedule)
+        if warm:            # what the counted requests did and the warm-up did not
+            rec["warmup"]["not_exercised"] = warmup_gaps(rec["warmup"], co.schedule if ov["on"] else {}, max(chunks_of))
+            for note in rec["warmup"]["not_exercised"]:
+                log(f"[run] warm-up note: {note}")
         n_tok = sum(len(o["tokens"]) for o in out)
         rec["throughput"] = {"wall_s": wall, "tokens": n_tok, "tokens_per_s": n_tok / wall if wall > 0 else None,
                              "note": "all prompts, prefill included; background (T1)"}
-        chunks = [len(chunk_ranges(len(ids), ov["prefill_chunk"])) for ids in all_ids]
+        chunks = chunks_of
         pre_pred = sum(frames_prefill(specs, c) for c in chunks)
         pre_meas = (data_frames(m1) - data_frames(m0)) - (decode_frames(m1)["sent_frames"] - decode_frames(m0)["sent_frames"])
         rec["frames"].update({"prefill_predicted": pre_pred, "prefill_measured": pre_meas, "prefill_holds": pre_pred == pre_meas,
@@ -164,6 +171,8 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
         rec["requests"] = co.requests
         rec["eos_token_ids"] = list(cfg.eos_token_ids)
         np.savez_compressed(run_dir / "first_logits.npz", **logits)
+        if co.rank.rec:
+            co.rank.rec.phase("results", t_res, clock.now_ns())
         rec["outcome"] = "completed"
         try:        # the results are stored; a link that drops now costs only the end clock measurement
             co.clock_sync()
@@ -202,17 +211,38 @@ def exit_on_sigterm() -> None:
 
 
 def run_warmup(co, warm: list[dict], ids: list[list[int]], ov: dict, phase_span) -> dict:
-    """Run the warm-up requests on the path the counted requests will take, and mark them in co.requests."""
+    """Run the warm-up requests on the path the counted requests will take (the first step returns its logits, as
+    theirs does), and mark them in co.requests. With the scheduler it keeps how the warm-up ran (`schedule`) and the most
+    prefill chunks of one warm-up prompt (`max_chunks`), for warmup_gaps after the counted requests."""
+    from .plan import chunk_ranges
     t0 = time.time()
     with phase_span(co.rank.rec, "warmup", n=len(warm)):
         if ov["on"]:
-            res = co.generate_many([{"ids": i, "max_tokens": int(q["n"]), "ignore_eos": True, "rid": q["id"]} for q, i in zip(warm, ids)],
-                                   prefill_chunk=ov["prefill_chunk"], tp_interleave=ov["tp_interleave"])
+            res = co.generate_many([{"ids": i, "max_tokens": int(q["n"]), "ignore_eos": True, "rid": q["id"], "first_logits": True}
+                                    for q, i in zip(warm, ids)], prefill_chunk=ov["prefill_chunk"], tp_interleave=ov["tp_interleave"])
         else:
-            res = [co.generate(i, int(q["n"]), ignore_eos=True, rid=q["id"]) for q, i in zip(warm, ids)]
+            res = [co.generate(i, int(q["n"]), ignore_eos=True, rid=q["id"], first_logits=True) for q, i in zip(warm, ids)]
     for r in co.requests:               # only warm-up requests exist so far
         r["warmup"] = True
-    return {"n": len(warm), "s": time.time() - t0, "tokens": sum(len(r["tokens"]) for r in res), "requests": [q["id"] for q in warm]}
+    out = {"n": len(warm), "s": time.time() - t0, "tokens": sum(len(r["tokens"]) for r in res), "requests": [q["id"] for q in warm],
+           "max_chunks": max(len(chunk_ranges(len(i), ov["prefill_chunk"])) for i in ids)}
+    if ov["on"]:
+        out["schedule"] = dict(co.schedule)
+    return out
+
+
+def warmup_gaps(warmup: dict, counted: dict, counted_chunks: int) -> list[str]:
+    """What the counted requests did and the warm-up did not: more requests in flight at once, steps as pairs, a prefill
+    in chunks. `counted`: the scheduler's numbers of the counted requests ({} without the scheduler)."""
+    w = warmup.get("schedule") or {}
+    gaps = []
+    if counted.get("max_in_flight", 0) > w.get("max_in_flight", 0):
+        gaps.append(f"at most {w.get('max_in_flight', 0)} requests were in flight in the warm-up, {counted['max_in_flight']} in the counted requests")
+    if counted.get("pair_steps") and not w.get("pair_steps"):
+        gaps.append("no warm-up step ran as a pair, the counted requests ran steps as pairs")
+    if counted_chunks > 1 and warmup.get("max_chunks", 1) <= 1:
+        gaps.append(f"no warm-up prefill was in chunks, a counted prefill had {counted_chunks}")
+    return gaps
 
 
 def link_probe_mib(job: dict) -> int | None:

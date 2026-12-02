@@ -1,10 +1,13 @@
 """What a run is, in one block (session 11, M5), and the workload file (M4). No torch: the card and the report read it.
-config_of(record) gives the `config` block of record.json: model, split kind, hosts and devices in stage order, layers
-per rank, options, workload, cache, network label, link probe summary, git SHA. Records from before session 11 have no
-such block; the same function derives what their other keys tell and leaves the rest None.
+config_of(record, job) gives the `config` block of record.json: model, split kind, hosts and devices in stage order,
+layers per rank, options, workload, cache, network label, link probe summary, git SHA. Records from before session 11
+have no such block; the same function derives what their other keys tell and leaves the rest None.
 guard_key(config) is what two runs must share before their numbers may be averaged (report.py).
+The workload of a run is named by what was executed (workload_id): the prompts in order, the tokens asked of each and
+its EOS policy. Whatever gave the prompts (a workload file, --subset, a prompt list of the dashboard), the same work
+has the same id and other work another id. The sha256 of a workload file is kept beside it, as the origin.
 A workload file is JSON: {"schema": "nocturne_workload/1", "name", "prompts": [{"id", "kind": "eval"|"long", "prompt",
-"n", "ignore_eos", and for eval "cap", "category", "expected"}], "warmup": {"prompt", "n"}}. Its sha256 names it.
+"n", "ignore_eos", and for eval "cap", "category", "expected"}], "warmup": {"prompt", "n"}}.
 docs/MEASUREMENT.md section 12."""
 import hashlib
 import json
@@ -18,9 +21,14 @@ WORKLOAD_SCHEMA = "nocturne_workload/1"
 DEFAULT_WARMUP = {"prompt": "Say hello in one short sentence.", "n": 8}
 
 
+def canon_device(device) -> str | None:
+    """One spelling per device: torch reads "cuda" as the first CUDA device, so it is "cuda:0"."""
+    return "cuda:0" if device == "cuda" else device
+
+
 def device_key(host: str, device: str) -> str:
-    """One name per physical device, as timeline.overlap uses it."""
-    return f"{host} {device}"
+    """One name per physical device, for every table and figure (timeline.overlap, timeline.partition, the card)."""
+    return f"{host} {canon_device(device)}"
 
 
 def split_kind(planned: list[dict]) -> str:
@@ -50,15 +58,40 @@ def model_id(sums) -> str | None:
     return hashlib.sha256("\n".join(f"{k} {v}" for k, v in sorted(sums.items())).encode()).hexdigest()
 
 
-def workload_of(rec: dict) -> dict:
-    w = rec.get("workload")
-    if isinstance(w, dict) and w.get("sha256"):
-        return {"id": w["sha256"], "name": w.get("name"), "file": w.get("file")}
+def workload_id(prompts: list[dict]) -> str:
+    """sha256 of the work a job asks for: per prompt, in order, its text (or its token ids), the tokens asked and the
+    EOS policy. Ids, kinds and grading fields are labels and are left out."""
+    items = [[[int(x) for x in q["ids"]] if "ids" in q else q.get("prompt"), int(q["n"]), bool(q.get("ignore_eos"))] for q in prompts]
+    return hashlib.sha256(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+WORKLOAD_UNKNOWN = "not established (no workload id, job file or workload file hash)"
+
+
+def workload_of(rec: dict, job: dict | None = None) -> dict:
+    """{"id", "name", "file", "file_sha256", "prompts", "source"} of a run. The id: the one the operator stored, else
+    workload_id of the job file's prompts (a run folder from before the id was stored), else the hash of the workload
+    file the record names. A record with none of the three does not say what was executed: prompt labels and lengths
+    do not tell two texts apart. Its id is its own (run id and date), so it is the same workload as no other run.
+    `source` says which."""
+    w = rec.get("workload") if isinstance(rec.get("workload"), dict) else {}
     a = rec.get("args") or {}
-    if a.get("subset") is None:
-        return {"id": None, "name": None, "file": None}
-    text = f"args:subset={a.get('subset')},tokens={a.get('tokens')},long={a.get('long')},fixed={a.get('fixed')}"
-    return {"id": text, "name": text, "file": None}
+    prompts = (job or {}).get("prompts")
+    out = {"id": None, "name": w.get("name"), "file": w.get("file"), "file_sha256": w.get("sha256"),
+           "prompts": w.get("prompts") or (len(prompts) if prompts else None), "source": None}
+    if w.get("id"):
+        out.update(id=w["id"], source="record")
+    elif prompts:
+        out.update(id=workload_id(prompts), source="job file")
+    elif w.get("sha256"):
+        out.update(id="file:" + w["sha256"], source="workload file hash")
+    else:
+        out.update(id=f"not established:{rec.get('run_id')}:{rec.get('date')}", source=WORKLOAD_UNKNOWN,
+                   prompts=out["prompts"] or len(rec.get("prompts") or []) or None)
+    if not out["name"] and out["prompts"]:
+        asked = w.get("tokens_asked") or (sum(int(q["n"]) for q in prompts) if prompts else None)
+        out["name"] = f"{out['prompts']} prompt{'s' if out['prompts'] != 1 else ''}" + (f", {asked} tokens asked" if asked else "")
+    return out
 
 
 def probe_summary(probe: dict | None) -> dict | None:
@@ -69,8 +102,20 @@ def probe_summary(probe: dict | None) -> dict | None:
             "mb_per_s_max": max(rates) if rates else None, "rtt_min_ns_max": max(l["rtt_min_ns"] for l in probe["links"])}
 
 
-def config_of(rec: dict) -> dict:
+def load_run(run_dir: str | Path) -> tuple[dict, dict]:
+    """(record, config) of a run folder: the record, and its config block with the job file of the folder at hand."""
+    d = Path(run_dir)
+    rec = json.loads((d / "record.json").read_text())
+    try:
+        job = json.loads((d / "job.json").read_text())
+    except (OSError, ValueError):
+        job = None
+    return rec, config_of(rec, job if isinstance(job, dict) else None)
+
+
+def config_of(rec: dict, job: dict | None = None) -> dict:
     """The config block of a record, derived from its other keys, so a record of any session gets the same block.
+    `job`: the job file of the run, for the workload id of a record that does not store one.
     The stored block is used only for a record that has no planned ranks."""
     if not rec.get("planned") and isinstance(rec.get("config"), dict) and rec["config"].get("split"):
         return rec["config"]
@@ -86,12 +131,17 @@ def config_of(rec: dict) -> dict:
         cache = "cold" if full or not rec.get("shipping") else "cold asked, not all sent"
     else:           # no flag: the cache was warm when nothing had to be sent
         cache = "warm" if rec.get("shipping") and shipped == 0 else ("partly or fully sent" if rec.get("shipping") else None)
+    rows = lambda v: [int(v[0]), int(v[1])] if v is not None else None
+    probe_mib = (rec.get("link_probe") or {}).get("mib")
+    if probe_mib is None and a.get("link_probe"):
+        probe_mib = a.get("link_probe_mib")
     return {
         "model": {"key": (rec.get("model") or {}).get("key"), "sha256": model_id((rec.get("model") or {}).get("sha256"))},
         "split": split_kind(planned),
         "stages": [{"rank": s.get("name"), "stage": s.get("stage_name"), "host": s.get("host"), "device": s.get("device"),
                     "layers": list(s["layers"]) if s.get("layers") else None, "group_size": s.get("group_size"),
                     "group_rank": s.get("group_rank"), "head": s.get("head_rows") is not None, "embed": s.get("embed_rows") is not None,
+                    "head_rows": rows(s.get("head_rows")), "embed_rows": rows(s.get("embed_rows")),
                     "heads": [s["q0"], s["q1"]] if s.get("q1") is not None else None,
                     "mlp_rows": [s["m0"], s["m1"]] if s.get("m1") is not None else None}
                    for s in planned],
@@ -99,8 +149,9 @@ def config_of(rec: dict) -> dict:
                     "tp_interleave": int(ov.get("tp_interleave") or a.get("tp_interleave") or 1),
                     "async_send": bool(ov.get("async_send") if "async_send" in ov else a.get("async_send"))},
         "dtype": {"reduce": rec.get("reduce_dtype"), "activation": a.get("dtype") or "bfloat16"},
-        "workload": workload_of(rec),
-        "warmup": int((rec.get("warmup") or {}).get("n") or 0),
+        "workload": workload_of(rec, job),
+        "warmup": int((rec.get("warmup") or {}).get("n") or a.get("warmup") or 0),
+        "probe_mib": int(probe_mib) if probe_mib is not None else None,
         "cache": cache,
         "network": a.get("network"),
         "link_probe": probe_summary(rec.get("link_probe")),
@@ -113,24 +164,34 @@ def config_of(rec: dict) -> dict:
 
 
 def guard_key(cfg: dict) -> tuple:
-    """Runs may be averaged only when this is equal: the model, the workload, the split (kind, and in stage order the
-    hosts, devices, layers and the share of the heads and MLP rows of every rank), the options, the cache state and the
-    dtypes of the activations and of the all-reduce."""
+    """Runs may be averaged only when this is equal: the model, the workload (what was executed), the split (kind, and
+    in stage order the hosts, devices, layers and the share of the heads, MLP rows, output head rows and embedding rows
+    of every rank), the options, the cache state, the dtypes of the activations and of the all-reduce, and what ran
+    before the counted requests (the link probe with its size, the number of warm-up requests)."""
     tup = lambda v: tuple(v) if v else None
-    layout = tuple((s.get("host"), s.get("device"), tup(s.get("layers")), s.get("group_size"), tup(s.get("heads")), tup(s.get("mlp_rows")))
-                   for s in cfg.get("stages") or [])
+    layout = tuple((s.get("host"), canon_device(s.get("device")), tup(s.get("layers")), s.get("group_size"), tup(s.get("heads")),
+                    tup(s.get("mlp_rows")), tup(s.get("head_rows")), tup(s.get("embed_rows"))) for s in cfg.get("stages") or [])
     o, dt = cfg.get("options") or {}, cfg.get("dtype") or {}
     return ((cfg.get("model") or {}).get("sha256") or (cfg.get("model") or {}).get("key"), (cfg.get("workload") or {}).get("id"),
             cfg.get("split"), layout, (o.get("slots"), o.get("prefill_chunk"), o.get("tp_interleave"), o.get("async_send")),
-            cfg.get("cache"), (dt.get("activation"), dt.get("reduce")))
+            cfg.get("cache"), (dt.get("activation"), dt.get("reduce")), (cfg.get("probe_mib"), cfg.get("warmup") or 0))
 
 
-GUARD_NAMES = ("model", "workload", "split", "hosts, devices, layers and shares", "options", "cache", "dtypes")
+GUARD_NAMES = ("model", "workload", "split", "hosts, devices, layers and shares", "options", "cache", "dtypes", "link probe and warm-up")
 
 
 def guard_diff(a: dict, b: dict) -> list[str]:
     """Names of the guarded parts in which two configs differ."""
     return [n for n, x, y in zip(GUARD_NAMES, guard_key(a), guard_key(b)) if x != y]
+
+
+def workload_words(w: dict) -> str:
+    """The workload of a config in words: its name and what its id was made from."""
+    src = w.get("source")
+    how = {"record": f"id {str(w.get('id'))[:16]}, stored by the run", "job file": f"id {str(w.get('id'))[:16]}, from the job file",
+           "workload file hash": f"sha256 of the workload file {str(w.get('file_sha256'))[:16]}",
+           WORKLOAD_UNKNOWN: "which prompts were executed is not recorded"}.get(src, "not recorded")
+    return f"{w.get('name') or 'no name'} ({how})"
 
 
 def options_words(o: dict) -> str:

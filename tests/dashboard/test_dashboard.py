@@ -313,12 +313,17 @@ def test_summarize_tells_the_card_and_the_device_states():
 def test_compare_groups_the_ticked_runs_and_serves_the_page(tmp_path):
     pytest.importorskip("matplotlib")
     exp = tmp_path / "experiments"
-    for i, (rid, tokens) in enumerate((("A_r1", 32), ("A_r2", 32), ("B_r1", 16))):
+    one = [{"id": "a", "kind": "long", "prompt": "Tell.", "n": 5, "ignore_eos": True}]
+    two = one + [{"id": "b", "kind": "long", "prompt": "More.", "n": 3, "ignore_eos": True}]
+    # the arguments are the defaults in every run: a prompt list of the dashboard leaves them alone (Codex finding 1)
+    for i, (rid, prompts, outcome) in enumerate((("A_r1", one, "completed"), ("A_r2", one, "completed"), ("B_r1", two, "completed"),
+                                                 ("C_r1", one, "rank_failed"), ("C_r2", two, "rpc_disconnect"))):
         d = exp / "sess" / "runs" / rid
         d.mkdir(parents=True)
-        rec = record(run_id=rid, date=f"2026-12-02T10:0{i}:00+0200", args={"subset": 8, "tokens": tokens, "long": 0, "fixed": 0},
-                     throughput={"tokens_per_s": 10.0 + i, "wall_s": 1.0})
+        rec = record(run_id=rid, date=f"2026-12-02T10:0{i}:00+0200", args={"subset": 8, "tokens": 32, "long": 0, "fixed": 0},
+                     throughput={"tokens_per_s": 10.0 + i, "wall_s": 1.0}, outcome=outcome)
         (d / "record.json").write_text(json.dumps(rec))
+        (d / "job.json").write_text(json.dumps({"prompts": prompts}))
     peers = tmp_path / "peers.yaml"
     peers.write_text("peers: {}\n")
     app = App(Store(tmp_path / "s.sqlite"), str(peers), probe_interval=0)
@@ -333,7 +338,24 @@ def test_compare_groups_the_ticked_runs_and_serves_the_page(tmp_path):
         code, body = call(url + "/api/compare", data={"runs": ["sess/B_r1", "sess/A_r2", "sess/A_r1"]}, headers=ok)
         res = json.loads(body)
         assert code == 200 and res["baseline"] == "A", res
-        assert res["configs"] == [{"name": "A", "runs": ["A_r1", "A_r2"]}, {"name": "B", "runs": ["B_r1"]}]
+        assert res["configs"] == [{"name": "A", "runs": ["A_r1", "A_r2"], "notes": []}, {"name": "B", "runs": ["B_r1"], "notes": []}] and res["left_out"] == []
+        # Codex finding 21: a failed run among the ticked ones is left out and named; it does not stop the comparison
+        code, body = call(url + "/api/compare", data={"runs": ["sess/C_r1", "sess/A_r2", "sess/A_r1"]}, headers=ok)
+        mixed = json.loads(body)
+        assert code == 200 and mixed["configs"] == [{"name": "A", "runs": ["A_r1", "A_r2"], "notes": []}], mixed
+        assert mixed["left_out"] == [{"run_id": "C_r1", "outcome": "rank_failed"}]
+        assert b"Left out, not completed: C_r1 (rank_failed)" in call(url + mixed["url"])[1]
+        code, body = call(url + "/api/compare", data={"runs": ["sess/C_r1", "sess/C_r2"]}, headers=ok)
+        assert code == 400 and "none of the ticked runs completed" in json.loads(body)["error"]
+        # review 3: two repeats from before the workload id, with no job file, are two configs of one run, and the answer says why
+        for rid in ("A_r1", "A_r2"):
+            (exp / "sess" / "runs" / rid / "job.json").unlink()
+        app.index = runs.RunIndex(exp)
+        code, body = call(url + "/api/compare", data={"runs": ["sess/A_r1", "sess/A_r2"]}, headers=ok)
+        old = json.loads(body)
+        assert code == 200 and [c["runs"] for c in old["configs"]] == [["A_r1"], ["A_r2"]], old
+        assert all(any("does not say which prompts were executed" in n for n in c["notes"]) for c in old["configs"])
+        assert b"which prompts were executed is not recorded" in call(url + old["url"])[1]
         code, page = call(url + res["url"])
         assert code == 200 and b"Change rule" in page and b"B: not enough runs" in page
         assert call(url + f"/compare/{res['id']}/report.csv")[0] == 200

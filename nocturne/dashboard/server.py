@@ -131,14 +131,18 @@ class App:
                 return 404, {"error": f"no such run: {i}"}
             rows.append((s["ts"] or 0, i, d))
         rows.sort()
-        groups = report.group_runs([d for _, _, d in rows])
+        left_out: list = []             # a run that did not complete has nothing to compare: named, not grouped
+        groups = report.group_runs([d for _, _, d in rows], left_out)
+        if not groups:
+            return 400, {"error": "none of the ticked runs completed: " + ", ".join(report.left_words(x) for x in left_out)}
         cid = hashlib.sha256("\n".join(i for _, i, _ in rows).encode()).hexdigest()[:12]
         try:
-            rep = report.build(groups, self.index.experiments / "dashboard" / "compare" / cid, baseline=groups[0][0] if len(groups) > 1 else None)
+            rep = report.build(groups, self.index.experiments / "dashboard" / "compare" / cid, baseline=groups[0][0] if len(groups) > 1 else None,
+                               left_out=left_out)
         except ImportError as e:
             return 400, {"error": f"the figures need matplotlib: {e}. Start the console with the repo's .venv"}
-        return {"id": cid, "url": f"/compare/{cid}/compare.html", "baseline": rep["baseline"],
-                "configs": [{"name": n, "runs": c["runs"]} for n, c in rep["configs"].items()]}
+        return {"id": cid, "url": f"/compare/{cid}/compare.html", "baseline": rep["baseline"], "left_out": left_out,
+                "configs": [{"name": n, "runs": c["runs"], "notes": c["notes"]} for n, c in rep["configs"].items()]}
 
     def compare_file(self, cid: str, name: str) -> Path | None:
         f = self.index.experiments / "dashboard" / "compare" / cid / name

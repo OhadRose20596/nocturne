@@ -1,9 +1,9 @@
 """Run card (session 11, M6): one page per run, the same layout for every run. docs/MEASUREMENT.md section 13.
-Usage: python -m nocturne.engines.torch_tp.card <run_dir> [--out DIR]
+Usage: python -m nocturne.engines.torch_tp.card <run_dir> (--out DIR | --in-place)
 Reads record.json and the raw timeline files of the run folder and writes run_card.html (self contained: the figures
 are inside the file, nothing is fetched) and the figures as PNG files for slides: card_run.png, card_prefill.png,
-card_decode.png, card_states.png. Without --out it writes into the run folder; a run folder of an earlier session is
-evidence, so give --out for those. A run folder from before session 11 still renders; what it did not record says
+card_decode.png, card_states.png. A run folder is evidence, so the tool writes where --out says; --in-place writes into
+the run folder itself (the operator does that for the run it has just recorded). A run folder from before session 11 still renders; what it did not record says
 "not recorded". collect() is the data of the card and needs no matplotlib; the figures do (it is in the repo's .venv,
 and build_for_run falls back to that Python when this one has none).
 Colors come from palette.py: a color means one thing on every device, in every figure."""
@@ -28,16 +28,18 @@ NR = "not recorded"
 # ---- data ------------------------------------------------------------------------------------------------------------------
 def link_table(flights: dict, warm: set, probe: dict | None, unmatched: list) -> list[dict]:
     """Per directed link, over the counted requests: bytes, frames, time with at least one frame in flight, MB/s over
-    that time, and the probe's MB/s for the same direction."""
+    that time, and the probe's MB/s for the same direction. Bytes and frames are what the sender recorded, so a link
+    whose receives are missing keeps its totals; only its times in flight are then not known."""
     from .probe import directed
     pr = directed(probe)
     rows = []
     for key, l in flights.items():
         fr = [f for f in l["frames"] if f[3] not in warm]
-        nb = sum(f[2] for f in fr)
+        sent = [s for s in l["sends"] if s[2] not in warm]
+        nb = sum(s[1] for s in sent)
         t = timeline.length(timeline.union([(f[0], f[1]) for f in fr]))
         ok = key not in unmatched
-        rows.append({"link": key, "from": l["from"], "to": l["to"], "bytes": nb, "frames": len(fr),
+        rows.append({"link": key, "from": l["from"], "to": l["to"], "bytes": nb, "frames": len(sent),
                      "in_flight_ms": t / 1e6 if ok else None, "in_flight_ms_mean": (sum(f[1] - f[0] for f in fr) / len(fr) / 1e6) if fr and ok else None,
                      "mb_per_s_in_flight": nb / 1e6 / (t / 1e9) if ok and t > 0 else None,
                      "probe_mb_per_s": (pr.get(key) or {}).get("mb_per_s"), "probe_rtt_min_ms": ((pr.get(key) or {}).get("rtt_min_ns") or 0) / 1e6 if key in pr else None,
@@ -57,6 +59,34 @@ def clock_table(rec: dict, bounds: dict) -> list[dict]:
                      "os_bound_ms": os_["os_bound_ns"] / 1e6 if os_.get("os_bound_ns") is not None else None,
                      "same_host": bool(os_.get("same_host"))})
     return rows
+
+
+def record_bounds(clocks: dict | None) -> dict:
+    """{rank: ns} from the clock measurements of the record alone (timeline.clock_bounds needs the timeline files):
+    half the larger round trip of the rank's measurements, None without one. A rank on the coordinator's own clock
+    (a measurement with no rounds) has 0."""
+    out = {}
+    for name, c in (clocks or {}).items():
+        ms = [m for m in (c.get("start"), c.get("end")) if m]
+        rtts = [m["rtt_ns"] for m in ms if m.get("rounds")]
+        out[name] = max(rtts) / 2 if rtts else (0 if ms else None)
+    return out
+
+
+def work_per_token(data: dict) -> dict | None:
+    """What a counted token costs, over the inference window. compute_s_per_token: the compute time of each device over
+    the counted tokens, and their sum. device_s_per_token: the number of devices times the window over the tokens,
+    what the group pays for one token. useful_share: the sum of compute over the sum of device time; every device has
+    the same window, so it is the mean of the compute shares. None without device states or without tokens."""
+    part = data.get("partition")
+    tokens = (data.get("throughput") or {}).get("tokens") or sum(p["tokens"] for p in data.get("prompts") or [])
+    if not part or not tokens:
+        return None
+    comp = {d: r["window"]["ns"]["compute"] / 1e9 / tokens for d, r in part["per_device"].items()}
+    dev_s = sum(r["window"]["window_ns"] for r in part["per_device"].values()) / 1e9 / tokens
+    return {"tokens": tokens, "devices": len(comp), "compute_s_per_token": comp, "compute_s_per_token_sum": sum(comp.values()),
+            "device_s_per_token": dev_s, "useful_share": sum(comp.values()) / dev_s if dev_s else None,
+            "split_bound_ns": {d: timeline.pair_bound_ns(part, d) for d in part["per_device"]}}
 
 
 def zoom_prefill(ph: dict) -> dict | None:
@@ -90,9 +120,8 @@ def zoom_decode(run: dict, requests: list | None, n: int = DECODE_STEPS) -> dict
 def collect(run_dir: str | Path) -> dict:
     """Everything the card shows, as plain data. `draw` holds the interval lists for the figures (not for JSON)."""
     d = Path(run_dir)
-    rec = json.loads((d / "record.json").read_text())
+    rec, cfg = runconfig.load_run(d)
     clocks, requests = rec.get("clock"), rec.get("requests")
-    cfg = runconfig.config_of(rec)
     data = {"run_id": rec.get("run_id"), "date": rec.get("date"), "outcome": rec.get("outcome"), "config": cfg,
             "split_words": runconfig.SPLIT_WORDS.get(cfg["split"], cfg["split"]), "options_words": runconfig.options_words(cfg["options"]),
             "link_probe": rec.get("link_probe"), "throughput": rec.get("throughput"), "frames": rec.get("frames"),
@@ -102,15 +131,18 @@ def collect(run_dir: str | Path) -> dict:
             "ranks": [{"name": r.get("name"), "load_s": r.get("load_s")} for r in rec.get("ranks") or []],
             "stored_busy_share": {k: v.get("busy_share") for k, v in ((((rec.get("timeline") or {}) if isinstance(rec.get("timeline"), dict) else {})
                                                                       .get("overlap") or {}).get("per_device") or {}).items()},
-            "has_timeline": False, "phases": None, "partition": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
+            "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
     run = timeline.load(d, clocks)
-    if not run["ranks"]:
+    if not run["ranks"]:                # no timeline files: the record still has the requests and the clock measurements
+        ph = timeline.phases(run, requests)
+        data["phases"] = ph if ph["inference"] else None
+        data["clocks"] = clock_table(rec, record_bounds(clocks))
         return data
     flights = timeline.in_flight(run)
-    part = timeline.partition(run, requests, clocks, flights, intervals=True)
+    part = timeline.partition(run, requests, clocks, flights, intervals=True, async_send=cfg["options"].get("async_send"))
     ph = timeline.phases(run, requests)
     warm = timeline.warmup_reqs(requests)
-    dev_of = {rk["meta"]["rank"]: f"{rk['meta']['host']} {rk['meta']['device']}" for rk in run["ranks"]}
+    dev_of = {rk["meta"]["rank"]: runconfig.device_key(rk["meta"]["host"], rk["meta"]["device"]) for rk in run["ranks"]}
     draw = {"intervals": {}, "flights": [(dev_of[l["from"]], dev_of[l["to"]], f[0], f[1]) for l in flights.values()
                                          if l["from"] in dev_of and l["to"] in dev_of and dev_of[l["from"]] != dev_of[l["to"]] for f in l["frames"]]}
     if part:
@@ -121,6 +153,7 @@ def collect(run_dir: str | Path) -> dict:
                  "clocks": clock_table(rec, part["bounds_ns"] if part else {}),
                  "zoom": {"prefill": zoom_prefill(ph), "decode": zoom_decode(run, requests)},
                  "not_aligned": [rk["meta"]["rank"] for rk in run["ranks"] if not rk["aligned"]]})
+    data["work"] = work_per_token(data)
     return data
 
 
@@ -152,10 +185,37 @@ def _clean(ax) -> None:
     ax.set_axisbelow(True)
 
 
-def state_handles(states=palette.STATE_ORDER) -> list:
+def state_handles(states=palette.STATE_ORDER, merged: str | None = None) -> list:
+    """Legend entries of the states. `merged`: also the entry of the two waits drawn as one, with this label."""
     from matplotlib.patches import Patch
-    return [Patch(facecolor=palette.STATE_COLOR[s], hatch=palette.STATE_HATCH[s], edgecolor=palette.SURFACE, linewidth=0, label=palette.STATE_LABEL[s])
-            for s in states]
+    out = [Patch(facecolor=palette.STATE_COLOR[s], hatch=palette.STATE_HATCH[s], edgecolor=palette.SURFACE, linewidth=0, label=palette.STATE_LABEL[s])
+           for s in states]
+    if merged:
+        out.append(Patch(facecolor=palette.WAIT_COLOR, hatch=palette.WAIT_HATCH, edgecolor=palette.SURFACE, linewidth=0, label=merged))
+    return out
+
+
+def bar_segments(row: dict) -> list:
+    """[(key, share, color, hatch)] of one stacked bar, left to right. With a wait split that cannot be read
+    (timeline.split_reliable) the two waits are one segment, "wait"; compute, transfer and idle are as they are."""
+    sh = {k: (v or 0) for k, v in row["share"].items()}
+    if row.get("split_reliable", timeline.split_reliable(row)):
+        return [(st, sh[st], palette.STATE_COLOR[st], palette.STATE_HATCH[st]) for st in palette.STATE_ORDER]
+    return [("compute", sh["compute"], palette.STATE_COLOR["compute"], None), ("transfer", sh["transfer"], palette.STATE_COLOR["transfer"], None),
+            ("wait", sh["net_wait"] + sh["peer_wait"], palette.WAIT_COLOR, palette.WAIT_HATCH), ("idle", sh["idle"], palette.STATE_COLOR["idle"], None)]
+
+
+def totals_text(row: dict) -> tuple[str, str]:
+    """The two lines right of a bar: compute, transfer, wait and idle, then what the wait is made of, or that it
+    cannot be told (with the clock bound when the row has one). No second line for a wait under half a percent."""
+    sh = {k: (v or 0) * 100 for k, v in row["share"].items()}
+    first = f"compute {sh['compute']:.0f}%  transfer {sh['transfer']:.0f}%  wait {sh['net_wait'] + sh['peer_wait']:.0f}%  idle {sh['idle']:.0f}%"
+    if sh["net_wait"] + sh["peer_wait"] < 0.5:              # a wait that rounds to nothing: nothing to say about its parts
+        return first, ""
+    if row.get("split_reliable", timeline.split_reliable(row)):
+        return first, f"wait: {sh['net_wait']:.0f}% data in flight, {sh['peer_wait']:.0f}% peer has not started to send"
+    bound = row.get("bound_ms")
+    return first, "wait: network or peer, not separable" + (f" (clock bound {bound:.2f} ms)" if bound else "")
 
 
 def draw_device_rows(ax, intervals: dict, labels: dict, t0: float, t1: float, flights: list | None = None, unit: float = 1e6,
@@ -246,13 +306,15 @@ def fig_run(data: dict):
     t0, t1 = ph["run"]["start_ns"], ph["run"]["end_ns"]
     x = lambda t: (t - t0) / 1e9
     rows = []                       # (label, [(start, end, color, hatch, text)])
-    by_rank: dict[str, list] = {}
+    by_rank: dict[str, tuple] = {}
     for s in ph["spans"]:
-        kind = "teardown" if s["name"] == "teardown" else ("warmup" if s["name"] == "warmup" else "setup")
+        late = ph.get("inference") and s["start_ns"] >= ph["inference"]["end_ns"]
+        kind = "teardown" if s["name"] == "teardown" else ("warmup" if s["name"] == "warmup" else ("post" if late else "setup"))
         text = f"ship to {s['to']}" if s["name"] == "ship" and s.get("to") else s["name"]
-        by_rank.setdefault(f"{s['rank']} ({s['host']})", []).append((s["start_ns"], s["end_ns"], palette.PHASE_COLOR[kind], None, text))
-    for label, spans in by_rank.items():
-        rows.append((label, sorted(spans)))
+        by_rank.setdefault(s["rank"], (f"{s['rank']} ({s['host']})", []))[1].append((s["start_ns"], s["end_ns"], palette.PHASE_COLOR[kind], None, text))
+    order = [s["rank"] for s in data["config"]["stages"]]                 # stage order, not the order in which the ranks wrote their spans
+    for rank in sorted(by_rank, key=lambda r: (order.index(r) if r in order else len(order), r)):
+        rows.append((by_rank[rank][0], sorted(by_rank[rank][1])))
     slots: dict[int, list] = {}
     for r in ph["requests"]:
         for k in ("prefill", "decode"):
@@ -283,36 +345,41 @@ def fig_run(data: dict):
     ax.set_title(f"{title_of(data)}\nthe whole run{note}", loc="left")
     _clean(ax)
     from matplotlib.patches import Patch
-    keys = [k for k in ("setup", "warmup", "prefill", "decode", "teardown") if ph["recorded"] or k in ("prefill", "decode")]
-    fig.legend(handles=[Patch(facecolor=palette.PHASE_COLOR[k], label=palette.PHASE_LABEL[k]) for k in keys], loc="lower center", ncol=len(keys),
-               frameon=False, fontsize=8)
-    fig.set_size_inches(11, 1.6 + 0.5 * len(rows))
-    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    keys = [k for k in ("setup", "warmup", "prefill", "decode", "post", "teardown") if ph["recorded"] or k in ("prefill", "decode")]
+    two = len(keys) > 3                 # six labels do not fit one line of the figure
+    fig.legend(handles=[Patch(facecolor=palette.PHASE_COLOR[k], label=palette.PHASE_LABEL[k]) for k in keys], loc="lower center",
+               ncol=3 if two else len(keys), frameon=False, fontsize=8)
+    fig.set_size_inches(11, (1.9 if two else 1.6) + 0.5 * len(rows))
+    fig.tight_layout(rect=(0, 0.14 if two else 0.08, 1, 1))
     return fig
 
 
-def draw_state_bars(ax, per_device: dict, key: str, labels: dict | None = None, totals: bool = True) -> None:
-    """One stacked bar per device: the five states as a share of the window `key` (window, prefill or decode)."""
-    names = list(per_device)
+def draw_state_bars(ax, per_device: dict, key: str, labels: dict | None = None, totals: bool = True) -> bool:
+    """One stacked bar per device: the states as a share of the window `key` (window, prefill or decode). A device
+    whose wait split cannot be read gets its two waits as one segment. Returns whether any bar has that segment."""
+    names, merged = list(per_device), False
     for i, n in enumerate(names):
         row, left, y = per_device[n][key], 0.0, len(names) - 1 - i
-        for st in palette.STATE_ORDER:
-            w = (row["share"][st] or 0) * 100
+        for st, share, color, hatch in bar_segments(row):
+            w = share * 100
+            merged = merged or (st == "wait" and w >= 0.5)
             if w > 0:
-                ax.barh(y, w, left=left, height=0.56, color=palette.STATE_COLOR[st], hatch=palette.STATE_HATCH[st], edgecolor=palette.SURFACE, linewidth=1.2)
+                ax.barh(y, w, left=left, height=0.56, color=color, hatch=hatch, edgecolor=palette.SURFACE, linewidth=1.2)
                 if w >= 7:
                     ax.text(left + w / 2, y, f"{w:.0f}", ha="center", va="center", fontsize=7.5,
-                            color="white" if st in ("compute", "transfer", "peer_wait") else palette.TEXT)
+                            color="white" if st in ("compute", "transfer", "peer_wait", "wait") else palette.TEXT,
+                            bbox={"facecolor": color, "edgecolor": "none", "pad": 1.2} if hatch else None)       # a number on a hatch needs a plain ground
             left += w
         if totals and row["window_ns"]:
-            g = row["groups_share"]
-            ax.text(101.5, y, f"compute {g['compute'] * 100:.0f}%  comm. {g['communication'] * 100:.0f}%  idle {g['idle'] * 100:.0f}%",
-                    va="center", fontsize=7.5, color=palette.TEXT)
+            first, second = totals_text(row)
+            ax.text(101.5, y + 0.13, first, va="center", fontsize=7.5, color=palette.TEXT)
+            ax.text(101.5, y - 0.17, second, va="center", fontsize=6.5, color=palette.TEXT_2)
     ax.set_yticks([len(names) - 1 - i for i in range(len(names))])
     ax.set_yticklabels([(labels or {}).get(n, n) for n in names])
     ax.set_xlim(0, 100)
     ax.set_ylim(-0.6, len(names) - 0.4)
     _clean(ax)
+    return merged
 
 
 def fig_states(data: dict):
@@ -328,14 +395,17 @@ def fig_states(data: dict):
         return fig
     titles = {"window": f"inference window ({part['window']['ms'] / 1000:.2f} s)", "prefill": f"prefill steps ({part['phase_window_ms']['prefill'] / 1000:.2f} s)",
               "decode": f"decode steps ({part['phase_window_ms']['decode'] / 1000:.2f} s)"}
+    merged = False
     for ax, key in zip(axs, ("window", "prefill", "decode")):
-        draw_state_bars(ax, part["per_device"], key, totals=False)
+        merged = draw_state_bars(ax, part["per_device"], key, totals=False) or merged
         ax.set_title(titles[key], loc="left", fontsize=9, fontweight="normal")
         ax.set_xlabel("share of the time (%)")
     fig.suptitle(f"{title_of(data)}\nwhere the time of each device went", x=0.01, y=1 - 0.08 / height, ha="left", va="top", fontsize=10,
                  fontweight="bold")
-    fig.legend(handles=state_handles(), loc="lower center", ncol=5, frameon=False, fontsize=8)
-    fig.subplots_adjust(left=0.075, right=0.985, wspace=0.09, top=1 - 0.78 / height, bottom=0.82 / height)
+    bound = max((data.get("work") or {}).get("split_bound_ns", {}).values(), default=0)
+    label = palette.WAIT_LABEL + (f": up to {bound / 1e6:.2f} ms" if bound else "")
+    fig.legend(handles=state_handles(merged=label if merged else None), loc="lower center", ncol=3 if merged else 5, frameon=False, fontsize=8)
+    fig.subplots_adjust(left=0.075, right=0.985, wspace=0.09, top=1 - 0.78 / height, bottom=(1.02 if merged else 0.82) / height)
     return fig
 
 
@@ -404,13 +474,47 @@ def header_html(data: dict) -> str:
     kv = [("model", f"{esc(c['model']['key'])} <span class='note'>sha256 {esc((c['model']['sha256'] or NR)[:16])}</span>"),
           ("split", f"<b>{esc(data['split_words'])}</b>"), ("ranks in stage order", esc(stages)),
           ("options", esc(data["options_words"])),
-          ("workload", esc(w.get("name") or NR) + (f" <span class='note'>sha256 {esc(w['id'][:16])}</span>" if w.get("file") else "")
+          ("workload", esc(w.get("name") or NR) + (f" <span class='note'>id {esc(str(w['id'])[:16])} (the prompts, the tokens asked and "
+                                                    f"the EOS policy, in order; from the {esc(w['source'])})</span>" if w.get("source") in ("record", "job file")
+                                                    else f" <span class='note'>{esc(runconfig.workload_words(w).split(' (', 1)[-1].rstrip(')'))}</span>")
+           + (f" <span class='note'>file {esc(w['file'])}</span>" if w.get("file") else "")
            + (f", {c['warmup']} warm-up request{'s' if c['warmup'] != 1 else ''}" if c.get("warmup") else "")),
           ("slice cache", esc(c.get("cache") or NR)), ("network (operator's label)", esc(c.get("network") or NR)), ("link probe", esc(probe)),
           ("clock bound per rank", esc(bound)),
           ("whole system", f"{num(tp.get('tokens_per_s'), 2)} tokens per second over {num(tp.get('wall_s'), 1)} s (all counted requests, prefill included)" if tp else NR),
           ("git", esc((c.get("git") or NR)[:12])), ("run", f"{esc(data['run_id'])}, {esc(data['date'])}, outcome {esc(data['outcome'])}")]
     return '<dl class="kv">' + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in kv) + "</dl>"
+
+
+def group_cells(r: dict, bound_ns: float = 0) -> list:
+    """The communication and idle cells of a state row, and what was done with its two waits. With a split that cannot
+    be read the wait may belong to either group, so each is a range: from none of the wait to all of it."""
+    sh = {k: (v or 0) * 100 for k, v in r["share"].items()}
+    g = r["groups_share"]
+    if timeline.split_reliable(r):
+        return [num((g["communication"] or 0) * 100, 1, "%"), num((g["idle"] or 0) * 100, 1, "%"), "split kept"]
+    w = sh["net_wait"] + sh["peer_wait"]
+    return [f"{num(sh['transfer'])} to {num(sh['transfer'] + w, 1, '%')}", f"{num(sh['idle'])} to {num(sh['idle'] + w, 1, '%')}",
+            "<b>not separable</b>" + (f" at a clock bound of {num(bound_ns / 1e6, 2)} ms" if bound_ns else "")]
+
+
+def work_html(data: dict) -> str:
+    w = data.get("work")
+    if not w:
+        return ""
+    part = data["partition"]
+    rows = [[esc(d), num(v, 4), num(part["per_device"][d]["window"]["window_ns"] / 1e9 / w["tokens"], 4),
+             num((part["per_device"][d]["window"]["utilization"] or 0) * 100, 1, "%")] for d, v in w["compute_s_per_token"].items()]
+    rows.append([f"<b>all {w['devices']} device{'s' if w['devices'] != 1 else ''}</b>", f"<b>{num(w['compute_s_per_token_sum'], 4)}</b>",
+                 f"<b>{num(w['device_s_per_token'], 4)}</b>", f"<b>{num((w['useful_share'] or 0) * 100, 1, '%')}</b>"])
+    notes = [f"Counted tokens: {w['tokens']}. Compute seconds per token: the compute time of the device in the inference window over the counted tokens. "
+             "Device seconds per token: the window over the counted tokens, for every device that takes part, so the last row is what the group pays "
+             "for one token. Useful share: the sum of compute over the sum of device time. Every device has the same window, so it is the mean of the "
+             "compute shares.",
+             "A share of the window says how busy a device is. Seconds per token say what a token costs. A run can have a lower compute share and "
+             "still spend less per token."]
+    return ("<h3 style='font-size:13px;margin:14px 0 2px'>work per token</h3>"
+            + table(["device", "compute s per token", "device s per token", "useful share"], rows) + "".join(f'<p class="note">{n}</p>' for n in notes))
 
 
 def partition_html(data: dict) -> str:
@@ -426,21 +530,30 @@ def partition_html(data: dict) -> str:
             for st in palette.STATE_ORDER:
                 cells += [num(r["ns"][st] / 1e6), num((r["share"][st] or 0) * 100, 1, "%")]
             g = r["groups_share"]
-            cells += [num(r["window_ns"] / 1e6), num((g["compute"] or 0) * 100, 1, "%"), num((g["communication"] or 0) * 100, 1, "%"),
-                      num((g["idle"] or 0) * 100, 1, "%"), num(r["hidden_comm_ns"] / 1e6) if r["hidden_comm_ns"] is not None else "-",
-                      num(r["near_split_ns"] / 1e6), "yes" if r["exact"] else "<b>NO</b>"]
+            near = r.get("near_split_share_of_wait")
+            cells += [num(r["window_ns"] / 1e6), num((g["compute"] or 0) * 100, 1, "%")] + group_cells(r, timeline.pair_bound_ns(part, dev)) + \
+                     [num(r["hidden_comm_ns"] / 1e6) if r["hidden_comm_ns"] is not None else "-",
+                      num(r["near_split_ns"] / 1e6), num(near * 100, 1, "%") if near is not None else "-", "yes" if r["exact"] else "<b>NO</b>"]
             rows.append(cells)
         head = ["device"] + [x for st in palette.STATE_ORDER for x in (swatch(st) + " ms", "%")] + \
-               ["window ms", "compute", "communication", "idle", "hidden comm. ms", "near the split ms", "parts add up"]
+               ["window ms", "compute", "communication", "idle", "the two waits", "hidden comm. ms", "near the split ms",
+                "near the split, % of the two waits", "parts add up"]
         out.append(f"<h3 style='font-size:13px;margin:14px 0 2px'>{name}</h3>" + table(head, rows))
     notes = ["Compute utilization is the compute share. Communication is transfer plus wait with data in flight. Idle is wait for a peer plus idle.",
+             "Wait, peer has not started to send: the sender of the awaited frame was computing, or was itself waiting for a third rank. "
+             "The state says that nothing was on its way yet, not what the sender did.",
              "Hidden comm.: compute time during which the device's own frames were being copied, sent or in flight.",
-             "Near the split: wait time within one clock bound of the point that divides the two kinds of wait."]
+             "Near the split: wait time within one clock bound of the point that divides the two kinds of wait. When it is more than "
+             f"{timeline.SPLIT_LIMIT * 100:.0f} percent of the two waits of a device, the split is not read: the bar shows the two waits as one segment, and "
+             "communication and idle are ranges, from none of the wait to all of it. Compute and transfer do not depend on the split."]
+    if (data["config"]["options"].get("slots") or 1) > 1:
+        notes.append("Several requests were in flight: the prefill and the decode windows overlap, so their rows are two views of the same "
+                     "time and do not add up to the inference window.")
     if part["unmatched_links"]:
         notes.append(f"<b>Links whose frames could not be matched: {esc(', '.join(part['unmatched_links']))}. Their wait time is counted as wait with data in flight.</b>")
     if part.get("async_send"):
         notes.append("This run sent in the background: compute is the time of the compute thread, not of the device (docs/MEASUREMENT.md section 3.1).")
-    return "".join(out) + "".join(f'<p class="note">{n}</p>' for n in notes)
+    return "".join(out) + "".join(f'<p class="note">{n}</p>' for n in notes) + work_html(data)
 
 
 def links_html(data: dict) -> str:
@@ -476,9 +589,10 @@ def phases_html(data: dict) -> str:
         extra = ", ".join(f"{k} {v:,}" if isinstance(v, int) and not isinstance(v, bool) else f"{k} {v}" for k, v in s.items()
                           if k not in ("name", "rank", "host", "start_ns", "end_ns", "ms"))
         rows.append([esc(s["name"]), esc(f"{s['rank']} ({s['host']})"), num((s["start_ns"] - t0) / 1e6), num((s["end_ns"] - t0) / 1e6), num(s["ms"]), esc(extra)])
-    for k in ("setup", "inference", "teardown"):
+    words = {"post": "post (after the last token)"}
+    for k in ("setup", "inference", "post", "teardown"):
         if ph.get(k):
-            rows.append([f"<b>{k}</b>", "run", num((ph[k]["start_ns"] - t0) / 1e6), num((ph[k]["end_ns"] - t0) / 1e6), num(ph[k]["ms"]), ""])
+            rows.append([f"<b>{words.get(k, k)}</b>", "run", num((ph[k]["start_ns"] - t0) / 1e6), num((ph[k]["end_ns"] - t0) / 1e6), num(ph[k]["ms"]), ""])
     spans = table(["phase", "process", "start ms", "end ms", "duration ms", ""], rows) if rows else ""
     if not ph["recorded"]:
         spans = f'<p class="note">Setup and teardown spans: {NR} (a run from before session 11).</p>' + spans
@@ -495,6 +609,8 @@ def page(data: dict, figs: dict) -> str:
     part = data["partition"]
     if part and not part["exact"]:
         warn += '<p class="warn">The parts of a partition do not add up to its window. Do not use these numbers.</p>'
+    for gap in (data.get("warmup") or {}).get("not_exercised") or []:
+        warn += f'<p class="warn">Warm-up: {esc(gap)}.</p>'
     body = [f"<h1>Run card: {esc(data['run_id'])}</h1>", f'<p class="sub">{esc(title_of(data))}</p>', warn, header_html(data),
             "<h2>The whole run</h2>", img(figs["run"], "phases of the whole run on one time axis"), phases_html(data),
             "<h2>Prefill of one request</h2>", img(figs["prefill"], "device states during the prefill of one request"),
@@ -507,10 +623,10 @@ def page(data: dict, figs: dict) -> str:
 
 
 # ---- entry -------------------------------------------------------------------------------------------------------------------
-def build(run_dir: str | Path, out_dir: str | Path | None = None) -> dict:
-    """Write the card and its PNG files. Needs matplotlib (ImportError without it)."""
+def build(run_dir: str | Path, out_dir: str | Path) -> dict:
+    """Write the card and its PNG files into `out_dir`. Needs matplotlib (ImportError without it)."""
     data = collect(run_dir)
-    out = Path(out_dir) if out_dir else Path(run_dir)
+    out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     figs = {"run": png_bytes(fig_run(data)), "prefill": png_bytes(fig_zoom(data, "prefill")), "decode": png_bytes(fig_zoom(data, "decode")),
             "states": png_bytes(fig_states(data))}
@@ -525,13 +641,14 @@ def build(run_dir: str | Path, out_dir: str | Path | None = None) -> dict:
 def build_for_run(run_dir: str | Path) -> dict:
     """The card of a run just recorded. Never raises. When this Python has no matplotlib, the repo's .venv builds it."""
     try:
-        return build(run_dir)
+        return build(run_dir, run_dir)
     except ImportError as e:
         alt = ROOT / ".venv" / "bin" / "python"
         if not alt.exists():
             return {"error": f"{e}; no {alt} to fall back to. Run the card module with a Python that has matplotlib"}
         try:
-            r = subprocess.run([str(alt), "-m", "nocturne.engines.torch_tp.card", str(run_dir)], cwd=ROOT, capture_output=True, text=True, timeout=600)
+            r = subprocess.run([str(alt), "-m", "nocturne.engines.torch_tp.card", str(run_dir), "--in-place"], cwd=ROOT, capture_output=True,
+                               text=True, timeout=600)
         except (OSError, subprocess.SubprocessError) as e2:
             return {"error": f"{type(e2).__name__}: {e2}"}
         if r.returncode:
@@ -544,12 +661,14 @@ def build_for_run(run_dir: str | Path) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("run_dir")
-    ap.add_argument("--out", default=None, help="where to write (default: the run folder)")
+    where = ap.add_mutually_exclusive_group(required=True)
+    where.add_argument("--out", default=None, help="the folder to write into")
+    where.add_argument("--in-place", action="store_true", help="write into the run folder itself (a run of this session only)")
     a = ap.parse_args(argv)
     if not (Path(a.run_dir) / "record.json").exists():
         print(f"no record.json in {a.run_dir}")
         return 1
-    res = build(a.run_dir, a.out)
+    res = build(a.run_dir, a.run_dir if a.in_place else a.out)
     print(f"wrote {', '.join(res['files'])} into {res['dir']}" + ("" if res["exact"] in (True, None) else "; THE PARTS DO NOT ADD UP"))
     return 0
 

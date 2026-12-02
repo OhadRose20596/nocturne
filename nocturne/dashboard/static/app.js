@@ -30,7 +30,7 @@ const STATES = [
   { key: "compute", label: "Compute", color: "var(--state-compute)" },
   { key: "transfer", label: "Transfer (copy, send)", color: "var(--state-transfer)" },
   { key: "net_wait", label: "Wait, data in flight", color: "var(--state-net-wait)" },
-  { key: "peer_wait", label: "Wait, peer still computing", color: "var(--state-peer-wait)" },
+  { key: "peer_wait", label: "Wait, peer has not started to send", color: "var(--state-peer-wait)" },
   { key: "idle", label: "Idle", color: "var(--state-idle)" },
 ];
 const PARTS = [
@@ -563,7 +563,9 @@ async function pageRuns(main) {
     try {
       const r = await api.post("/api/compare", { runs: [...picked] });
       put(bar, h("div", { class: "callout" }, h("a", { href: r.url, target: "_blank", rel: "noopener" }, "Open the comparison"),
-        `: ${r.configs.map(c => `${c.name} (${c.runs.length} run${c.runs.length > 1 ? "s" : ""})`).join(", ")}` + (r.baseline ? `. Baseline: ${r.baseline}, the config of the oldest run.` : ".")),
+        `: ${r.configs.map(c => `${c.name} (${c.runs.length} run${c.runs.length > 1 ? "s" : ""})`).join(", ")}` + (r.baseline ? `. Baseline: ${r.baseline}, the config of the oldest run.` : ".")
+        + r.configs.filter(c => (c.notes || []).length).map(c => ` ${c.name}: ${c.notes.join("; ")}.`).join("")
+        + ((r.left_out || []).length ? ` Left out, not completed: ${r.left_out.map(x => `${x.run_id} (${x.outcome || "no outcome recorded"})`).join(", ")}.` : "")),
         h("button", { type: "button", class: "ghost", onclick: () => { picked.clear(); draw(); } }, "Clear"));
     } catch (e) {
       put(bar, h("div", { class: "callout bad" }, h("b", null, "Not compared. "), e.message), h("button", { type: "button", class: "ghost", onclick: paintBar }, "Back"));

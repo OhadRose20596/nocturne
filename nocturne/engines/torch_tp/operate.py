@@ -8,6 +8,7 @@ under ~/.nocturne/runs/<tag> (or peers.<host>.run_root/<tag>); a host without ss
 Ports accept any peer: security is deferred by ADR-009. Listen addresses come from peers.yaml, never 0.0.0.0."""
 import io
 import json
+import os
 import re
 import shlex
 import signal
@@ -101,7 +102,9 @@ class Operator:
         self.ship_weights, self.cache_dir = ship_weights, cache_dir
         # --cold-cache: every rank process gets a cache folder of its own run, removed afterwards. The coordinator keeps
         # its usual folder: it holds only the hashes of the model file, not slices.
-        self.rank_cache_dir = f"{COLD_ROOT}/{self.tag}" if cold_cache else cache_dir
+        # a cold cache folder is owned by this invocation: two runs with one run id (two sessions, two operators) never share it
+        self.cold_dir = f"{COLD_ROOT}/{self.tag}.{os.urandom(4).hex()}" if cold_cache else None
+        self.rank_cache_dir = self.cold_dir if cold_cache else cache_dir
         self.cold_cache = cold_cache
         self.runner = runner or Runner(echo=False)
         self.procs: list = []
@@ -185,11 +188,12 @@ class Operator:
         return argv
 
     def remove_cold_cache(self, measure: bool = True) -> dict:
-        """Delete the cold cache folder of this run on every host that ran a rank process. Only the folder this run
-        named: COLD_ROOT/<tag>, and the tag is a plain name. Returns per host the bytes it held and whether it is gone."""
-        if not self.cold_cache or not valid_tag(self.tag):
+        """Delete the cold cache folder of this invocation on every host that ran a rank process. Only the folder this
+        operator made up: COLD_ROOT/<tag>.<8 hex digits>, a plain name. Returns per host the bytes it held and whether it is gone."""
+        name = (self.cold_dir or "").rsplit("/", 1)[-1]
+        if not valid_tag(self.tag) or not valid_tag(name) or not name.startswith(self.tag + ".") or self.cold_dir != f"{COLD_ROOT}/{name}":
             return {}
-        d = shell_path(f"{COLD_ROOT}/{self.tag}")
+        d = shell_path(self.cold_dir)
         out = {}
         for host in sorted({s.host for s in self.slots[1:]}):
             try:

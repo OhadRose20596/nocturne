@@ -302,7 +302,7 @@ def main(argv=None) -> int:
     ap.add_argument("--reduce-dtype", choices=["float32", "bfloat16"])
     ap.add_argument("--reference", nargs="*", default=None, help="R0 run ids to compare with (default: by model and device)")
     ap.add_argument("--save-reference", action="store_true")
-    ap.add_argument("--transformers", action="store_true", help="R0: compare with transformers generate after the run (on this machine)")
+    ap.add_argument("--transformers", action="store_true", help="R0: compare with a greedy loop over a transformers model after the run (on this machine)")
     ap.add_argument("--transformers-dir", default=None, help="safetensors directory for --transformers (default: the placement's model; "
                     "needed when the placement reads a GGUF file)")
     ap.add_argument("--tokenizer-dir", default=None, help="tokenizer directory for the prompts, on the coordinator host (default: the "
@@ -327,7 +327,7 @@ def main(argv=None) -> int:
     ap.add_argument("--link-probe", action="store_true", help="measure round trip and MB/s of every link before shipping")
     ap.add_argument("--link-probe-mib", type=int, default=8, help="MiB of the bulk part of the link probe, each direction")
     ap.add_argument("--cold-cache", action="store_true", help="every rank starts with an empty slice cache of its own "
-                    "(~/.nocturne/cache_cold/<run id>), removed after the run")
+                    "(~/.nocturne/cache_cold/<run id>.<8 hex digits of this invocation>), removed after the run")
     ap.add_argument("--network", default=None, help="the operator's label for the network of this run (wifi, wired, loopback)")
     ap.add_argument("--dtype", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -420,6 +420,11 @@ def main(argv=None) -> int:
                  verify_cache=a.verify_cache, slots=a.slots, prefill_chunk=a.prefill_chunk, tp_interleave=a.tp_interleave,
                  async_send=a.async_send, **extra)
     meta = {q["id"]: q for q in job["prompts"]}
+    # what the run is asked to do, whatever named it (a file, the arguments, a prompt list of the dashboard)
+    rec["workload"] = dict(rec.get("workload") or {}, id=runconfig.workload_id(job["prompts"]), prompts=len(job["prompts"]),
+                           tokens_asked=sum(int(q["n"]) for q in job["prompts"]))
+    if a.warmup and a.warmup < a.slots:
+        log(f"[run] note: {a.warmup} warm-up request(s) for {a.slots} slots: the warm-up will not have {a.slots} requests in flight")
     try:
         op.push_job(job)
         pl = op.plan()
@@ -452,9 +457,9 @@ def main(argv=None) -> int:
         return 4
     save()
     crec = {}
-    if a.cold_cache:            # a folder left by an attempt with this run id that never wrote a record is removed first
-        from .operate import COLD_ROOT
-        rec["cold_cache"] = {"dir": f"{COLD_ROOT}/{a.run_id}", "left_before": {h: v for h, v in op.remove_cold_cache().items() if v.get("bytes") or not v.get("removed")}}
+    if a.cold_cache:            # the folder is new and this invocation's own: nothing is removed before the run
+        rec["cold_cache"] = {"dir": op.cold_dir}
+        save()
     try:
         op.start_ranks()
         rc = op.run_coordinator(a.stall_timeout)
@@ -509,7 +514,7 @@ def main(argv=None) -> int:
         if item["kind"] == "eval":
             item.update({"category": q["category"], "cap": q["cap"], "score": grade(q["category"], item["text"], q["expected"])})
     rec["prompts"] = out
-    rec["config"] = runconfig.config_of(rec)
+    rec["config"] = runconfig.config_of(rec, job)
     save()
     if rec["outcome"] != "completed":
         log(f"[run] outcome {rec['outcome']}: {rec.get('error')}")
@@ -520,7 +525,7 @@ def main(argv=None) -> int:
         try:
             rec["timeline"] = timeline.build(run_dir, rec.get("clock"), rec.get("requests"),
                                              {"run_id": a.run_id, "model": op.placement.model, "placement": rec["placement"]["file"],
-                                              "date": rec["date"]})
+                                              "date": rec["date"]}, async_send=a.async_send)
             if rec["timeline"]:
                 rec["phases"] = rec["timeline"].pop("phases", None)
                 part = rec["timeline"].get("partition")
@@ -529,8 +534,7 @@ def main(argv=None) -> int:
                         f"{d} {v['window']['utilization'] * 100:.1f}%" for d, v in part["per_device"].items())
                         + ("" if part["exact"] else "; THE PARTS DO NOT ADD UP"))
             if rec["timeline"]:
-                log(f"[run] timeline: {rec['timeline']['decode_bytes_per_step']:.0f} bytes per decode step by the recorder, "
-                    f"{rec['frames'].get('bytes_per_step')} by the link counters")
+                log(timeline_line(rec["timeline"], rec["frames"]))
         except Exception as e:      # noqa: BLE001 - a broken chart must not lose the run
             rec["timeline"] = {"error": f"{type(e).__name__}: {e}"}
             log(traceback.format_exc())
@@ -540,7 +544,7 @@ def main(argv=None) -> int:
                                                             "device": op.slots[0].device, "prompts": {p["id"]: p for p in out},
                                                             "numerics": numerics_of(rec)}, indent=1))
     if a.transformers:
-        rec["transformers"] = transformers_check(op, out, a, log)
+        rec["transformers"] = transformers_check(op, out, a, log, meta)
     refs = a.reference
     if refs is None:
         devs = sorted({s.device.split(":")[0] for s in op.slots})
@@ -610,28 +614,57 @@ def compare(out: list[dict], logits: dict, ref: dict, ref_logits: dict, exact: b
             "criterion_met": met}
 
 
-def transformers_check(L, out: list[dict], a, log) -> dict:
-    """One rank reference against transformers generate on the same device, same prompts, same token counts."""
+def timeline_line(tl: dict, frames: dict) -> str:
+    """The log line of the timeline summary. A run with no decode step (every output is one token) has no bytes per step."""
+    b = tl.get("decode_bytes_per_step")
+    return (f"[run] timeline: {'no decode step, so no' if b is None else format(b, '.0f')} bytes per decode step by the recorder, "
+            f"{frames.get('bytes_per_step')} by the link counters")
+
+
+def executed_prompts(out: list[dict], meta: dict | None = None) -> dict:
+    """{prompt id: {"prompt" | "ids", "kind", "ignore_eos"}} for the prompts of a finished run: what the job gave the
+    engine (`meta`, the job's prompts by id, whatever named them: --subset, a workload file, a prompt list). Without
+    `meta`, the built-in prompt files, where a long prompt ignores EOS."""
+    if meta is not None:
+        return {p["id"]: meta[p["id"]] for p in out}
+    rows = {json.loads(l)["id"]: json.loads(l) for l in (PROMPTS / "eval_set.jsonl").read_text().splitlines() if l.strip()}
+    longs = {r["id"]: r for r in (json.loads(l) for l in (PROMPTS / "eval_long.jsonl").read_text().splitlines() if l.strip()) if "id" in r}
+    return {p["id"]: dict(rows.get(p["id"]) or longs[p["id"]], kind=p["kind"], ignore_eos=p["kind"] == "long") for p in out}
+
+
+def greedy_reference(model, ids: list[int], n: int, dev) -> list[int]:
+    """n greedy tokens of a Transformers model: the highest of its own scores at every step (of equal scores the lowest
+    token id, as in the engine), with nothing taken out of them and no stop. So an EOS token that wins is kept and decoding goes on, as the engine does with ignore_eos; a run
+    that stopped at EOS has n up to that token. `generate` with min_new_tokens removes EOS from the scores."""
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    x, past, got = torch.tensor([ids], device=dev), None, []
+    with torch.inference_mode():
+        for _ in range(n):
+            o = model(input_ids=x, past_key_values=past, use_cache=True)
+            lg = o.logits[0, -1].float()
+            got.append(int(torch.nonzero(lg == lg.max())[0, 0]))       # the engine's rule: of equal scores the lowest id
+            past, x = o.past_key_values, torch.tensor([[got[-1]]], device=dev)
+    return got
+
+
+def transformers_check(L, out: list[dict], a, log, meta: dict | None = None) -> dict:
+    """One rank reference against a transformers model on the same device, greedy, the prompts the run executed
+    (`meta`: the job's prompts by id; without it, the built-in prompt files), same token counts."""
+    import torch
+    from transformers import AutoModelForCausalLM
     from .engine import chat_ids
     dev = L.slots[0].device
     tdir = os.path.expanduser(a.transformers_dir if a.transformers_dir else L.model_dir)
     from .gguf_source import load_tokenizer
     tok = load_tokenizer(os.path.expanduser(a.tokenizer_dir) if a.tokenizer_dir else tdir)
     model = AutoModelForCausalLM.from_pretrained(tdir, torch_dtype=torch.bfloat16).to(dev).eval()
-    rows = {json.loads(l)["id"]: json.loads(l) for l in (PROMPTS / "eval_set.jsonl").read_text().splitlines() if l.strip()}
-    longs = {r["id"]: r for r in (json.loads(l) for l in (PROMPTS / "eval_long.jsonl").read_text().splitlines() if l.strip()) if "id" in r}
+    meta = executed_prompts(out, meta)
+    rows = {k for k, q in meta.items() if q.get("kind", "eval") == "eval"}
     res = {}
     for p in out:
-        r = rows.get(p["id"]) or longs[p["id"]]
-        ids = chat_ids(tok, [{"role": "user", "content": r["prompt"]}])
-        n = len(p["tokens"])
-        with torch.inference_mode():
-            kw = {"min_new_tokens": n} if p["kind"] == "long" else {}
-            g = model.generate(torch.tensor([ids], device=dev), max_new_tokens=n, do_sample=False, num_beams=1,
-                               pad_token_id=tok.pad_token_id or tok.eos_token_id, **kw)
-        ref = g[0, len(ids):].tolist()
+        r = meta[p["id"]]
+        ids = [int(x) for x in r["ids"]] if "ids" in r else chat_ids(tok, [{"role": "user", "content": r["prompt"]}])
+        ref = greedy_reference(model, ids, len(p["tokens"]), dev)
         res[p["id"]] = {"identical": ref == p["tokens"], "first_div": first_div(ref, p["tokens"])}
         log(f"[run] transformers {p['id']}: {'identical' if ref == p['tokens'] else 'differs at ' + str(res[p['id']]['first_div'])}")
     del model

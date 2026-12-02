@@ -9,6 +9,7 @@ same amount back, timed from the request. Each bulk time holds one small frame t
 is random bytes, so nothing on the path can shrink it. MB/s is 10^6 bytes per second of frame bytes.
 PROBE frames (transport.KIND_PROBE): aux0 is the operation below, aux1 its argument (round number, last chunk flag, MiB).
 docs/MEASUREMENT.md section 11. Security: nothing new is opened; the links are the run's own (ADR-009 still deferred)."""
+import contextlib
 import json
 import os
 import select
@@ -23,6 +24,24 @@ PING_BYTES = 64
 CHUNK = 1 << 20
 DEFAULT_MIB = 8
 MAX_MIB = 1024
+OP_TIMEOUT_S = 120.0        # one socket operation of the probe (the data links have no time limit otherwise)
+SERVE_IDLE_S = 1800.0       # a rank in serve() with nothing arriving on any link
+
+
+@contextlib.contextmanager
+def deadline(links: list, seconds: float | None):
+    """Give every link this time limit per socket operation, and put back what each had."""
+    old = [(l, l.sock.gettimeout()) for l in links]
+    try:
+        for l, _ in old:
+            l.sock.settimeout(seconds)
+        yield
+    finally:
+        for l, t in old:
+            try:
+                l.sock.settimeout(t)
+            except OSError:
+                pass
 
 
 def _expect(link: transport.Link, op: int, arg: int | None = None):
@@ -44,10 +63,19 @@ def summarize_rtts(rtts: list[int]) -> dict:
     return {"rtt_min_ns": s[0], "rtt_median_ns": s[len(s) // 2], "rounds": len(s)}
 
 
-def active(link: transport.Link, mib: int = DEFAULT_MIB) -> dict:
-    """Probe one link from this end. The far end must be in serve(), or reach it soon."""
+def active(link: transport.Link, mib: int = DEFAULT_MIB, timeout_s: float = OP_TIMEOUT_S) -> dict:
+    """Probe one link from this end. The far end must be in serve(), or reach it within `timeout_s`: a far end that
+    stays silent ends the probe with an error instead of holding the run for good."""
     if not 0 <= mib <= MAX_MIB:
         raise ValueError(f"link probe size must be 0 to {MAX_MIB} MiB, got {mib}")
+    try:
+        with deadline([link], timeout_s):
+            return _active(link, mib)
+    except TimeoutError as e:
+        raise RuntimeError(f"link probe: no answer from the far end of a link in {timeout_s:.0f} s") from e
+
+
+def _active(link: transport.Link, mib: int) -> dict:
     ping = bytes(PING_BYTES)
     rtts = []
     for i in range(PINGS + 1):          # round 0 only waits for the far end
@@ -74,13 +102,26 @@ def active(link: transport.Link, mib: int = DEFAULT_MIB) -> dict:
     return out
 
 
-def serve(ctl: transport.Link, answering: list[transport.Link], probing: dict[int, transport.Link]) -> None:
+def serve(ctl: transport.Link, answering: list[transport.Link], probing: dict[int, transport.Link],
+          timeout_s: float = OP_TIMEOUT_S, idle_s: float = SERVE_IDLE_S) -> None:
     """A rank during the probe: answer on the control link and on every link in `answering` (its links to lower ranks),
-    probe a link of `probing` (its links to higher ranks, by gid) when the coordinator says so, return at DONE."""
+    probe a link of `probing` (its links to higher ranks, by gid) when the coordinator says so, return at DONE.
+    Every socket operation has the time limit `timeout_s` meanwhile, and `idle_s` with no frame on any link is an error."""
+    try:
+        with deadline([ctl] + list(answering), timeout_s):
+            _serve(ctl, answering, probing, timeout_s, idle_s)
+    except TimeoutError as e:
+        raise RuntimeError(f"link probe: a link stayed silent for {timeout_s:.0f} s in the middle of a frame") from e
+
+
+def _serve(ctl: transport.Link, answering: list, probing: dict, timeout_s: float, idle_s: float) -> None:
     socks = {l.sock: l for l in [ctl] + list(answering)}
     chunk = None
     while True:
-        for sock in select.select(list(socks), [], [])[0]:
+        ready = select.select(list(socks), [], [], idle_s)[0]
+        if not ready:
+            raise RuntimeError(f"link probe: no frame on any link in {idle_s:.0f} s")
+        for sock in ready:
             link = socks[sock]
             kind, payload, _, _, aux0, aux1 = link.recv()
             if kind != transport.KIND_PROBE:
@@ -98,7 +139,7 @@ def serve(ctl: transport.Link, answering: list[transport.Link], probing: dict[in
                     link.send(transport.KIND_PROBE, chunk, "uint8", aux0=OP_BULK, aux1=1 if k == aux1 - 1 else 0)
             elif aux0 == OP_CMD and link is ctl:
                 cmd = json.loads(bytes(payload).decode())
-                res = active(probing[int(cmd["gid"])], int(cmd["mib"]))
+                res = active(probing[int(cmd["gid"])], int(cmd["mib"]), timeout_s)
                 ctl.send(transport.KIND_PROBE, json.dumps(res).encode(), "uint8", aux0=OP_RESULT)
             elif aux0 == OP_DONE and link is ctl:
                 return
@@ -129,7 +170,10 @@ def run_all(specs: list, ctl: dict[int, transport.Link], own: dict[int, transpor
                 r = active(ctl[b.gid] if ch == CH_CTL else own[b.gid], mib)
             else:
                 ctl[a.gid].send(transport.KIND_PROBE, json.dumps({"gid": b.gid, "mib": mib}).encode(), "uint8", aux0=OP_CMD)
-                r = json.loads(bytes(_expect(ctl[a.gid], OP_RESULT)).decode())
+                try:
+                    r = json.loads(bytes(_expect(ctl[a.gid], OP_RESULT)).decode())
+                except TimeoutError as e:
+                    raise RuntimeError(f"link probe: {a.name} sent no result for its link to {b.name}") from e
             links.append({"a": a.name, "b": b.name, "a_host": a.host, "b_host": b.host, "ch": ch, **r})
     finally:
         for link in ctl.values():       # a rank left in serve() would wait for good
