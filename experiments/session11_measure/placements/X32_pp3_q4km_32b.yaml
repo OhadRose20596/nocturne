@@ -1,0 +1,22 @@
+# X32: Qwen2.5-32B Q4_K_M (19.9 GB, on the M5 only), PP over m5, gtx, air, context 512, default memory limits on every host.
+model: ~/models/Qwen2.5-32B-Instruct-Q4_K_M.gguf
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 512
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 26]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [26, 44]
+    ranks:
+      - {host: gtx, device: cuda, port: 50070, budget_gb: 6.5}
+  - name: s2
+    layers: [44, 64]
+    lm_head: true
+    ranks:
+      - {host: air, device: mps, port: 50070}
