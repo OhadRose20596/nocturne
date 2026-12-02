@@ -1,0 +1,70 @@
+{
+ "run_id": "LI_tp3_hp_tl",
+ "tag": "LI_tp3_hp_tl",
+ "coordinator": "m5",
+ "coordinator_hostname": "MMF4FWRG4R",
+ "placement": {
+  "model": "~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+  "coordinator": {
+   "host": "m5"
+  },
+  "reduce_dtype": "float32",
+  "max_seq_len": 4096,
+  "prefill_max": 512,
+  "granule": 128,
+  "stages": [
+   {
+    "name": "s0",
+    "layers": [
+     0,
+     28
+    ],
+    "embed": true,
+    "lm_head": true,
+    "ranks": [
+     {
+      "host": "m5",
+      "device": "mps",
+      "port": 50070
+     },
+     {
+      "host": "m5",
+      "device": "mps",
+      "port": 50071
+     },
+     {
+      "host": "m5",
+      "device": "mps",
+      "port": 50072
+     }
+    ]
+   }
+  ]
+ },
+ "model_dir": "~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+ "hosts": {
+  "m5": "192.168.1.242"
+ },
+ "prompts": [
+  {
+   "id": "helper_01",
+   "kind": "long",
+   "prompt": "Answer in two parts. Part one: A small team wants to run a large language model on three home computers that are connected by ordinary wireless networking. The first computer has a fast graphics card with little memory. The second has a slower graphics card with more memory. The third is a laptop that sleeps when its lid is closed. The model does not fit on any single machine. The team can cut the model into consecutive groups of layers and give each machine one group, or it can cut every layer into slices and let all machines work on the same layer at the same time. Describe in plain words what travels over the network in each of the two approaches, how often it travels for every generated word, and which approach suffers more when the network is slow. Then say which approach you would try first on these three machines, and give two reasons. Part two: A student measures how long a program takes on two machines and wants to compare them fairly. On the first day the first machine is twice as fast. On the second day the two are equal. On the third day the second machine wins by a small margin. Nothing in the program changed between the days. The student suspects the clocks, the temperature of the processors, other programs that run in the background, and the wireless network that both machines share with a television. Explain how the student should design the measurement so that the result can be trusted: how many repeats to make, in what order to run them, what to record besides the time, and how to decide whether a difference between the machines is real or only noise. Keep the answer short and practical, and end with one rule that is easy to remember. After both parts, add a third part: name two things that the team and the student should write down before they start, so that someone else can repeat their work a month later and get the same numbers, and say for each why it matters.",
+   "n": 8,
+   "ignore_eos": true
+  }
+ ],
+ "ship_weights": true,
+ "cache_dir": null,
+ "force": false,
+ "mps_fraction_cap": false,
+ "reduce_dtype": null,
+ "timeline": true,
+ "tokenizer_dir": null,
+ "dtype": null,
+ "verify_cache": false,
+ "slots": 1,
+ "prefill_chunk": 0,
+ "tp_interleave": 1,
+ "async_send": false
+}
