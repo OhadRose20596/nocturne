@@ -22,6 +22,8 @@ Session 10 part 3 (overlap, docs/ENGINE_DESIGN.md section 11), all inside existi
   HEAD aux0: bits 0 to 23 = index of the best token, bits 24 to 31 = the slot.
 A send waits and goes on when the kernel has no buffer space for a moment (ENOBUFS; seen on the macOS loopback while
 GBs of weights were in flight to two ranks). The bytes and their order on the wire do not change.
+Session 11 added one frame kind, PROBE (probe.py), used only with --link-probe, after the links are up and before any
+weight or data frame: aux0 is the operation, aux1 its argument. It is not a data frame and no counter of the inference sees it.
 Security: the listening side accepts any peer; deferred by ADR-009, never bind 0.0.0.0 (CLAUDE.md rule 7)."""
 import errno
 import socket
@@ -35,10 +37,11 @@ KIND_STEP, KIND_ALLREDUCE, KIND_RESET, KIND_METRICS, KIND_METRICS_REPLY, KIND_SH
 # logits from a head rank, the plan, readiness, and a rank's fatal error
 KIND_TOKEN, KIND_HIDDEN, KIND_HEAD, KIND_PLAN, KIND_READY, KIND_ERROR = range(8, 14)
 KIND_CLOCK, KIND_WEIGHTS = 14, 15
+KIND_PROBE = 16
 KIND_NAMES = {KIND_STEP: "step", KIND_ALLREDUCE: "allreduce", KIND_RESET: "reset", KIND_METRICS: "metrics",
               KIND_METRICS_REPLY: "metrics_reply", KIND_SHUTDOWN: "shutdown", KIND_HELLO: "hello", KIND_TOKEN: "token",
               KIND_HIDDEN: "hidden", KIND_HEAD: "head", KIND_PLAN: "plan", KIND_READY: "ready", KIND_ERROR: "error",
-              KIND_CLOCK: "clock", KIND_WEIGHTS: "weights"}
+              KIND_CLOCK: "clock", KIND_WEIGHTS: "weights", KIND_PROBE: "probe"}
 DATA_KINDS = (KIND_STEP, KIND_ALLREDUCE, KIND_TOKEN, KIND_HIDDEN, KIND_HEAD)
 DTYPES = {0: None, 1: "bfloat16", 2: "float32", 3: "int64", 4: "uint8"}
 DTYPE_CODES = {v: k for k, v in DTYPES.items()}

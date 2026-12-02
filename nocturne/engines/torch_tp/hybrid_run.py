@@ -6,7 +6,12 @@ The operator starts the rank processes and the coordinator process on their host
 host named in the placement and may be another machine, on macOS or Linux. It plans there, with its model file.
 Writes <session-dir>/runs/<run_id>/record.json (default session dir experiments/session6_hybrid) and the logs next to it.
 --timeline adds timeline_<rank>.jsonl.gz, samples_<host>.jsonl, trace.json.gz, breakdown.csv, timeline.html (docs/MEASUREMENT.md).
-R0 runs (--save-reference) also write reference.json; first_logits.npz (first step logits, fp32) is always written."""
+R0 runs (--save-reference) also write reference.json; first_logits.npz (first step logits, fp32) is always written.
+Session 11, all off by default (docs/MEASUREMENT.md sections 9 to 13): --workload FILE (the prompt set as one file, in
+place of --subset, --tokens, --long, --fixed), --warmup N (short requests before the counted ones), --link-probe
+[--link-probe-mib 8], --cold-cache (every rank gets an empty slice cache of its own, removed after the run),
+--network LABEL (the operator's name for the network; the probe measures it). Every record gets a `config` block, and
+a --timeline run a `phases` block, the device state partition and run_card.html (card.py)."""
 import argparse
 import hashlib
 import json
@@ -316,13 +321,32 @@ def main(argv=None) -> int:
     ap.add_argument("--prefill-chunk", type=int, default=0, help="tokens per prefill chunk (0: the whole prompt at once, as before)")
     ap.add_argument("--tp-interleave", type=int, default=1, choices=[1, 2], help="2: two requests share a TP group in lockstep (needs --slots 2 or more)")
     ap.add_argument("--async-send", action="store_true", help="copy to the host and send off the compute thread")
+    ap.add_argument("--workload", default=None, help="a workload file (JSON): the prompts with their token counts and the warm-up prompt. "
+                    "Replaces --subset, --tokens, --long and --fixed; its sha256 goes into the record")
+    ap.add_argument("--warmup", type=int, default=0, help="short requests before the counted ones; recorded, marked, in no summary")
+    ap.add_argument("--link-probe", action="store_true", help="measure round trip and MB/s of every link before shipping")
+    ap.add_argument("--link-probe-mib", type=int, default=8, help="MiB of the bulk part of the link probe, each direction")
+    ap.add_argument("--cold-cache", action="store_true", help="every rank starts with an empty slice cache of its own "
+                    "(~/.nocturne/cache_cold/<run id>), removed after the run")
+    ap.add_argument("--network", default=None, help="the operator's label for the network of this run (wifi, wired, loopback)")
     ap.add_argument("--dtype", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     from .plan import PlanError, check_overlap
+    from . import runconfig
     try:
         check_overlap(a.slots, a.prefill_chunk, a.tp_interleave)
     except PlanError as e:
         ap.error(str(e))
+    if a.warmup < 0 or not 0 <= a.link_probe_mib <= 1024:
+        ap.error("--warmup must be 0 or more, --link-probe-mib 0 to 1024")
+    if a.cold_cache and (a.cache_dir or not a.ship_weights):
+        ap.error("--cold-cache makes its own cache folder and needs shipped weights: leave out --cache-dir and --no-ship-weights")
+    workload = None
+    if a.workload:
+        try:
+            workload = runconfig.load_workload(a.workload)
+        except (OSError, ValueError) as e:
+            ap.error(f"--workload: {e}")
     global OUT, RUNS, HASHES
     OUT = Path(a.session_dir).resolve()
     RUNS, HASHES = OUT / "runs", OUT / "model_hashes.json"
@@ -364,8 +388,13 @@ def main(argv=None) -> int:
     def save():
         (run_dir / "record.json").write_text(json.dumps(rec, indent=1, default=str))
 
+    if workload:
+        wp = Path(a.workload).resolve()
+        rec["workload"] = {"file": str(wp.relative_to(ROOT)) if wp.is_relative_to(ROOT) else str(wp), "sha256": workload["sha256"],
+                           "name": workload["name"], "prompts": len(workload["prompts"]), "replaces": "--subset --tokens --long --fixed"}
     try:
-        op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir)
+        op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir,
+                      cold_cache=a.cold_cache)
     except PlanError as e:
         rec["outcome"], rec["error"] = "plan_rejected", str(e)
         log(f"[run] the placement is rejected: {e}")
@@ -380,10 +409,16 @@ def main(argv=None) -> int:
     rec["model"] = {"key": op.placement.model, "dir": op.model_dir}
     rec["coordinator"] = {"host": op.coord, "hostname": op.peer(op.coord).get("host"), "operator_hostname": socket.gethostname().split(".")[0],
                           "remote": bool(op.peer(op.coord).get("ssh")), "run_dir": op.host_dir(op.coord)}
-    job = op.job(load_prompts(a.subset, a.tokens, a.long, a.fixed), force=a.force, mps_fraction_cap=a.mps_fraction_cap,
+    extra = {}                  # named only when asked for: without the new flags the job file is the job file of before
+    if a.warmup:
+        extra["warmup"] = runconfig.warmup_requests(a.warmup, workload["warmup"] if workload else None)
+    if a.link_probe:
+        extra.update({"link_probe": True, "link_probe_mib": a.link_probe_mib})
+    job = op.job(workload["prompts"] if workload else load_prompts(a.subset, a.tokens, a.long, a.fixed), force=a.force,
+                 mps_fraction_cap=a.mps_fraction_cap,
                  reduce_dtype=a.reduce_dtype, timeline=a.timeline, tokenizer_dir=a.tokenizer_dir, dtype=a.dtype,
                  verify_cache=a.verify_cache, slots=a.slots, prefill_chunk=a.prefill_chunk, tp_interleave=a.tp_interleave,
-                 async_send=a.async_send)
+                 async_send=a.async_send, **extra)
     meta = {q["id"]: q for q in job["prompts"]}
     try:
         op.push_job(job)
@@ -417,6 +452,9 @@ def main(argv=None) -> int:
         return 4
     save()
     crec = {}
+    if a.cold_cache:            # a folder left by an attempt with this run id that never wrote a record is removed first
+        from .operate import COLD_ROOT
+        rec["cold_cache"] = {"dir": f"{COLD_ROOT}/{a.run_id}", "left_before": {h: v for h, v in op.remove_cold_cache().items() if v.get("bytes") or not v.get("removed")}}
     try:
         op.start_ranks()
         rc = op.run_coordinator(a.stall_timeout)
@@ -443,8 +481,14 @@ def main(argv=None) -> int:
             op.stop()
         except Exception as e:      # noqa: BLE001
             log(f"[run] stop: {e}")
+        if a.cold_cache:
+            rec["cold_cache"]["hosts"] = op.remove_cold_cache()
+            kept = [h for h, v in rec["cold_cache"]["hosts"].items() if not v.get("removed")]
+            log(f"[run] cold cache {rec['cold_cache']['dir']} removed on {sorted(rec['cold_cache']['hosts'])}"
+                + (f"; NOT removed on {kept}" if kept else ""))
         rec["commands"] = op.commands()
-    for k in ("load_s", "link_counters", "ranks", "requests", "shipping", "torch_coordinator", "error", "overlap", "throughput"):
+    for k in ("load_s", "link_counters", "ranks", "requests", "shipping", "torch_coordinator", "error", "overlap", "throughput",
+              "link_probe", "warmup"):
         if k in crec:
             rec[k] = crec[k]
     rec["frames"].update({k: v for k, v in (crec.get("frames") or {}).items() if k != "predicted"})
@@ -465,6 +509,7 @@ def main(argv=None) -> int:
         if item["kind"] == "eval":
             item.update({"category": q["category"], "cap": q["cap"], "score": grade(q["category"], item["text"], q["expected"])})
     rec["prompts"] = out
+    rec["config"] = runconfig.config_of(rec)
     save()
     if rec["outcome"] != "completed":
         log(f"[run] outcome {rec['outcome']}: {rec.get('error')}")
@@ -476,6 +521,13 @@ def main(argv=None) -> int:
             rec["timeline"] = timeline.build(run_dir, rec.get("clock"), rec.get("requests"),
                                              {"run_id": a.run_id, "model": op.placement.model, "placement": rec["placement"]["file"],
                                               "date": rec["date"]})
+            if rec["timeline"]:
+                rec["phases"] = rec["timeline"].pop("phases", None)
+                part = rec["timeline"].get("partition")
+                if part:
+                    log("[run] compute share of the inference window: " + ", ".join(
+                        f"{d} {v['window']['utilization'] * 100:.1f}%" for d, v in part["per_device"].items())
+                        + ("" if part["exact"] else "; THE PARTS DO NOT ADD UP"))
             if rec["timeline"]:
                 log(f"[run] timeline: {rec['timeline']['decode_bytes_per_step']:.0f} bytes per decode step by the recorder, "
                     f"{rec['frames'].get('bytes_per_step')} by the link counters")
@@ -509,6 +561,11 @@ def main(argv=None) -> int:
         log(f"[run] overlap: slots {o['slots']}, prefill chunk {o['prefill_chunk']}, tp interleave {o['tp_interleave']}, async send {o['async_send']}; "
             f"{t.get('tokens')} tokens in {t.get('wall_s', 0):.1f} s")
     save()
+    if a.timeline and isinstance(rec.get("timeline"), dict) and not rec["timeline"].get("error"):
+        from . import card
+        rec["card"] = card.build_for_run(run_dir)          # reads the record just saved; never fails the run
+        log(f"[run] run card: {rec['card'].get('error') or ', '.join(rec['card'].get('files') or [])}")
+        save()
     return 0
 
 

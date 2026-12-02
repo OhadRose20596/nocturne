@@ -21,6 +21,10 @@ later stages still work on another; head results are read without blocking, per 
 With `ship` in the plan a rank holds no model file: after its data links are up it receives its slices on the ctl
 link into a cache and loads them from there (shipping.py). The coordinator sends to all ranks at once while it loads
 its own slice from the local file. The model config always travels in the PLAN message.
+Session 11 (measurement, docs/MEASUREMENT.md sections 9 to 11). With `timeline` the coordinator and every rank also
+record the phases of bring up and shutdown as spans (recorder.phase_span). With `link_probe` in the plan every link is
+probed once, after the links are up and before any weight or data frame (probe.py). Both are off by default; neither
+touches a step, and with both off the plan message and every frame are what they were.
 Security: listeners accept any peer; deferred by ADR-009. Never bind 0.0.0.0 (CLAUDE.md rule 7)."""
 import collections
 import ctypes
@@ -38,13 +42,13 @@ import time
 import numpy as np
 import torch
 
-from . import clock, shipping, transport
+from . import clock, probe, shipping, transport
 from .config import Qwen2Config, config_from_json, config_to_json, load_config
 from .engine import LinkLost, REDUCE_DTYPES, _from_bytes, mem_metrics, pick_device
 from .loader import BudgetExceeded, LoadSpec, load_from_source, load_slices
 from .model import Comm, Qwen2TP, pick_global
 from .plan import Dims, PlanError, RankSpec, check_overlap, chunk_ranges, needed_peers
-from .recorder import CH_CTL, CH_GROUP, CH_PIPE, Recorder, Sampler, ifaces_for
+from .recorder import CH_CTL, CH_GROUP, CH_PIPE, Recorder, Sampler, ifaces_for, phase_span
 
 # aux1 of a TOKEN or HIDDEN frame: flags in bits 0 to 7, the request number in bits 8 to 23 (recorder only), the slot in
 # bits 24 to 31. aux0 of a HEAD frame: the token index in bits 0 to 23, the slot in bits 24 to 31.
@@ -897,21 +901,29 @@ def rank_main(addrs: list[str], port: int, model_dir: str | None, device: str | 
         links = build_links(rt, pl["hosts"], listener, pending)
         if not ship and not model_dir:       # reported after the links are up, so the coordinator reads it instead of waiting for a link
             raise RuntimeError("started without --model, and the plan ships no weights")
+        if pl.get("link_probe"):
+            with phase_span(rt.rec, "link_probe"):
+                probe.serve(ctl, [l for g, l in links.items() if g < spec.gid], {g: l for g, l in links.items() if g > spec.gid})
         if ship:
             root = shipping.cache_root(cache_dir)
-            manifest, rt.shipping = shipping.receive_slices(ctl, root, log, verify=bool(pl.get("verify_cache")))
+            with phase_span(rt.rec, "receive_slices") as ph:
+                manifest, rt.shipping = shipping.receive_slices(ctl, root, log, verify=bool(pl.get("verify_cache")))
+                ph.update(bytes=rt.shipping["received_bytes"], slices=rt.shipping["received_slices"], cache_bytes=rt.shipping["cache_bytes"])
             rt.source = shipping.CacheSource(manifest, root)
         if device == "mps" and pl.get("mps_fraction_cap") and spec.budget:
             torch.mps.set_per_process_memory_fraction(spec.budget / torch.mps.recommended_max_memory())
-        rt.load()
+        with phase_span(rt.rec, "load") as ph:
+            rt.load()
+            ph.update(bytes=rt.loaded_bytes)
     except Exception as e:      # noqa: BLE001 - every failure is reported to the coordinator with its text
         log(f"[hybrid] {spec.name}: failed: {type(e).__name__}: {e}")
         ctl.send(transport.KIND_ERROR, json.dumps({"rank": spec.name, "error": f"{type(e).__name__}: {e}"}).encode(), "uint8")
         time.sleep(1.0)
         rt.close(None)
         return 1
-    rt.attach(links, ctl)
-    ctl.send(transport.KIND_READY, json.dumps(rt.metrics()).encode(), "uint8")
+    with phase_span(rt.rec, "ready"):
+        rt.attach(links, ctl)
+        ctl.send(transport.KIND_READY, json.dumps(rt.metrics()).encode(), "uint8")
     try:
         clock.answer(ctl)
         rt.serve()
@@ -971,8 +983,10 @@ class Coordinator:
                  enforce_budget: bool = True, mps_fraction_cap: bool = False, ready_timeout_s: float = 1800.0,
                  dtype: str = "bfloat16", timeline: bool = False, run_dir: str | None = None, run_tag: str | None = None,
                  ship_weights: bool = False, cache_dir: str | None = None, verify_cache: bool = False, slots: int = 1,
-                 async_send: bool = False):
+                 async_send: bool = False, link_probe_mib: int | None = None):
         self.log, self.specs, self.max_seq_len, self.prefill_max = log, specs, max_seq_len, prefill_max
+        self.link_probe_mib = link_probe_mib            # None: no probe (the default); else MiB of the bulk part
+        self.link_probe: dict | None = None
         self.slots, self.async_send = slots, async_send
         self.ship_weights, self.cache_dir, self.verify_cache = ship_weights, cache_dir, verify_cache
         self.shipping: dict | None = None
@@ -1006,10 +1020,11 @@ class Coordinator:
     def _bring_up(self, specs, hosts, model_dir, max_seq_len, reduce_dtype, enforce_budget, mps_fraction_cap, dtype,
                   timeline, run_tag, ready_timeout_s) -> None:
         log, me = self.log, specs[0]
+        rec = self.rank.rec
         ship = self.ship_weights and len(specs) > 1
         source = manifests = memo = None
         if ship:        # every slice of every rank is named and hashed before any rank is told to expect weights
-            t0 = time.time()
+            t0, m0 = time.time(), clock.now_ns()
             root = shipping.cache_root(self.cache_dir)
             model_sha, sums = shipping.model_identity(model_dir, root / "file_hashes.json")
             source = shipping.open_source(model_dir)
@@ -1022,6 +1037,9 @@ class Coordinator:
                              "slices_hashed": len(memo) - known, "ranks": {}}
             log(f"[ship] manifests for {len(manifests)} ranks, {sum(m['total_bytes'] for m in manifests.values()) / 1e9:.3f} GB, "
                 f"{len(memo) - known} slices hashed in {time.time() - t0:.1f} s")
+            if rec:
+                rec.phase("manifest", m0, clock.now_ns(), ranks=len(manifests), slices_hashed=len(memo) - known,
+                          bytes=sum(m["total_bytes"] for m in manifests.values()))
         plan_msg = {"specs": [s.to_json() for s in specs], "hosts": hosts, "max_seq_len": max_seq_len,
                     "reduce_dtype": reduce_dtype, "enforce_budget": enforce_budget, "mps_fraction_cap": mps_fraction_cap,
                     "dtype": dtype, "timeline": timeline, "run_tag": run_tag, "ship": ship, "cfg": config_to_json(self.cfg),
@@ -1030,26 +1048,44 @@ class Coordinator:
             plan_msg["slots"] = self.slots
         if self.async_send:
             plan_msg["async_send"] = True
-        for s in specs[1:]:
-            link = connect_link(address(s, me.host, hosts), s.port, {"role": "ctl"}, self.phase)
-            link.sock.settimeout(CTL_TIMEOUT_S)
-            link.send(transport.KIND_PLAN, json.dumps(dict(plan_msg, gid=s.gid)).encode(), "uint8")
-            self.ctl[s.gid] = link
-        links = build_links(self.rank, hosts, self.listener, [])
+        if self.link_probe_mib is not None:
+            plan_msg["link_probe"] = True
+        with phase_span(rec, "connect", ranks=len(specs) - 1):
+            for s in specs[1:]:
+                link = connect_link(address(s, me.host, hosts), s.port, {"role": "ctl"}, self.phase)
+                link.sock.settimeout(CTL_TIMEOUT_S)
+                link.send(transport.KIND_PLAN, json.dumps(dict(plan_msg, gid=s.gid)).encode(), "uint8")
+                self.ctl[s.gid] = link
+            links = build_links(self.rank, hosts, self.listener, [])
+        if self.link_probe_mib is not None:        # before any weight or data frame; one link at a time
+            with phase_span(rec, "link_probe", mib=self.link_probe_mib) as ph:
+                try:
+                    self.link_probe = probe.run_all(specs, self.ctl, links, self.link_probe_mib)
+                except RuntimeError as e:
+                    raise RankFailed(f"link probe: {e}") from e
+                ph.update(links=len(self.link_probe["links"]))
+            log(f"[probe] {len(self.link_probe['links'])} links in {self.link_probe['probe_s']:.1f} s")
         threads = []
         if ship:
             stats, ship_errors, threads = shipping.ship_all(self.ctl, source, manifests, {s.gid: s.name for s in specs})
-        self.rank.load()
+        with phase_span(rec, "load") as ph:
+            self.rank.load()
+            ph.update(bytes=self.rank.loaded_bytes)
         self.rank.attach(links, None)
         if ship:
             for t in threads:
                 t.join()
             self.shipping["ranks"] = stats
             self.shipping["ship_s"] = max((v["ship_s"] for v in stats.values()), default=0.0)
+            if rec:
+                for name, st in sorted(stats.items()):
+                    rec.phase("ship", st["t0_mono_ns"], st["t1_mono_ns"], to=name, bytes=st["shipped_bytes"], slices=st["shipped_slices"],
+                              manifest_bytes=st["manifest_bytes"], cached=st["shipped_bytes"] == 0)
             if ship_errors:
                 raise RankFailed("; ".join(sorted(ship_errors)))
         self.ready = {}
         errors = []
+        m_ready = clock.now_ns()
         for gid, link in self.ctl.items():
             link.sock.settimeout(ready_timeout_s)
             kind, payload, *_ = link.recv()
@@ -1063,6 +1099,8 @@ class Coordinator:
                     self.shipping["ranks"].setdefault(specs[gid].name, {}).update(msg["shipping"])
             else:
                 errors.append(f"{specs[gid].name}: unexpected {transport.KIND_NAMES.get(kind, kind)}")
+        if rec:
+            rec.phase("wait_ready", m_ready, clock.now_ns(), ranks=len(self.ctl))
         if errors:
             raise RankFailed("; ".join(errors))
         for gid, link in self.ctl.items():
@@ -1070,8 +1108,9 @@ class Coordinator:
         self.stage0_remote = [s for s in specs if s.stage == 0 and s.gid != 0]
         self.head_remote = [s for s in specs if s.head_rows is not None and s.gid != 0]
         self.decode_steps = self.prefill_steps = self.tokens_generated = 0
-        for gid, link in self.ctl.items():        # every rank answers clock requests right after READY
-            self.clock["start"][specs[gid].name] = clock.measure(link)
+        with phase_span(rec, "clock_sync", which="start"):
+            for gid, link in self.ctl.items():        # every rank answers clock requests right after READY
+                self.clock["start"][specs[gid].name] = clock.measure(link)
         log(f"[hybrid] all {len(specs)} ranks ready")
 
     # ---- one step -------------------------------------------------------------------------------------------------------
@@ -1374,9 +1413,10 @@ class Coordinator:
         """Measure every rank's clock offset again (the end measurement). Every frame of it, the begin frame included,
         travels on that rank's ctl link and on no data link. As before any control frame, this rank's sender is empty first."""
         self.rank.flush(flush_timeout)
-        for gid, link in self.ctl.items():
-            link.send(transport.KIND_CLOCK, aux1=clock.BEGIN)
-            self.clock["end"][self.specs[gid].name] = clock.measure(link)
+        with phase_span(self.rank.rec, "clock_sync", which="end"):
+            for gid, link in self.ctl.items():
+                link.send(transport.KIND_CLOCK, aux1=clock.BEGIN)
+                self.clock["end"][self.specs[gid].name] = clock.measure(link)
         return self.clock
 
     def clock_record(self) -> dict:
@@ -1388,6 +1428,7 @@ class Coordinator:
         return out
 
     def shutdown(self) -> None:
+        m_down = clock.now_ns()
         try:
             if getattr(self, "reader_stuck", False):      # that thread still reads a control link: a clock exchange would race it
                 self.log("[hybrid] no end clock measurement: the head reader did not stop")
@@ -1409,6 +1450,8 @@ class Coordinator:
         for link in list(self.ctl.values()):
             link.close()
         self.listener.close()
+        if self.rank.rec:           # ends before the files are written: writing them is not in any span
+            self.rank.rec.phase("teardown", m_down, clock.now_ns())
         self.rank.close(self.run_dir)
 
 

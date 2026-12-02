@@ -26,6 +26,7 @@ from .plan import coordinator_host, listen_addrs, placement_from_dict, slots
 
 TAG_OK = re.compile(r"[A-Za-z0-9._-]+")
 STALL_S = 300.0
+COLD_ROOT = "~/.nocturne/cache_cold"
 
 
 def valid_tag(tag) -> bool:
@@ -81,7 +82,8 @@ def safe_extract(data: bytes, dest: Path) -> list[str]:
 
 class Operator:
     def __init__(self, placement_path: str, peers_path: str = PEERS, run_dir: str | Path = ".", tag: str | None = None, log=print,
-                 ship_weights: bool = False, cache_dir: str | None = None, runner: Runner | None = None):
+                 ship_weights: bool = False, cache_dir: str | None = None, runner: Runner | None = None,
+                 cold_cache: bool = False):
         self.log = log
         self.placement_path = placement_path
         self.peers = load_peers(peers_path)
@@ -97,6 +99,10 @@ class Operator:
             raise ValueError(f"run tag {self.tag!r}: letters, digits, dot, underscore and dash only (it names folders on every host)")
         self.run_dir = Path(run_dir)
         self.ship_weights, self.cache_dir = ship_weights, cache_dir
+        # --cold-cache: every rank process gets a cache folder of its own run, removed afterwards. The coordinator keeps
+        # its usual folder: it holds only the hashes of the model file, not slices.
+        self.rank_cache_dir = f"{COLD_ROOT}/{self.tag}" if cold_cache else cache_dir
+        self.cold_cache = cold_cache
         self.runner = runner or Runner(echo=False)
         self.procs: list = []
         self.coord_proc = None
@@ -174,9 +180,26 @@ class Operator:
                 "--port", str(s.port), "--device", s.device, "--name", s.name, "--tag", self.tag, "--run-dir", self.host_dir(s.host)]
         if not self.ship_weights:
             argv += ["--model", model_dir_of(self.placement.model, self.peers, s.host)]
-        if self.cache_dir:
-            argv += ["--cache-dir", self.cache_dir]
+        if self.rank_cache_dir:
+            argv += ["--cache-dir", self.rank_cache_dir]
         return argv
+
+    def remove_cold_cache(self, measure: bool = True) -> dict:
+        """Delete the cold cache folder of this run on every host that ran a rank process. Only the folder this run
+        named: COLD_ROOT/<tag>, and the tag is a plain name. Returns per host the bytes it held and whether it is gone."""
+        if not self.cold_cache or not valid_tag(self.tag):
+            return {}
+        d = shell_path(f"{COLD_ROOT}/{self.tag}")
+        out = {}
+        for host in sorted({s.host for s in self.slots[1:]}):
+            try:
+                r = self.sh(host, f"if [ -d {d} ]; then du -sk {d} | cut -f1; rm -rf -- {d}; fi; [ ! -e {d} ] && echo GONE", 300)
+                lines = r.stdout.decode(errors="replace").split()
+                kb = int(lines[0]) if measure and lines and lines[0].isdigit() else None
+                out[host] = {"bytes": kb * 1024 if kb is not None else None, "removed": "GONE" in lines}
+            except (OSError, subprocess.SubprocessError) as e:
+                out[host] = {"bytes": None, "removed": False, "error": f"{type(e).__name__}: {e}"}
+        return out
 
     @staticmethod
     def _stamp(pipe, path: Path, echo=None) -> None:

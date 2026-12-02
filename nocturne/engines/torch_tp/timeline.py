@@ -5,6 +5,10 @@ timeline.html (per rank one compute row and one communication row, colors by pee
 Overlap (session 10 part 3): a frame is in flight from the start of its send until the receiver has read it; the k-th
 send on a socket belongs to the k-th receive on it (two ranks can share two sockets, told apart by the channel column). Per rank and per device: the busy share (computing) and
 the overlap share (computing while a frame it sent, or one addressed to it, is in flight). docs/MEASUREMENT.md.
+Session 11 (docs/MEASUREMENT.md sections 9 and 10): phases() puts the setup and teardown spans of every process and the
+prefill and decode interval of every request on the coordinator clock. partition() gives every instant of the inference
+window exactly one state per device: compute, transfer, net_wait, peer_wait, idle. Warm-up requests are left out of
+every summary.
 Usage: python -m nocturne.engines.torch_tp.timeline <run_dir> [--req N] [--from-step K] [--steps 3]
 The clock offsets and the request list come from record.json (keys `clock`, `requests`) in the run folder."""
 import argparse
@@ -43,7 +47,9 @@ def load(run_dir: str | Path, clocks: dict | None = None) -> dict:
         for e in events:
             e["t0"] = clock.to_coordinator(e.pop("t0_ns"), st, en)
             e["t1"] = clock.to_coordinator(e.pop("t1_ns"), st, en)
-        ranks.append({"meta": meta, "events": events, "aligned": bool(c.get("start")) or meta["gid"] == 0})
+        ph = [{"name": n, "t0": clock.to_coordinator(a, st, en), "t1": clock.to_coordinator(b, st, en), "info": info or {}}
+              for n, a, b, info in meta.get("phases") or []]
+        ranks.append({"meta": meta, "events": events, "aligned": bool(c.get("start")) or meta["gid"] == 0, "phases": ph})
     ranks.sort(key=lambda r: r["meta"]["gid"])
     for p in sorted(d.glob("samples_rank_*.jsonl*")):
         meta, rows = read_jsonl(p)
@@ -56,8 +62,14 @@ def load(run_dir: str | Path, clocks: dict | None = None) -> dict:
 
 
 # ---- per step breakdown ----------------------------------------------------------------------------------------------------
+def warmup_reqs(requests: list[dict] | None) -> set:
+    """Request numbers of the warm-up requests (session 11): recorded, and left out of every summary."""
+    return {r["req"] for r in requests or [] if r.get("warmup")}
+
+
 def breakdown(run: dict, requests: list[dict] | None = None) -> list[dict]:
     rid = {r["req"]: r["rid"] for r in requests or []}
+    warm = warmup_reqs(requests)
     rows = []
     for rk in run["ranks"]:
         m = rk["meta"]
@@ -67,6 +79,7 @@ def breakdown(run: dict, requests: list[dict] | None = None) -> list[dict]:
                 continue
             s = steps.setdefault(e["step"], {"req": e["req"], "rid": rid.get(e["req"], ""), "step": e["step"], "tokens": e["tokens"],
                                              "phase": "decode" if e["tokens"] == 1 else "prefill", "rank": m["rank"], "host": m["host"], "slot": e.get("slot", 0),
+                                             "warmup": e["req"] in warm,
                                              "device": m["device"], "t0": e["t0"], "t1": e["t1"], "sent": {}, "recv": {},
                                              **{k: 0.0 for k in ALL_KINDS}})
             s[e["kind"]] += e["t1"] - e["t0"]
@@ -80,7 +93,7 @@ def breakdown(run: dict, requests: list[dict] | None = None) -> list[dict]:
 
 def write_breakdown(rows: list[dict], path: Path) -> None:
     cols = ["req", "rid", "step", "tokens", "phase", "rank", "host", "device", "total_ms"] + [f"{k}_ms" for k in KINDS] + \
-           ["sent_bytes", "recv_bytes", "sent_by_peer", "recv_by_peer", "slot"] + [f"{k}_ms" for k in ASYNC_KINDS]
+           ["sent_bytes", "recv_bytes", "sent_by_peer", "recv_by_peer", "slot"] + [f"{k}_ms" for k in ASYNC_KINDS] + ["warmup"]
     with path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -89,12 +102,12 @@ def write_breakdown(rows: list[dict], path: Path) -> None:
             w.writerow([r["req"], r["rid"], r["step"], r["tokens"], r["phase"], r["rank"], r["host"], r["device"],
                         f"{(r['t1'] - r['t0']) / 1e6:.4f}"] + [f"{r[k] / 1e6:.4f}" for k in KINDS] +
                        [sum(r["sent"].values()), sum(r["recv"].values()), fmt(r["sent"]), fmt(r["recv"]), r["slot"]] +
-                       [f"{r[k] / 1e6:.4f}" for k in ASYNC_KINDS])
+                       [f"{r[k] / 1e6:.4f}" for k in ASYNC_KINDS] + [int(bool(r.get("warmup")))])
 
 
 def summary(rows: list[dict]) -> dict:
-    """Decode steps only. Per rank: steps and mean ms per step by kind. Per directed link: bytes per step and total."""
-    dec = [r for r in rows if r["phase"] == "decode"]
+    """Decode steps of the counted requests only. Per rank: steps and mean ms per step by kind. Per directed link: bytes per step and total."""
+    dec = [r for r in rows if r["phase"] == "decode" and not r.get("warmup")]
     per_rank, links = {}, {}
     for r in dec:
         a = per_rank.setdefault(r["rank"], {"host": r["host"], "device": r["device"], "steps": 0, "total_ms": 0.0, **{k: 0.0 for k in KINDS}})
@@ -118,12 +131,14 @@ def summary(rows: list[dict]) -> dict:
             "decode_bytes_per_step": total / steps if steps else None}
 
 
-def all_bytes(run: dict) -> dict:
-    """Bytes sent per directed link over the whole run (prefill and decode), from the send events."""
+def all_bytes(run: dict, skip_reqs: set | None = None) -> dict:
+    """Bytes sent per directed link over the whole run (prefill and decode), from the send events. `skip_reqs`: request
+    numbers to leave out (the warm-up requests)."""
     out: dict[str, int] = {}
+    skip = skip_reqs or ()
     for rk in run["ranks"]:
         for e in rk["events"]:
-            if e["kind"] in SENDS and e["bytes"]:
+            if e["kind"] in SENDS and e["bytes"] and e["req"] not in skip:
                 k = f"{rk['meta']['rank']} -> {e['peer']}"
                 out[k] = out.get(k, 0) + e["bytes"]
     return out
@@ -159,13 +174,8 @@ def length(iv: list) -> float:
     return sum(b - a for a, b in iv)
 
 
-def in_flight(run: dict) -> dict:
-    """{"A -> B": {"frames": [[t0, t1, bytes, req, slot], ...], "sent": n, "received": n, "bytes_match": bool}}. A
-    frame is in flight from the start of its send at A until B has read it (the end of B's wait for it). The k-th send
-    on a socket is the k-th receive on it: a socket keeps its order and each side records its frames in that order. Two
-    ranks can share two sockets (a first stage rank with head rows has a group link and a control link to the
-    coordinator), so the match is per socket: the channel column of the span (`ch`). Files from before the channel
-    column match per pair of ranks."""
+def socket_pairs(run: dict) -> dict:
+    """{(sender, receiver, channel): (send spans by start, wait spans by end)}: the frames of every socket in its order."""
     sends, recvs = {}, {}
     for rk in run["ranks"]:
         me = rk["meta"]["rank"]
@@ -176,10 +186,21 @@ def in_flight(run: dict) -> dict:
                 sends.setdefault((me, e["peer"], e.get("ch")), []).append(e)
             elif e["kind"] in WAITS:
                 recvs.setdefault((e["peer"], me, e.get("ch")), []).append(e)
+    return {k: (sorted(sends.get(k, []), key=lambda e: e["t0"]), sorted(recvs.get(k, []), key=lambda e: e["t1"]))
+            for k in set(sends) | set(recvs)}
+
+
+def in_flight(run: dict) -> dict:
+    """{"A -> B": {"frames": [[t0, t1, bytes, req, slot], ...], "sent": n, "received": n, "bytes_match": bool}}. A
+    frame is in flight from the start of its send at A until B has read it (the end of B's wait for it). The k-th send
+    on a socket is the k-th receive on it: a socket keeps its order and each side records its frames in that order. Two
+    ranks can share two sockets (a first stage rank with head rows has a group link and a control link to the
+    coordinator), so the match is per socket: the channel column of the span (`ch`). Files from before the channel
+    column match per pair of ranks."""
+    pairs = socket_pairs(run)
     out = {}
-    for key in sorted(set(sends) | set(recvs), key=lambda k: (k[0], k[1], k[2] or "")):
-        s = sorted(sends.get(key, []), key=lambda e: e["t0"])
-        r = sorted(recvs.get(key, []), key=lambda e: e["t1"])
+    for key in sorted(pairs, key=lambda k: (k[0], k[1], k[2] or "")):
+        s, r = pairs[key]
         frames = [[a["t0"], max(a["t0"], b["t1"]), a["bytes"], a["req"], a.get("slot", 0)] for a, b in zip(s, r)]
         o = out.setdefault(f"{key[0]} -> {key[1]}", {"from": key[0], "to": key[1], "frames": [], "sent": 0, "received": 0, "bytes_match": True})
         o["frames"] += frames
@@ -196,7 +217,7 @@ def overlap(run: dict, requests: list[dict] | None = None, flights: dict | None 
     (the union of the requests' intervals on the coordinator clock; without a request list, the coordinator's steps).
     busy: computing. overlap: computing while a frame the rank sent (out), or one addressed to it (in), is in flight."""
     flights = in_flight(run) if flights is None else flights
-    win = union([(r["t0_mono_ns"], r["t1_mono_ns"]) for r in requests or [] if r.get("t1_mono_ns")])
+    win = union([(r["t0_mono_ns"], r["t1_mono_ns"]) for r in requests or [] if r.get("t1_mono_ns") and not r.get("warmup")])
     if not win and run["ranks"]:
         ev = [e for e in run["ranks"][0]["events"] if e["step"] >= 0]
         win = [[min(e["t0"] for e in ev), max(e["t1"] for e in ev)]] if ev else []
@@ -238,6 +259,248 @@ def overlap(run: dict, requests: list[dict] | None = None, flights: dict | None 
     return {"window_ms": total / 1e6, "per_rank": per_rank, "per_device": per_device, "links": links,
             "unmatched_links": unmatched,
             "async_send": any(e["kind"] in ASYNC_KINDS for rk in run["ranks"] for e in rk["events"])}
+
+
+# ---- phases: setup, requests, teardown (session 11, M1) --------------------------------------------------------------------
+def request_intervals(run: dict, requests: list[dict] | None) -> dict:
+    """{req: {"prefill": (t0, t1), "decode": (t0, t1) | None}} on the coordinator clock, from the step spans of the
+    coordinator's rank (they carry the request and the tokens of the step: one token is a decode step). A request with
+    no span there falls back to its own stamps (start, first token, end)."""
+    out: dict[int, dict] = {}
+    if run["ranks"] and run["ranks"][0]["meta"]["gid"] == 0:
+        for e in run["ranks"][0]["events"]:
+            if e["step"] < 0:
+                continue
+            ph = "decode" if e["tokens"] == 1 else "prefill"
+            iv = out.setdefault(e["req"], {"prefill": None, "decode": None})
+            iv[ph] = (e["t0"], e["t1"]) if iv[ph] is None else (min(iv[ph][0], e["t0"]), max(iv[ph][1], e["t1"]))
+    for r in requests or []:
+        iv = out.setdefault(r["req"], {"prefill": None, "decode": None})
+        if iv["prefill"] is None and r.get("first_token_mono_ns"):
+            iv["prefill"] = (r["t0_mono_ns"], r["first_token_mono_ns"])
+            if iv["decode"] is None and r.get("t1_mono_ns") and r.get("n_gen", 0) > 1:
+                iv["decode"] = (r["first_token_mono_ns"], r["t1_mono_ns"])
+    return out
+
+
+def inference_window(run: dict, requests: list[dict] | None) -> tuple | None:
+    """(t0, t1): from the start of the first counted request to the last token of the last one. Without a request
+    list (a file from before the list existed), the first to the last step span of the coordinator's rank."""
+    done = [r for r in requests or [] if r.get("t1_mono_ns") and not r.get("warmup")]
+    if done:
+        return min(r["t0_mono_ns"] for r in done), max(r["t1_mono_ns"] for r in done)
+    ev = [e for e in run["ranks"][0]["events"] if e["step"] >= 0] if run["ranks"] else []
+    return (min(e["t0"] for e in ev), max(e["t1"] for e in ev)) if ev else None
+
+
+def phases(run: dict, requests: list[dict] | None = None) -> dict:
+    """The time line of the run in phases, every time in ns on the coordinator clock.
+    spans: what each process recorded outside the steps (recorder phases). requests: the prefill and the decode
+    interval of every request, warm-up requests marked. inference: the window of the counted requests. setup: from the
+    first recorded span to the start of the inference window, so the warm-up requests are inside it. teardown: as
+    recorded by the coordinator.
+    A file from before session 11 has no spans: `recorded` is False and only the requests and the window are given."""
+    spans = []
+    for rk in run["ranks"]:
+        m = rk["meta"]
+        for ph in rk.get("phases") or []:
+            spans.append({**ph["info"], "name": ph["name"], "rank": m["rank"], "host": m["host"], "start_ns": ph["t0"], "end_ns": ph["t1"],
+                          "ms": (ph["t1"] - ph["t0"]) / 1e6})
+    spans.sort(key=lambda x: (x["start_ns"], x["rank"]))
+    iv = request_intervals(run, requests)
+    reqs = []
+    for r in sorted(requests or [], key=lambda r: r["req"]):
+        v = iv.get(r["req"]) or {}
+        item = {"req": r["req"], "rid": r.get("rid"), "slot": r.get("slot", 0), "warmup": bool(r.get("warmup")),
+                "prompt_n": r.get("prompt_n"), "n_gen": r.get("n_gen")}
+        for k in ("prefill", "decode"):
+            item[k] = {"start_ns": v[k][0], "end_ns": v[k][1], "ms": (v[k][1] - v[k][0]) / 1e6} if v.get(k) else None
+        reqs.append(item)
+    win = inference_window(run, requests)
+    out = {"clock": "coordinator monotonic ns", "recorded": bool(spans), "spans": spans, "requests": reqs,
+           "inference": {"start_ns": win[0], "end_ns": win[1], "ms": (win[1] - win[0]) / 1e6} if win else None,
+           "setup": None, "teardown": None}
+    first = [r[k]["start_ns"] for r in reqs for k in ("prefill",) if r[k]]
+    if spans and (first or win):
+        a, b = min(x["start_ns"] for x in spans), win[0] if win else min(first)
+        out["setup"] = {"start_ns": a, "end_ns": b, "ms": (b - a) / 1e6}
+    td = [x for x in spans if x["name"] == "teardown"]
+    if td:
+        out["teardown"] = {"start_ns": td[0]["start_ns"], "end_ns": td[0]["end_ns"], "ms": td[0]["ms"]}
+    lo = min([x["start_ns"] for x in spans] + ([win[0]] if win else []) + first, default=None)
+    hi = max([x["end_ns"] for x in spans] + ([win[1]] if win else []), default=None)
+    out["run"] = {"start_ns": lo, "end_ns": hi, "ms": (hi - lo) / 1e6} if lo is not None else None
+    return out
+
+
+# ---- device state partition (session 11, M2) ---------------------------------------------------------------------------------
+STATES = ("compute", "transfer", "net_wait", "peer_wait", "idle")
+GROUPS = {"compute": ("compute",), "communication": ("transfer", "net_wait"), "idle": ("peer_wait", "idle")}
+TRANSFER_KINDS = ("host_copy", "send", "tx_send", "tx_wait")
+
+
+def subtract(x: list, y: list) -> list:
+    """The points of x that are not in y (two sorted disjoint interval lists)."""
+    out, j = [], 0
+    for a, b in x:
+        while j < len(y) and y[j][1] <= a:
+            j += 1
+        k = j
+        while k < len(y) and y[k][0] < b:
+            if y[k][0] > a:
+                out.append([a, y[k][0]])
+            a = max(a, y[k][1])
+            k += 1
+        if a < b:
+            out.append([a, b])
+    return out
+
+
+def clock_bounds(run: dict, clocks: dict | None) -> dict:
+    """{rank: ns}: how far a time of that rank may be off on the coordinator clock: half the larger round trip of its
+    two clock measurements. 0 for the coordinator's rank; None for a rank with no measurement."""
+    out = {}
+    for rk in run["ranks"]:
+        name = rk["meta"]["rank"]
+        c = (clocks or {}).get(name) or {}
+        rtts = [m["rtt_ns"] for m in (c.get("start"), c.get("end")) if m and m.get("rounds")]
+        out[name] = 0 if rk["meta"]["gid"] == 0 else (max(rtts) / 2 if rtts else None)
+    return out
+
+
+def mark_waits(run: dict) -> list:
+    """Give every wait span the start of the send it waited for (`s0`), by the order of the frames on each socket.
+    A socket whose send and receive counts or bytes differ gets no marks: its waits cannot be split. Returns the
+    names of those links."""
+    bad = []
+    for (a, b, ch), (sends, waits) in sorted(socket_pairs(run).items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")):
+        if len(sends) != len(waits) or any(x["bytes"] != y["bytes"] for x, y in zip(sends, waits)):
+            bad.append(f"{a} -> {b}")
+            for w in waits:
+                w.pop("s0", None)
+            continue
+        for x, w in zip(sends, waits):
+            w["s0"] = x["t0"]
+    return sorted(set(bad))
+
+
+def _ns(t: float) -> int:
+    return int(round(t))
+
+
+def device_states(events: list, win: list, bounds: dict | None = None, own_flights: list | None = None) -> dict:
+    """The partition of `win` (sorted disjoint intervals, integer ns) for one device, from the spans of all its ranks
+    (after mark_waits). Every instant gets one state, the first that holds:
+      compute    inside a compute span
+      transfer   inside a host_copy, send, tx_send or tx_wait span
+      net_wait   inside a wait span, after the sender started to send the frame it waits for
+      peer_wait  inside a wait span, before that
+      idle       no span, or the coordinator's Python between steps
+    Returns the interval lists per state and: `near_split` (time within one clock bound of a split point), `unsplit`
+    (wait time on a link whose frames could not be matched; counted as net_wait), `hidden_comm` (compute time during
+    which the device's own frames were being copied, sent or in flight; None without `own_flights`)."""
+    bounds = bounds or {}
+    comp_raw, tr_raw, net_raw, peer_raw, unsplit_raw, near_raw = [], [], [], [], [], []
+    for e in events:
+        a, b = _ns(e["t0"]), _ns(e["t1"])
+        if b <= a:
+            continue
+        k = e["kind"]
+        if k == "compute":
+            comp_raw.append((a, b))
+        elif k in TRANSFER_KINDS:
+            tr_raw.append((a, b))
+        elif k in WAITS:
+            if "s0" not in e:
+                unsplit_raw.append((a, b))
+                continue
+            s0 = _ns(e["s0"])
+            cut = min(max(s0, a), b)
+            peer_raw.append((a, cut))
+            net_raw.append((cut, b))
+            bd = (bounds.get(e["peer"]) or 0) + (bounds.get(e.get("rank")) or 0)
+            if bd and s0 - bd < b and s0 + bd > a:
+                near_raw.append((max(a, _ns(s0 - bd)), min(b, _ns(s0 + bd))))
+    comp = intersect(union(comp_raw), win)
+    tr = subtract(intersect(union(tr_raw), win), comp)
+    busy = union(comp + tr)
+    net = subtract(intersect(union(net_raw + unsplit_raw), win), busy)
+    taken = union(busy + net)
+    peer = subtract(intersect(union(peer_raw), win), taken)
+    idle = subtract(win, union(taken + peer))
+    out = {"intervals": {"compute": comp, "transfer": tr, "net_wait": net, "peer_wait": peer, "idle": idle},
+           "near_split": length(intersect(union(near_raw), union(net + peer))),
+           "unsplit": length(intersect(union(unsplit_raw), net)), "hidden_comm": None}
+    if own_flights is not None:
+        out["hidden_comm"] = length(intersect(comp, union(tr_raw + [(_ns(a), _ns(b)) for a, b in own_flights])))
+    return out
+
+
+def _state_row(st: dict, win: list) -> dict:
+    total = length(win)
+    ns = {k: length(st["intervals"][k]) for k in STATES}
+    grp = {g: sum(ns[k] for k in ks) for g, ks in GROUPS.items()}
+    return {"window_ns": total, "ns": ns, "sum_ns": sum(ns.values()), "exact": sum(ns.values()) == total,
+            "share": {k: ns[k] / total if total else None for k in STATES}, "groups_ns": grp,
+            "groups_share": {g: v / total if total else None for g, v in grp.items()},
+            "utilization": ns["compute"] / total if total else None,
+            "hidden_comm_ns": st["hidden_comm"], "near_split_ns": st["near_split"], "unsplit_wait_ns": st["unsplit"]}
+
+
+def partition(run: dict, requests: list[dict] | None = None, clocks: dict | None = None, flights: dict | None = None,
+              intervals: bool = False) -> dict | None:
+    """Per device (the union of its ranks): the five states over the inference window, and the same over the prefill
+    time and the decode time of the counted requests. The five parts of each add up to their window exactly: all
+    times are rounded to whole ns first and the lists are disjoint by construction; `exact` says the sum was checked.
+    The prefill (decode) window is the union of the requests' prefill (decode) intervals, which come from the step
+    tag of the coordinator's spans. Inside it a device has the state it has in the whole window: a device that waits
+    for its next decode frame while a later stage still works on the prefill is waiting for a peer, not idle. With
+    several requests in flight the two windows overlap. `tagged_compute_ns` is the compute time of the prefill
+    (decode) steps alone, by the step tag of each compute span, wherever it falls in the inference window.
+    `intervals`: also return the interval lists of the window partition (for a chart)."""
+    w = inference_window(run, requests)
+    if not w or not run["ranks"]:
+        return None
+    win = [[_ns(w[0]), _ns(w[1])]]
+    if win[0][1] <= win[0][0]:
+        return None
+    unmatched = mark_waits(run)
+    flights = in_flight(run) if flights is None else flights
+    bounds = clock_bounds(run, clocks)
+    warm = warmup_reqs(requests)
+    iv = request_intervals(run, requests)
+    ph_win = {}
+    for ph in ("prefill", "decode"):
+        ph_win[ph] = intersect(union([(_ns(v[ph][0]), _ns(v[ph][1])) for r, v in iv.items() if v.get(ph) and r not in warm]), win)
+    dev: dict[str, dict] = {}
+    for rk in run["ranks"]:
+        m = rk["meta"]
+        d = dev.setdefault(f"{m['host']} {m['device']}", {"host": m["host"], "device": m["device"], "ranks": [], "events": []})
+        d["ranks"].append(m["rank"])
+        for e in rk["events"]:
+            e["rank"] = m["rank"]
+        d["events"] += rk["events"]
+    out = {"states": list(STATES), "groups": {g: list(k) for g, k in GROUPS.items()},
+           "window": {"start_ns": win[0][0], "end_ns": win[0][1], "ms": length(win) / 1e6},
+           "phase_window_ms": {ph: length(v) / 1e6 for ph, v in ph_win.items()},
+           "bounds_ns": bounds, "unmatched_links": unmatched, "per_device": {},
+           "async_send": any(e["kind"] in ASYNC_KINDS for rk in run["ranks"] for e in rk["events"])}
+    for name, d in dev.items():
+        own = None
+        if not any(l["from"] in d["ranks"] for k, l in flights.items() if k in unmatched):
+            own = [(f[0], f[1]) for l in flights.values() if l["from"] in d["ranks"] for f in l["frames"]]
+        st = device_states(d["events"], win, bounds, own)
+        row = {"host": d["host"], "device": d["device"], "ranks": d["ranks"], "window": _state_row(st, win)}
+        for ph in ("prefill", "decode"):
+            row[ph] = _state_row(device_states(d["events"], ph_win[ph], bounds, own), ph_win[ph])
+            tag = [(_ns(e["t0"]), _ns(e["t1"])) for e in d["events"] if e["kind"] == "compute" and e["step"] >= 0 and e["req"] not in warm
+                   and (e["tokens"] == 1) == (ph == "decode")]
+            row[ph]["tagged_compute_ns"] = length(intersect(union(tag), win))
+        if intervals:
+            row["intervals"] = st["intervals"]
+        out["per_device"][name] = row
+    out["exact"] = all(r[k]["exact"] for r in out["per_device"].values() for k in ("window", "prefill", "decode"))
+    return out
 
 
 # ---- samples ---------------------------------------------------------------------------------------------------------------
@@ -321,7 +584,7 @@ def trace(run: dict) -> dict:
 def pick_window(rows: list[dict], req: int | None, from_step: int | None, steps: int) -> tuple[int, int] | None:
     """(first step, last step) of `steps` consecutive decode steps: by default from the request with the most decode
     steps, starting 8 steps in (the first steps of a request are not typical)."""
-    co = [r for r in rows if r["rank"] == rows[0]["rank"] and r["phase"] == "decode"] if rows else []
+    co = [r for r in rows if r["rank"] == rows[0]["rank"] and r["phase"] == "decode" and not r.get("warmup")] if rows else []
     if not co:
         return None
     by_req: dict[int, list[int]] = {}
@@ -364,7 +627,8 @@ def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict
                     fl.append([names.index(l["from"]), names.index(l["to"]), round((max(a, t0) - t0) / 1e6, 4),
                                round((min(b, t1) - t0) / 1e6, 4), nb, rq, sl])
     per_step = []
-    dec = [r for r in rows if r["phase"] == "decode"]
+    dec = [r for r in rows if r["phase"] == "decode" and not r.get("warmup")]
+    warm = {r["req"] for r in rows if r.get("warmup")}
     for i, n in enumerate(names):
         mine = [r for r in dec if r["rank"] == n]
         k = len(mine) or 1
@@ -372,7 +636,7 @@ def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict
                "other": sum(r["other"] for r in mine) / k / 1e6, "send": {}, "wait": {}}
         for rk in run["ranks"][i:i + 1]:
             for e in rk["events"]:
-                if e["tokens"] == 1 and e["kind"] in ("send",) + WAITS and e["peer"] in names:      # the sender thread's spans overlap these: not in the bar
+                if e["tokens"] == 1 and e["req"] not in warm and e["kind"] in ("send",) + WAITS and e["peer"] in names:      # the sender thread's spans overlap these: not in the bar
                     side = "send" if e["kind"] == "send" else "wait"
                     seg[side][e["peer"]] = seg[side].get(e["peer"], 0.0) + (e["t1"] - e["t0"]) / k / 1e6
         per_step.append(seg)
@@ -380,7 +644,7 @@ def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict
     return {"info": info, "ranks": ranks, "kinds": list(ALL_KINDS), "window": w, "spans": spans, "flights": fl, "overlap": over,
             "per_step": per_step, "links": links,
             "decode_steps": summ["decode_steps"], "decode_bytes_per_step": summ["decode_bytes_per_step"],
-            "decode_bytes_total": summ["decode_bytes_total"], "all_bytes": all_bytes(run), "clock": clocks, "hosts": hosts}
+            "decode_bytes_total": summ["decode_bytes_total"], "all_bytes": all_bytes(run, warm), "clock": clocks, "hosts": hosts}
 
 
 def write_html(data: dict, path: Path) -> None:
@@ -408,7 +672,10 @@ def build(run_dir: str | Path, clocks: dict | None = None, requests: list[dict] 
     over = overlap(run, requests, flights)
     write_html(page_data(run, rows, summ, clocks or {}, hosts, info or {}, window, flights, over), d / "timeline.html")
     summ["overlap"] = over
-    summ.update({"hosts": hosts, "events": {rk["meta"]["rank"]: len(rk["events"]) for rk in run["ranks"]}, "all_bytes": all_bytes(run),
+    summ["phases"] = phases(run, requests)
+    summ["partition"] = partition(run, requests, clocks, flights)
+    summ.update({"hosts": hosts, "events": {rk["meta"]["rank"]: len(rk["events"]) for rk in run["ranks"]},
+                 "all_bytes": all_bytes(run, warmup_reqs(requests)),
                  "files": ["trace.json.gz", "breakdown.csv", "timeline.html"] + sorted(p.name for p in d.glob("timeline_*.jsonl*")) +
                           sorted(p.name for p in d.glob("samples_*.jsonl*")),
                  "not_aligned": [rk["meta"]["rank"] for rk in run["ranks"] if not rk["aligned"]]})

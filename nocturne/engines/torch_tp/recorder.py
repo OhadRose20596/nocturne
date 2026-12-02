@@ -10,8 +10,12 @@ array per event in the order of COLS (gzip: a TP run of 500 steps is 7 MB per ra
 Sampler: a thread that reads cumulative counters every 20 ms (process CPU seconds; for the host sampler also host busy
 CPU seconds and bytes per network interface). On a host with a CUDA rank the host sampler also runs one nvidia-smi for
 every GPU of the host, every 100 ms; it ends with its rank (atexit, and on Linux a parent death signal). Written as
-samples_rank_<rank>.jsonl.gz (timeline.py merges them into samples_<host>.jsonl). Rates are formed later from differences (timeline.py)."""
+samples_rank_<rank>.jsonl.gz (timeline.py merges them into samples_<host>.jsonl). Rates are formed later from differences (timeline.py).
+Session 11: phase spans (manifest, connect, link_probe, load, ship, wait_ready, clock_sync, tokenizer, warmup, teardown; on a
+rank link_probe, receive_slices, load, ready). Each is [name, t0_ns, t1_ns, info] on the same clock and is written in the header line of the timeline
+file (key `phases`), so files and readers from before session 11 are unchanged. docs/MEASUREMENT.md section 9."""
 import atexit
+import contextlib
 import gzip
 import json
 import os
@@ -40,6 +44,7 @@ class Recorder:
         self.meta = {"rank": name, "gid": gid, "host": host, "device": device, "pid": os.getpid(), "clock": "monotonic_raw_ns",
                      "cols": list(COLS)}
         self.ev: list[tuple] = []
+        self.phases: list[list] = []
         self.t = now_ns()
         self.step, self.req, self.tokens, self.slot = -1, 0, 0, 0
         self._steps = 0
@@ -81,15 +86,31 @@ class Recorder:
         step, req, tokens, slot = ctx or (-1, 0, 0, 0)
         self.ev.append((kind, t0, t1, step, req, peer, nbytes, tokens, slot, ch))
 
+    def phase(self, name: str, t0: int, t1: int, **info) -> None:
+        """A phase of the run outside the steps (setup, warm-up, teardown), with its own times on this clock."""
+        self.phases.append([name, int(t0), int(t1), info])
+
     def write(self, run_dir: str | Path) -> Path:
         d = Path(run_dir)
         d.mkdir(parents=True, exist_ok=True)
         p = d / file_name("timeline", self.meta["rank"])
         with gzip.open(p, "wt") as f:
-            f.write(json.dumps(dict(self.meta, events=len(self.ev))) + "\n")
+            f.write(json.dumps(dict(self.meta, events=len(self.ev), phases=self.phases)) + "\n")
             for e in self.ev:
                 f.write(json.dumps(e, separators=(",", ":")) + "\n")
         return p
+
+
+@contextlib.contextmanager
+def phase_span(rec: "Recorder | None", name: str, **info):
+    """Record the block as a phase span. Without a recorder (no --timeline) it does nothing and reads no clock. The
+    block may add to the yielded dict; a block that raises leaves no span."""
+    if rec is None:
+        yield info
+        return
+    t0 = now_ns()
+    yield info
+    rec.phase(name, t0, now_ns(), **info)
 
 
 def ifaces_for(addrs: list[str]) -> list[str]:

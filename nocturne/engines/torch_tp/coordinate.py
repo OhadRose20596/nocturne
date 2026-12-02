@@ -2,7 +2,9 @@
 Usage: python -m nocturne.engines.torch_tp.coordinate --job <dir>/job.json [--plan-only] [--tag T]
 It reads a job file written by the operator (hybrid_run on any machine), plans with the model file of this host, links to
 the rank processes the operator started, runs the prompts, and writes coordinator_record.json and first_logits.npz next
-to the job file. Only this process needs the model file and the tokenizer. docs/ENGINE_DESIGN.md has the whole flow."""
+to the job file. Only this process needs the model file and the tokenizer. docs/ENGINE_DESIGN.md has the whole flow.
+Session 11: `warmup` in the job is a list of short requests that run before the counted ones (marked in `requests`,
+outside every counter difference); `link_probe` asks for the link probe (probe.py). Both are absent by default."""
 import argparse
 import json
 import os
@@ -78,6 +80,7 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
     from .gguf_source import load_tokenizer
     from .hybrid import Coordinator, RankFailed, data_frames, decode_frames
     from .plan import PlanError, chunk_ranges, frames_per_step, frames_prefill, host_totals, listen_addrs, plan
+    from .recorder import phase_span
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     rec = {"outcome": None, "host": short_hostname(), "torch_coordinator": torch.__version__, "pid": os.getpid(),
@@ -102,14 +105,23 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
         co = Coordinator(specs, path, job["hosts"], listen_addrs(specs, job["hosts"])[0], p.max_seq_len, p.reduce_dtype, p.prefill_max,
                          device=specs[0].device, log=log, enforce_budget=True, mps_fraction_cap=bool(job.get("mps_fraction_cap")),
                          dtype=job.get("dtype") or "bfloat16", timeline=bool(job.get("timeline")), run_dir=str(run_dir),
-                         run_tag=job.get("tag"), slots=ov["slots"], async_send=ov["async_send"], **shipping_args(job))
+                         run_tag=job.get("tag"), slots=ov["slots"], async_send=ov["async_send"],
+                         link_probe_mib=link_probe_mib(job), **shipping_args(job))
         rec["load_s"] = time.time() - t0
+        if co.link_probe is not None:
+            rec["link_probe"] = co.link_probe
+        warm = list(job.get("warmup") or [])
         tok = None
-        if any("prompt" in q for q in job["prompts"]):
-            tok = load_tokenizer(os.path.expanduser(job["tokenizer_dir"]) if job.get("tokenizer_dir") else path)
+        if any("prompt" in q for q in job["prompts"] + warm):
+            with phase_span(co.rank.rec, "tokenizer"):
+                tok = load_tokenizer(os.path.expanduser(job["tokenizer_dir"]) if job.get("tokenizer_dir") else path)
+        ids_of = lambda q: [int(x) for x in q["ids"]] if "ids" in q else chat_ids(tok, [{"role": "user", "content": q["prompt"]}])
+        if warm:            # before the first counter snapshot: no frame, step or token of it is in any number below
+            rec["warmup"] = run_warmup(co, warm, [ids_of(q) for q in warm], ov, phase_span)
+            log(f"[run] warm-up: {rec['warmup']['n']} requests, {rec['warmup']['tokens']} tokens, {rec['warmup']['s']:.1f} s (not counted)")
         m0 = co.metrics()
         out, logits = [], {}
-        all_ids = [[int(x) for x in q["ids"]] if "ids" in q else chat_ids(tok, [{"role": "user", "content": q["prompt"]}]) for q in job["prompts"]]
+        all_ids = [ids_of(q) for q in job["prompts"]]
         t_gen = time.time()
         if ov["on"]:        # several requests in flight, chunks or pairs: the scheduler takes all prompts at once
             many = co.generate_many([{"ids": ids, "max_tokens": int(q["n"]), "ignore_eos": bool(q.get("ignore_eos")), "rid": q["id"],
@@ -187,6 +199,27 @@ def exit_on_sigterm() -> None:
     """SIGTERM becomes a normal exit, so `finally` blocks and atexit handlers run (the sampler stops its nvidia-smi)."""
     import signal
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))
+
+
+def run_warmup(co, warm: list[dict], ids: list[list[int]], ov: dict, phase_span) -> dict:
+    """Run the warm-up requests on the path the counted requests will take, and mark them in co.requests."""
+    t0 = time.time()
+    with phase_span(co.rank.rec, "warmup", n=len(warm)):
+        if ov["on"]:
+            res = co.generate_many([{"ids": i, "max_tokens": int(q["n"]), "ignore_eos": True, "rid": q["id"]} for q, i in zip(warm, ids)],
+                                   prefill_chunk=ov["prefill_chunk"], tp_interleave=ov["tp_interleave"])
+        else:
+            res = [co.generate(i, int(q["n"]), ignore_eos=True, rid=q["id"]) for q, i in zip(warm, ids)]
+    for r in co.requests:               # only warm-up requests exist so far
+        r["warmup"] = True
+    return {"n": len(warm), "s": time.time() - t0, "tokens": sum(len(r["tokens"]) for r in res), "requests": [q["id"] for q in warm]}
+
+
+def link_probe_mib(job: dict) -> int | None:
+    """MiB of the bulk part of the link probe, or None when the job asks for no probe (the default)."""
+    if not job.get("link_probe"):
+        return None
+    return int(job.get("link_probe_mib") if job.get("link_probe_mib") is not None else 8)
 
 
 def shipping_args(job: dict) -> dict:

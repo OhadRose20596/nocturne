@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from . import transport
+from .clock import now_ns
 from .loader import LoadSpec, _take, _wanted, weight_files
 
 warnings.filterwarnings("ignore", message="The given NumPy array is not writable")     # cache files are mapped read only
@@ -234,7 +235,7 @@ def save_memo(memo: dict, path: Path) -> None:
 # ---- coordinator: send -----------------------------------------------------------------------------------------------------------
 def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") -> dict:
     """Send the manifest, read the need list, stream every needed slice in chunks, wait for the ack of each one."""
-    t0 = time.time()
+    t0, m0 = time.time(), now_ns()
     slices = manifest["slices"]
     link.send(transport.KIND_WEIGHTS, json.dumps(manifest).encode(), "uint8", aux0=OP_MANIFEST)
     kind, payload, _, _, aux0, _ = link.recv()
@@ -265,7 +266,7 @@ def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") ->
         shipped += sl["nbytes"]
     link.send(transport.KIND_WEIGHTS, aux0=OP_DONE)
     return {"manifest_bytes": manifest["total_bytes"], "manifest_slices": len(slices), "shipped_bytes": shipped, "shipped_slices": len(need),
-            "chunks": chunks, "ship_s": time.time() - t0}
+            "chunks": chunks, "ship_s": time.time() - t0, "t0_mono_ns": m0, "t1_mono_ns": now_ns()}
 
 
 # ---- rank: receive ---------------------------------------------------------------------------------------------------------------
