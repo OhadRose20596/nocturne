@@ -19,6 +19,7 @@ Ohad adds: every run must give the same set of outputs (per machine compute, byt
 | part | file | where | machines |
 |---|---|---|---|
 | 1 | `01_BUILD_MEASURE.md` | Claude Code on the M5 | the M5 alone, short checks on the Air and gtx at the end |
+| 1b | `01b_BEFORE_PART2.md` | Claude Code on the M5 | the M5 alone |
 | 2 | `02_EXPERIMENTS.md` | Claude Code on the M5 | the M5, the Air, gtx |
 
 Part 2 starts only after part 1 passed its gate and its review findings are closed.

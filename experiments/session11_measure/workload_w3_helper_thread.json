@@ -1,0 +1,18 @@
+{
+ "schema": "nocturne_workload/1",
+ "name": "w3_helper_thread",
+ "note": "Session 11, check after the Codex recheck. One prompt of more than 342 tokens with 8 fixed tokens. On 1.5B a prefill all-reduce frame is 3072 bytes per token on the wire (1536 values in bfloat16), so above 342 tokens it is over 1 MiB and leaves on a helper thread on a Mac. Needs a placement with prefill_max of 512. A function check of that path, not an experiment workload.",
+ "prompts": [
+  {
+   "id": "helper_01",
+   "kind": "long",
+   "prompt": "Answer in two parts. Part one: A small team wants to run a large language model on three home computers that are connected by ordinary wireless networking. The first computer has a fast graphics card with little memory. The second has a slower graphics card with more memory. The third is a laptop that sleeps when its lid is closed. The model does not fit on any single machine. The team can cut the model into consecutive groups of layers and give each machine one group, or it can cut every layer into slices and let all machines work on the same layer at the same time. Describe in plain words what travels over the network in each of the two approaches, how often it travels for every generated word, and which approach suffers more when the network is slow. Then say which approach you would try first on these three machines, and give two reasons. Part two: A student measures how long a program takes on two machines and wants to compare them fairly. On the first day the first machine is twice as fast. On the second day the two are equal. On the third day the second machine wins by a small margin. Nothing in the program changed between the days. The student suspects the clocks, the temperature of the processors, other programs that run in the background, and the wireless network that both machines share with a television. Explain how the student should design the measurement so that the result can be trusted: how many repeats to make, in what order to run them, what to record besides the time, and how to decide whether a difference between the machines is real or only noise. Keep the answer short and practical, and end with one rule that is easy to remember. After both parts, add a third part: name two things that the team and the student should write down before they start, so that someone else can repeat their work a month later and get the same numbers, and say for each why it matters.",
+   "n": 8,
+   "ignore_eos": true
+  }
+ ],
+ "warmup": {
+  "prompt": "Say hello in one short sentence.",
+  "n": 8
+ }
+}

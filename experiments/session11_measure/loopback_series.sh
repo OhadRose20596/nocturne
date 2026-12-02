@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Session 11 part 1, verify step 3 and 4: every new flag on and off on the M5 loopback (1.5B Q8_0), then three repeats with all flags.
-# Usage: [PRE=LF] bash experiments/session11_measure/loopback_series.sh pp3|tp3   (from the repository root; run ids start with PRE)
+# Usage: [PRE=LI] bash experiments/session11_measure/loopback_series.sh pp3|tp3   (from the repository root; run ids start with PRE)
 set -u
 P="$1"
-PRE="${PRE:-LF}"
+PRE="${PRE:-LI}"
 PY="$HOME/dev/nocturne-torch/bin/python"
 S=experiments/session11_measure
 PL=experiments/session10_cuda_pair/placements/S10_q8_15b_$P.yaml

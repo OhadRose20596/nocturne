@@ -80,7 +80,7 @@ For E6, `compare.html` and one PNG for Chen: per device rows on one time scale f
 
 ## 6. Predictions to write before round 1 (edit only to add, never after the runs)
 
-1. E1: warm runs ship 0 bytes. Cold ship time is close to shard bytes divided by the probe MB/s of that link. Inference metrics: no clear change between cold and warm.
+1. E1: warm runs ship 0 bytes. Cold shipping sends to all ranks at once from the M5, so the probe of one link is an upper bound: ship time per rank is at least shard bytes divided by the probe MB/s of its link, and the sum of all shards divided by the whole ship time is at most the M5's best single link probe. Inference metrics: no clear change between cold and warm. (Changed 2026-12-02 before any run, after `VERIFY.md` section 7 item 9.)
 2. E2: `P3_off` gives each device a compute utilization near its stage time over the sum of stage times, about a third. `P3_s3` raises it by 2 to 3 times unless the network wait grows. System tokens per second rises by about the same factor.
 3. E3: at the same option set, P6 shows no clear change against P3, or a loss: twice the hops per token over Wi-Fi.
 4. E4: `T3_off` compute utilization under 20 percent on every device, the rest mostly `net_wait` and `peer_wait`. Bytes per decode step about 100 times those of P3. Interleave 2 raises utilization by less than 2 times. Async send helps on gtx more than on the Macs.
