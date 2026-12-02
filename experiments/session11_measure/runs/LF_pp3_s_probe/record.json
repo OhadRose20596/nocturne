@@ -1,0 +1,1254 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "LF_pp3_s_probe",
+ "date": "2026-12-02T12:03:24+0200",
+ "placement": {
+  "file": "experiments/session10_cuda_pair/placements/S10_q8_15b_pp3.yaml",
+  "sha256": "b8e1fa8d92097771206452ba110f54fa008a6a92d184197b9d0dc32efc758afc",
+  "yaml": "# Session 10 V3: 1.5B Q8_0, pipeline over three stages, all on the M5 loopback\nmodel: ~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf\ncoordinator: {host: m5}\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nstages:\n  - name: s0\n    layers: [0, 9]\n    embed: true\n    ranks:\n      - {host: m5, device: mps, port: 50070}\n  - name: s1\n    layers: [9, 19]\n    ranks:\n      - {host: m5, device: mps, port: 50071}\n  - name: s2\n    layers: [19, 28]\n    lm_head: true\n    ranks:\n      - {host: m5, device: mps, port: 50072}\n"
+ },
+ "git": {
+  "sha": "043ac92a92663d7c6ff20c3e4085a5952bbcc7a2",
+  "dirty": true
+ },
+ "args": {
+  "placement": "experiments/session10_cuda_pair/placements/S10_q8_15b_pp3.yaml",
+  "session_dir": "experiments/session11_measure",
+  "run_id": "LF_pp3_s_probe",
+  "peers": "~/.nocturne/peers.yaml",
+  "subset": 4,
+  "tokens": 16,
+  "long": 1,
+  "fixed": 32,
+  "reduce_dtype": null,
+  "reference": [
+   "LF_pp3_s_base"
+  ],
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": false,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 300.0,
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": null,
+  "warmup": 0,
+  "link_probe": true,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": null,
+  "dtype": null
+ },
+ "outcome": "completed",
+ "model": {
+  "key": "~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+  "dir": "~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+  "sha256": {
+   "Qwen2.5-1.5B-Instruct-Q8_0.gguf": "5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+  }
+ },
+ "coordinator": {
+  "host": "m5",
+  "hostname": "MMF4FWRG4R",
+  "operator_hostname": "MMF4FWRG4R",
+  "remote": false,
+  "run_dir": "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe"
+ },
+ "reduce_dtype": "float32",
+ "planned": [
+  {
+   "gid": 0,
+   "name": "s0/0",
+   "stage": 0,
+   "stage_name": "s0",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    0,
+    9
+   ],
+   "q0": 0,
+   "q1": 12,
+   "m0": 0,
+   "m1": 8960,
+   "kv0": 0,
+   "kv1": 2,
+   "embed_rows": [
+    0,
+    151936
+   ],
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 695506944,
+    "kv": 37748736,
+    "workspace": 453312512,
+    "total": 1186568192,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 247959552,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1186568192
+   }
+  },
+  {
+   "gid": 1,
+   "name": "s1/0",
+   "stage": 1,
+   "stage_name": "s1",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50071,
+   "layers": [
+    9,
+    19
+   ],
+   "q0": 0,
+   "q1": 12,
+   "m0": 0,
+   "m1": 8960,
+   "kv0": 0,
+   "kv1": 2,
+   "embed_rows": null,
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 497274880,
+    "kv": 41943040,
+    "workspace": 380960768,
+    "total": 920178688,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 0,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1073741824
+   }
+  },
+  {
+   "gid": 2,
+   "name": "s2/0",
+   "stage": 2,
+   "stage_name": "s2",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50072,
+   "layers": [
+    19,
+    28
+   ],
+   "q0": 0,
+   "q1": 12,
+   "m0": 0,
+   "m1": 8960,
+   "kv0": 0,
+   "kv1": 2,
+   "embed_rows": null,
+   "head_rows": [
+    0,
+    151936
+   ],
+   "final_norm": true,
+   "budget": null,
+   "planned": {
+    "weights": 695510016,
+    "kv": 37748736,
+    "workspace": 454224128,
+    "total": 1187482880,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 247959552,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1187482880
+   }
+  }
+ ],
+ "planner_host": "MMF4FWRG4R",
+ "planned_hosts": {
+  "m5": {
+   "ranks": [
+    "s0/0",
+    "s1/0",
+    "s2/0"
+   ],
+   "planned": 3447792896,
+   "processes": 3,
+   "process_overhead": 629145600,
+   "total": 4076938496,
+   "budget": null,
+   "unchecked": true
+  }
+ },
+ "frames": {
+  "predicted": {
+   "token": 0,
+   "embed": 0,
+   "layers": 0,
+   "hops": 2,
+   "head": 1,
+   "total": 3
+  },
+  "prefill_predicted": 15,
+  "prefill_measured": 15,
+  "prefill_holds": true,
+  "prefill_chunks": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "decode_steps": 42,
+  "measured_per_step": 3.0,
+  "bytes_per_step": 6208.0,
+  "per_link_per_step": {
+   "s0/0->s1/0": {
+    "sent_frames": 1.0,
+    "sent_bytes": 3096.0,
+    "recv_frames": 0.0,
+    "recv_bytes": 0.0
+   },
+   "s0/0->ctl:s1/0": {
+    "sent_frames": 0.0,
+    "sent_bytes": 0.0,
+    "recv_frames": 0.0,
+    "recv_bytes": 0.0
+   },
+   "s0/0->ctl:s2/0": {
+    "sent_frames": 0.0,
+    "sent_bytes": 0.0,
+    "recv_frames": 1.0,
+    "recv_bytes": 16.0
+   },
+   "s1/0->ctl": {
+    "sent_frames": 0.0,
+    "sent_bytes": 0.0,
+    "recv_frames": 0.0,
+    "recv_bytes": 0.0
+   },
+   "s1/0->s0/0": {
+    "sent_frames": 0.0,
+    "sent_bytes": 0.0,
+    "recv_frames": 1.0,
+    "recv_bytes": 3096.0
+   },
+   "s1/0->s2/0": {
+    "sent_frames": 1.0,
+    "sent_bytes": 3096.0,
+    "recv_frames": 0.0,
+    "recv_bytes": 0.0
+   },
+   "s2/0->ctl": {
+    "sent_frames": 1.0,
+    "sent_bytes": 16.0,
+    "recv_frames": 0.0,
+    "recv_bytes": 0.0
+   },
+   "s2/0->s1/0": {
+    "sent_frames": 0.0,
+    "sent_bytes": 0.0,
+    "recv_frames": 1.0,
+    "recv_bytes": 3096.0
+   }
+  },
+  "formula_holds": true
+ },
+ "preflight": {
+  "hosts": {
+   "m5": {
+    "os": "Darwin",
+    "caffeinate": "on",
+    "awdl": "up",
+    "vpn_state": "disconnected",
+    "engine_sha256": "ca5efc57700e85577f7a01cfdb343d2e5f3a27f66f92ed52779867352d50a8b3",
+    "timesync": {
+     "host": "MMF4FWRG4R",
+     "os": "Darwin",
+     "at": "2026-12-02T12:03:28+0200",
+     "at_unix": 1796205808.157994,
+     "sntp": {
+      "server": "time.apple.com",
+      "server_ip": "17.253.108.125",
+      "stratum": 1,
+      "samples": 4,
+      "asked": 4,
+      "offset_s": 0.0808248519897461,
+      "delay_s": 0.0832509994506836,
+      "bound_s": 0.0416254997253418,
+      "spread_s": 0.004858255386352539
+     },
+     "os_service": {
+      "tool": "sntp",
+      "source": "time.apple.com",
+      "offset_s": 0.078443,
+      "err_s": 0.064439
+     },
+     "last_set": null
+    },
+    "transformers": "5.21.0",
+    "model_sha256": {
+     "Qwen2.5-1.5B-Instruct-Q8_0.gguf": "5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+    }
+   }
+  },
+  "coordinator": "m5",
+  "ship_weights": true
+ },
+ "collected": {},
+ "commands": [
+  {
+   "host": "m5",
+   "cmd": "hostname"
+  },
+  {
+   "host": "m5",
+   "cmd": "mkdir -p '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe' && cat > '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe'/job.json"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe/job.json' --tag LF_pp3_s_probe --plan-only"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp rank --listen 127.0.0.1 --port 50071 --device mps --name s1/0 --tag LF_pp3_s_probe --run-dir '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe'"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp rank --listen 127.0.0.1 --port 50072 --device mps --name s2/0 --tag LF_pp3_s_probe --run-dir '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe'"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session11_measure/runs/LF_pp3_s_probe/job.json' --tag LF_pp3_s_probe"
+  },
+  {
+   "host": "m5",
+   "cmd": "pkill -f -- '--tag LF_pp3_s_probe( |$)'"
+  }
+ ],
+ "load_s": 1.2757811546325684,
+ "link_counters": {
+  "s0/0": {
+   "s1/0": {
+    "sent_frames": 75,
+    "recv_frames": 27,
+    "sent_bytes": 9319016,
+    "recv_bytes": 8390154,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 42,
+     "sent_bytes": 130032,
+     "recv_frames": 0,
+     "recv_bytes": 0
+    },
+    "by_kind_sent": {
+     "probe": 26,
+     "metrics": 2,
+     "hidden": 47
+    }
+   },
+   "ctl:s1/0": {
+    "sent_frames": 49,
+    "recv_frames": 46,
+    "sent_bytes": 8427894,
+    "recv_bytes": 8395215,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 0,
+     "sent_bytes": 0,
+     "recv_frames": 0,
+     "recv_bytes": 0
+    },
+    "by_kind_sent": {
+     "hello": 1,
+     "plan": 1,
+     "probe": 28,
+     "weights": 2,
+     "clock": 17
+    }
+   },
+   "ctl:s2/0": {
+    "sent_frames": 48,
+    "recv_frames": 92,
+    "sent_bytes": 8424886,
+    "recv_bytes": 9914499,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 0,
+     "sent_bytes": 0,
+     "recv_frames": 42,
+     "recv_bytes": 672
+    },
+    "by_kind_sent": {
+     "hello": 1,
+     "plan": 1,
+     "probe": 27,
+     "weights": 2,
+     "clock": 17
+    }
+   }
+  },
+  "s1/0": {
+   "ctl": {
+    "sent_frames": 46,
+    "recv_frames": 49,
+    "sent_bytes": 8395215,
+    "recv_bytes": 8427894,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 0,
+     "sent_bytes": 0,
+     "recv_frames": 0,
+     "recv_bytes": 0
+    },
+    "by_kind_sent": {
+     "probe": 27,
+     "weights": 1,
+     "ready": 1,
+     "clock": 16,
+     "metrics_reply": 1
+    }
+   },
+   "s0/0": {
+    "sent_frames": 27,
+    "recv_frames": 75,
+    "sent_bytes": 8390154,
+    "recv_bytes": 9319016,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 0,
+     "sent_bytes": 0,
+     "recv_frames": 42,
+     "recv_bytes": 130032
+    },
+    "by_kind_sent": {
+     "hello": 1,
+     "probe": 26
+    }
+   },
+   "s2/0": {
+    "sent_frames": 75,
+    "recv_frames": 27,
+    "sent_bytes": 9319016,
+    "recv_bytes": 8390154,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 42,
+     "sent_bytes": 130032,
+     "recv_frames": 0,
+     "recv_bytes": 0
+    },
+    "by_kind_sent": {
+     "probe": 26,
+     "metrics": 2,
+     "hidden": 47
+    }
+   }
+  },
+  "s2/0": {
+   "ctl": {
+    "sent_frames": 92,
+    "recv_frames": 48,
+    "sent_bytes": 9914499,
+    "recv_bytes": 8424886,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 42,
+     "sent_bytes": 672,
+     "recv_frames": 0,
+     "recv_bytes": 0
+    },
+    "by_kind_sent": {
+     "probe": 26,
+     "weights": 1,
+     "ready": 1,
+     "clock": 16,
+     "metrics_reply": 1,
+     "head": 47
+    }
+   },
+   "s1/0": {
+    "sent_frames": 27,
+    "recv_frames": 75,
+    "sent_bytes": 8390154,
+    "recv_bytes": 9319016,
+    "allreduce_frames": 0,
+    "step_frames": 0,
+    "reconnects": 0,
+    "send_waits": 0,
+    "decode": {
+     "sent_frames": 0,
+     "sent_bytes": 0,
+     "recv_frames": 42,
+     "recv_bytes": 130032
+    },
+    "by_kind_sent": {
+     "hello": 1,
+     "probe": 26
+    }
+   }
+  }
+ },
+ "ranks": [
+  {
+   "name": "s0/0",
+   "gid": 0,
+   "host": "m5",
+   "device": "mps",
+   "pid": 40415,
+   "torch": "2.14.1",
+   "loaded_tensor_bytes": 695506944,
+   "kv_bytes": 37748736,
+   "idle": {
+    "peak_rss_bytes": 841891840,
+    "phys_footprint_bytes": 709150016,
+    "lifetime_max_phys_footprint_bytes": 709150016
+   },
+   "planned": {
+    "weights": 695506944,
+    "kv": 37748736,
+    "workspace": 453312512,
+    "total": 1186568192,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 247959552,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1186568192
+   },
+   "budget": null,
+   "load_s": 0.08663582801818848,
+   "steps": 47,
+   "allreduce_calls": 0,
+   "shipping": null,
+   "slots": 1,
+   "socket_buffers": {
+    "s1/0": [
+     8388608,
+     8388608
+    ],
+    "ctl:s1/0": [
+     8388608,
+     8388608
+    ],
+    "ctl:s2/0": [
+     8388608,
+     8388608
+    ]
+   },
+   "async_send": null,
+   "current_allocated_bytes": 739389696,
+   "driver_allocated_bytes": 1099628544,
+   "peak_rss_bytes": 1389428736,
+   "phys_footprint_bytes": 1934952392,
+   "lifetime_max_phys_footprint_bytes": 2292303936
+  },
+  {
+   "name": "s1/0",
+   "gid": 1,
+   "host": "m5",
+   "device": "mps",
+   "pid": 40409,
+   "torch": "2.14.1",
+   "loaded_tensor_bytes": 497274880,
+   "kv_bytes": 41943040,
+   "idle": {
+    "peak_rss_bytes": 330825728,
+    "phys_footprint_bytes": 203342808,
+    "lifetime_max_phys_footprint_bytes": 203342808
+   },
+   "planned": {
+    "weights": 497274880,
+    "kv": 41943040,
+    "workspace": 380960768,
+    "total": 920178688,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 0,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1073741824
+   },
+   "budget": null,
+   "load_s": 0.9226710796356201,
+   "steps": 47,
+   "allreduce_calls": 0,
+   "shipping": {
+    "manifest_bytes": 497377280,
+    "manifest_slices": 120,
+    "received_bytes": 0,
+    "received_slices": 0,
+    "cache_bytes": 497377280,
+    "duplicate_bytes": 0,
+    "hash_checks": 0,
+    "chunks": 0,
+    "cache_verified_slices": 0,
+    "recv_s": 0.0012612342834472656,
+    "cache_dir": "/Users/orosentswaig/.nocturne/cache/5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+   },
+   "slots": 1,
+   "socket_buffers": {
+    "ctl": [
+     8388608,
+     8388608
+    ],
+    "s0/0": [
+     8388608,
+     8388608
+    ],
+    "s2/0": [
+     8388608,
+     8388608
+    ]
+   },
+   "async_send": null,
+   "current_allocated_bytes": 541926912,
+   "driver_allocated_bytes": 1099628544,
+   "peak_rss_bytes": 350158848,
+   "phys_footprint_bytes": 1311999008,
+   "lifetime_max_phys_footprint_bytes": 1322566688
+  },
+  {
+   "name": "s2/0",
+   "gid": 2,
+   "host": "m5",
+   "device": "mps",
+   "pid": 40410,
+   "torch": "2.14.1",
+   "loaded_tensor_bytes": 695510016,
+   "kv_bytes": 37748736,
+   "idle": {
+    "peak_rss_bytes": 330760192,
+    "phys_footprint_bytes": 203310064,
+    "lifetime_max_phys_footprint_bytes": 203310064
+   },
+   "planned": {
+    "weights": 695510016,
+    "kv": 37748736,
+    "workspace": 454224128,
+    "total": 1187482880,
+    "layer_bytes": 49727488,
+    "vocab_bytes": 247959552,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1187482880
+   },
+   "budget": null,
+   "load_s": 0.8923780918121338,
+   "steps": 47,
+   "allreduce_calls": 0,
+   "shipping": {
+    "manifest_bytes": 695605248,
+    "manifest_slices": 110,
+    "received_bytes": 0,
+    "received_slices": 0,
+    "cache_bytes": 695605248,
+    "duplicate_bytes": 0,
+    "hash_checks": 0,
+    "chunks": 0,
+    "cache_verified_slices": 0,
+    "recv_s": 0.001313924789428711,
+    "cache_dir": "/Users/orosentswaig/.nocturne/cache/5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+   },
+   "slots": 1,
+   "socket_buffers": {
+    "ctl": [
+     8388608,
+     8388608
+    ],
+    "s1/0": [
+     8388608,
+     8388608
+    ]
+   },
+   "async_send": null,
+   "current_allocated_bytes": 739395840,
+   "driver_allocated_bytes": 2173370368,
+   "peak_rss_bytes": 350797824,
+   "phys_footprint_bytes": 2390819896,
+   "lifetime_max_phys_footprint_bytes": 2397078584
+  }
+ ],
+ "requests": [
+  {
+   "req": 1,
+   "rid": "arith_01",
+   "prompt_n": 46,
+   "n_gen": 4,
+   "t0_mono_ns": 452547377584458,
+   "first_token_mono_ns": 452548140181291,
+   "t1_mono_ns": 452549401096500
+  },
+  {
+   "req": 2,
+   "rid": "arith_02",
+   "prompt_n": 47,
+   "n_gen": 4,
+   "t0_mono_ns": 452549401245916,
+   "first_token_mono_ns": 452549851732333,
+   "t1_mono_ns": 452551100630875
+  },
+  {
+   "req": 3,
+   "rid": "arith_03",
+   "prompt_n": 44,
+   "n_gen": 4,
+   "t0_mono_ns": 452551100718625,
+   "first_token_mono_ns": 452551546741208,
+   "t1_mono_ns": 452552811967833
+  },
+  {
+   "req": 4,
+   "rid": "arith_04",
+   "prompt_n": 45,
+   "n_gen": 3,
+   "t0_mono_ns": 452552812052833,
+   "first_token_mono_ns": 452553252389458,
+   "t1_mono_ns": 452554087260791
+  },
+  {
+   "req": 5,
+   "rid": "longopen_01",
+   "prompt_n": 78,
+   "n_gen": 32,
+   "t0_mono_ns": 452554087347750,
+   "first_token_mono_ns": 452554543849416,
+   "t1_mono_ns": 452567437619875
+  }
+ ],
+ "shipping": {
+  "model_sha256": "5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7",
+  "model_files": {
+   "Qwen2.5-1.5B-Instruct-Q8_0.gguf": "5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+  },
+  "kind": "gguf",
+  "manifest_s": 0.01588606834411621,
+  "slices_hashed": 0,
+  "ranks": {
+   "s1/0": {
+    "manifest_bytes": 497377280,
+    "manifest_slices": 120,
+    "shipped_bytes": 0,
+    "shipped_slices": 0,
+    "chunks": 0,
+    "ship_s": 0.0011789798736572266,
+    "t0_mono_ns": 452542227290750,
+    "t1_mono_ns": 452542228470208,
+    "received_bytes": 0,
+    "received_slices": 0,
+    "cache_bytes": 497377280,
+    "duplicate_bytes": 0,
+    "hash_checks": 0,
+    "cache_verified_slices": 0,
+    "recv_s": 0.0012612342834472656,
+    "cache_dir": "/Users/orosentswaig/.nocturne/cache/5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7",
+    "loaded_tensor_bytes": 497274880,
+    "planned_weight_bytes": 497274880,
+    "stored_minus_loaded_bytes": 102400
+   },
+   "s2/0": {
+    "manifest_bytes": 695605248,
+    "manifest_slices": 110,
+    "shipped_bytes": 0,
+    "shipped_slices": 0,
+    "chunks": 0,
+    "ship_s": 0.0011010169982910156,
+    "t0_mono_ns": 452542227431875,
+    "t1_mono_ns": 452542228532458,
+    "received_bytes": 0,
+    "received_slices": 0,
+    "cache_bytes": 695605248,
+    "duplicate_bytes": 0,
+    "hash_checks": 0,
+    "cache_verified_slices": 0,
+    "recv_s": 0.001313924789428711,
+    "cache_dir": "/Users/orosentswaig/.nocturne/cache/5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7",
+    "loaded_tensor_bytes": 695510016,
+    "planned_weight_bytes": 695510016,
+    "stored_minus_loaded_bytes": 95232
+   }
+  },
+  "ship_s": 0.0011789798736572266,
+  "agrees_with_preflight": true
+ },
+ "torch_coordinator": "2.14.1",
+ "overlap": {
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "on": false
+ },
+ "throughput": {
+  "wall_s": 20.060367822647095,
+  "tokens": 47,
+  "tokens_per_s": 2.34292812651917,
+  "note": "all prompts, prefill included; background (T1)"
+ },
+ "link_probe": {
+  "mib": 8,
+  "pings": 16,
+  "links": [
+   {
+    "a": "s0/0",
+    "b": "s1/0",
+    "a_host": "m5",
+    "b_host": "m5",
+    "ch": "c",
+    "rtt_min_ns": 167625,
+    "rtt_median_ns": 246666,
+    "rounds": 16,
+    "out": {
+     "bytes": 8388736,
+     "s": 0.027125333,
+     "mb_per_s": 309.2583600724828
+    },
+    "back": {
+     "bytes": 8388736,
+     "s": 0.018394834,
+     "mb_per_s": 456.0376027312886
+    }
+   },
+   {
+    "a": "s0/0",
+    "b": "s2/0",
+    "a_host": "m5",
+    "b_host": "m5",
+    "ch": "c",
+    "rtt_min_ns": 61708,
+    "rtt_median_ns": 74833,
+    "rounds": 16,
+    "out": {
+     "bytes": 8388736,
+     "s": 0.007146291,
+     "mb_per_s": 1173.8587191593513
+    },
+    "back": {
+     "bytes": 8388736,
+     "s": 0.010002042,
+     "mb_per_s": 838.7023369827882
+    }
+   },
+   {
+    "a": "s0/0",
+    "b": "s1/0",
+    "a_host": "m5",
+    "b_host": "m5",
+    "ch": "p",
+    "rtt_min_ns": 65375,
+    "rtt_median_ns": 66875,
+    "rounds": 16,
+    "out": {
+     "bytes": 8388736,
+     "s": 0.007714584,
+     "mb_per_s": 1087.3866951218627
+    },
+    "back": {
+     "bytes": 8388736,
+     "s": 0.006989958,
+     "mb_per_s": 1200.112504252529
+    }
+   },
+   {
+    "a": "s1/0",
+    "b": "s2/0",
+    "a_host": "m5",
+    "b_host": "m5",
+    "ch": "p",
+    "rtt_min_ns": 61083,
+    "rtt_median_ns": 67750,
+    "rounds": 16,
+    "out": {
+     "bytes": 8388736,
+     "s": 0.007452666,
+     "mb_per_s": 1125.6020328832662
+    },
+    "back": {
+     "bytes": 8388736,
+     "s": 0.007049042,
+     "mb_per_s": 1190.0533434188644
+    }
+   }
+  ],
+  "probe_s": 0.113125417
+ },
+ "clock": {
+  "s0/0": {
+   "start": {
+    "offset_mono_ns": 0,
+    "offset_wall_ns": 0,
+    "rtt_ns": 0,
+    "rtt_median_ns": 0,
+    "rounds": 0,
+    "at_mono_ns": 0,
+    "at_wall_ns": 0
+   },
+   "end": {
+    "offset_mono_ns": 0,
+    "offset_wall_ns": 0,
+    "rtt_ns": 0,
+    "rtt_median_ns": 0,
+    "rounds": 0,
+    "at_mono_ns": 0,
+    "at_wall_ns": 0
+   },
+   "drift": null,
+   "host": "m5",
+   "os": {
+    "os_predicted_ns": 0,
+    "gap_ns": 0,
+    "disagree": false,
+    "same_host": true
+   }
+  },
+  "s1/0": {
+   "start": {
+    "offset_mono_ns": -1791,
+    "offset_wall_ns": -2083,
+    "rtt_ns": 130167,
+    "rtt_median_ns": 135584,
+    "rounds": 16,
+    "at_mono_ns": 452543154058874,
+    "at_wall_ns": 1796205815404898083
+   },
+   "end": {
+    "offset_mono_ns": -3166,
+    "offset_wall_ns": -3083,
+    "rtt_ns": 142167,
+    "rtt_median_ns": 149209,
+    "rounds": 16,
+    "at_mono_ns": 452567733380374,
+    "at_wall_ns": 1796205839984452083
+   },
+   "drift": {
+    "drift_ns": -1375,
+    "span_s": 24.5793215,
+    "ppm": -0.05594133263605344,
+    "wall_minus_mono_change_ns": 375
+   },
+   "host": "m5",
+   "os": {
+    "os_predicted_ns": 0,
+    "gap_ns": -3083,
+    "disagree": false,
+    "same_host": true
+   }
+  },
+  "s2/0": {
+   "start": {
+    "offset_mono_ns": 2709,
+    "offset_wall_ns": 2500,
+    "rtt_ns": 137000,
+    "rtt_median_ns": 148750,
+    "rounds": 16,
+    "at_mono_ns": 452543155450041,
+    "at_wall_ns": 1796205815406289500
+   },
+   "end": {
+    "offset_mono_ns": -3688,
+    "offset_wall_ns": -3354,
+    "rtt_ns": 144708,
+    "rtt_median_ns": 149500,
+    "rounds": 16,
+    "at_mono_ns": 452567735588854,
+    "at_wall_ns": 1796205839986660354
+   },
+   "drift": {
+    "drift_ns": -6397,
+    "span_s": 24.580138813,
+    "ppm": -0.2602507678523256,
+    "wall_minus_mono_change_ns": 543
+   },
+   "host": "m5",
+   "os": {
+    "os_predicted_ns": 0,
+    "gap_ns": -3354,
+    "disagree": false,
+    "same_host": true
+   }
+  }
+ },
+ "prompts": [
+  {
+   "id": "arith_01",
+   "kind": "eval",
+   "prompt_n": 46,
+   "tokens": [
+    24,
+    18,
+    21,
+    151645
+   ],
+   "finish": "stop",
+   "ms_per_step": 420.3086694081624,
+   "text": "936",
+   "category": "arithmetic",
+   "cap": 16,
+   "score": 1.0
+  },
+  {
+   "id": "arith_02",
+   "kind": "eval",
+   "prompt_n": 47,
+   "tokens": [
+    20,
+    19,
+    18,
+    151645
+   ],
+   "finish": "stop",
+   "ms_per_step": 416.3033167521159,
+   "text": "543",
+   "category": "arithmetic",
+   "cap": 16,
+   "score": 1.0
+  },
+  {
+   "id": "arith_03",
+   "kind": "eval",
+   "prompt_n": 44,
+   "tokens": [
+    19,
+    18,
+    22,
+    151645
+   ],
+   "finish": "stop",
+   "ms_per_step": 421.74625396728516,
+   "text": "437",
+   "category": "arithmetic",
+   "cap": 16,
+   "score": 1.0
+  },
+  {
+   "id": "arith_04",
+   "kind": "eval",
+   "prompt_n": 45,
+   "tokens": [
+    16,
+    17,
+    151645
+   ],
+   "finish": "stop",
+   "ms_per_step": 417.4395799636841,
+   "text": "12",
+   "category": "arithmetic",
+   "cap": 16,
+   "score": 1.0
+  },
+  {
+   "id": "longopen_01",
+   "kind": "long",
+   "prompt_n": 78,
+   "tokens": [
+    32,
+    2114,
+    17220,
+    26299,
+    3922,
+    23377,
+    264,
+    2766,
+    4269,
+    504,
+    279,
+    7602,
+    311,
+    264,
+    20638,
+    1526,
+    264,
+    4013,
+    315,
+    7354,
+    15860,
+    264,
+    9273,
+    11,
+    2615,
+    1459,
+    11,
+    8887,
+    11744,
+    11,
+    323,
+    10151
+   ],
+   "finish": "length",
+   "ms_per_step": 415.9320016061106,
+   "text": "A home Wi-Fi network carries a video stream from the internet to a laptop through a series of steps involving a router, access point, radio channels, and packet"
+  }
+ ],
+ "config": {
+  "model": {
+   "key": "~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf",
+   "sha256": "5926a692b27bc90f12815ce8326593becea3dae459cf5c250579d7ce0ffff8d7"
+  },
+  "split": "pp",
+  "stages": [
+   {
+    "rank": "s0/0",
+    "stage": "s0",
+    "host": "m5",
+    "device": "mps",
+    "layers": [
+     0,
+     9
+    ],
+    "group_size": 1,
+    "group_rank": 0,
+    "head": false,
+    "embed": true,
+    "heads": [
+     0,
+     12
+    ],
+    "mlp_rows": [
+     0,
+     8960
+    ]
+   },
+   {
+    "rank": "s1/0",
+    "stage": "s1",
+    "host": "m5",
+    "device": "mps",
+    "layers": [
+     9,
+     19
+    ],
+    "group_size": 1,
+    "group_rank": 0,
+    "head": false,
+    "embed": false,
+    "heads": [
+     0,
+     12
+    ],
+    "mlp_rows": [
+     0,
+     8960
+    ]
+   },
+   {
+    "rank": "s2/0",
+    "stage": "s2",
+    "host": "m5",
+    "device": "mps",
+    "layers": [
+     19,
+     28
+    ],
+    "group_size": 1,
+    "group_rank": 0,
+    "head": true,
+    "embed": false,
+    "heads": [
+     0,
+     12
+    ],
+    "mlp_rows": [
+     0,
+     8960
+    ]
+   }
+  ],
+  "options": {
+   "slots": 1,
+   "prefill_chunk": 0,
+   "tp_interleave": 1,
+   "async_send": false
+  },
+  "dtype": {
+   "reduce": "float32",
+   "activation": "bfloat16"
+  },
+  "workload": {
+   "id": "args:subset=4,tokens=16,long=1,fixed=32",
+   "name": "args:subset=4,tokens=16,long=1,fixed=32",
+   "file": null
+  },
+  "warmup": 0,
+  "cache": "warm",
+  "network": null,
+  "link_probe": {
+   "links": 4,
+   "mib": 8,
+   "mb_per_s_min": 309.2583600724828,
+   "mb_per_s_max": 1200.112504252529,
+   "rtt_min_ns_max": 167625
+  },
+  "git": "043ac92a92663d7c6ff20c3e4085a5952bbcc7a2",
+  "git_dirty": true,
+  "engine_sha256": [
+   "ca5efc57700e85577f7a01cfdb343d2e5f3a27f66f92ed52779867352d50a8b3"
+  ],
+  "coordinator": "m5"
+ },
+ "correctness": {
+  "LF_pp3_s_base": {
+   "rule": "every token",
+   "reference": "LF_pp3_s_base",
+   "identical": 4,
+   "of": 4,
+   "first_div": {
+    "arith_01": 4,
+    "arith_02": 4,
+    "arith_03": 4,
+    "arith_04": 3,
+    "longopen_01": 32
+   },
+   "accuracy": 1.0,
+   "ref_accuracy": 1.0,
+   "logit_maxdiff": 0.0,
+   "logit_maxdiff_per_prompt": {
+    "arith_01": 0.0,
+    "arith_02": 0.0,
+    "arith_03": 0.0,
+    "arith_04": 0.0,
+    "longopen_01": 0.0
+   },
+   "long_first_div": {
+    "longopen_01": 32
+   },
+   "long_identical": true,
+   "long_compared": 1,
+   "not_in_reference": [],
+   "criterion_met": true
+  }
+ }
+}

@@ -1,6 +1,6 @@
 # Measurement: where every number comes from
 
-Status: session 10, part 1 (2026-11-28). For the supervisor and for anyone who reads a record.
+Status: session 11, part 1 (2026-12-02). Sections 1 to 8 are from session 10. Sections 9 to 15 are new: phases, device states, link probe, the config block, the run card, the report across runs. For the supervisor and for anyone who reads a record.
 It covers our engine (`nocturne/engines/torch_tp/`). The design of the engine is in `docs/ENGINE_DESIGN.md`.
 Rule T1 still holds: time is background, never a gate. The numbers below describe a run. They do not rank engines.
 
@@ -21,8 +21,9 @@ A run is one folder, `experiments/<session>/runs/<run_id>/`. A run id is never r
 | `trace.json.gz` | `timeline.trace` | All spans in Trace Event Format. Open it at ui.perfetto.dev |
 | `breakdown.csv` | `timeline.write_breakdown` | One row per step and rank: ms per kind, bytes per peer |
 | `timeline.html` | `timeline.write_html` | The chart: per rank a compute row and a communication row, bytes per link, clock table |
+| `run_card.html`, `card_run.png`, `card_prefill.png`, `card_decode.png`, `card_states.png` | `card.build` | The run card (section 13): one page with the same layout for every run, and its four figures as files. Only with `--timeline` |
 
-The last four are derived. `python -m nocturne.engines.torch_tp.timeline <run_dir>` builds them again from the raw files and `record.json`.
+The last four of session 10 and the card are derived. `python -m nocturne.engines.torch_tp.timeline <run_dir>` and `python -m nocturne.engines.torch_tp.card <run_dir>` build them again from the raw files and `record.json`.
 
 ## 2. Clocks
 
@@ -163,6 +164,11 @@ Bytes of shipped weights are separate: `record.json`, `shipping.ranks.<rank>`.
 | tokens per second of the whole system | `record.json` `throughput` | `coordinate.run_job` | coordinator wall clock | All prompts, prefill included. Background (T1) |
 | prefill frames | `record.json` `frames.prefill_measured`, `.prefill_predicted` | link counters; `plan.frames_prefill` | none | Exact counts. `prefill_holds` says whether they agree |
 | tokens, identical prompts, accuracy | `record.json` `prompts[]`, `correctness` | the coordinator; `hybrid_run.compare` | none | Exact |
+| phases of the run: setup spans, requests, inference window, teardown | `record.json` `phases` | `timeline.phases` from the recorder | coordinator monotonic clock | Section 9. Spans of other ranks carry the alignment error |
+| device states: compute, transfer, two kinds of wait, idle | `record.json` `timeline.partition`; run card | `timeline.partition` | coordinator monotonic clock | Section 10. The five parts add up to the window exactly. The split between the two waits carries the alignment error |
+| link round trip and MB/s before the run | `record.json` `link_probe` | `probe.run_all` | the probing process's monotonic clock | Section 11. One link at a time, on the engine's own sockets |
+| what the run is | `record.json` `config` | `runconfig.config_of` | none | Section 12 |
+| mean, spread and comparison over repeated runs | `report.json`, `report.csv`, `compare.html` | `report.build` | as the numbers it reads | Section 14 |
 
 Recorder overhead and identity, measured on 2026-11-28 (`experiments/session10_cuda_pair/VERIFY.md`): on the M5, 1.5B with TP over three ranks, a decode step took 417.5 ms without the recorder and 426.7 ms with it (four and three runs), so the recorder costs 9.3 ms per step, 2.2 percent. On 7B the difference is inside the day to day spread. Tokens were identical with the recorder on and off in every pair.
 
@@ -201,3 +207,187 @@ python -m nocturne.engines.torch_tp.hybrid_run --placement <placement.yaml> --se
 ```bash
 python -m nocturne.engines.torch_tp.timeline experiments/<session>/runs/<id> --req 9 --from-step 100 --steps 3
 ```
+
+## 9. Phases of a run (session 11)
+
+A run with `--timeline` records what every process did outside the steps. Each of these is a span with a name, a start and an end on the raw monotonic clock of the process that recorded it (`Recorder.phase`, `recorder.phase_span`). The spans are in the header of `timeline_<rank>.jsonl.gz` under `phases`. `timeline.load` moves them to the coordinator clock with the same rule as every other span (section 2.2). Without `--timeline` no span is recorded and no clock is read.
+
+| span | recorded by | what it covers |
+|---|---|---|
+| `manifest` | coordinator | Hashing the slices and building the manifests. Only with shipped weights. With the number of slices it had to hash |
+| `connect` | coordinator | Control connections to every rank and the data links of its own rank |
+| `link_probe` | coordinator, every rank | The link probe of section 11. Only with `--link-probe` |
+| `load` | coordinator, every rank | Loading that rank's tensors to its device |
+| `ship` | coordinator, one span per rank | Sending the slices of the rank named in `to`: bytes, slices, and `cached` when nothing had to be sent. The ranks are sent to at the same time, while the coordinator loads its own tensors |
+| `receive_slices` | every rank | Receiving and checking its slices, with the bytes that came from its cache |
+| `ready` | every rank | From the end of the load to the ready message |
+| `wait_ready` | coordinator | From the end of shipping until every rank is ready |
+| `clock_sync` | coordinator, twice | The clock exchange at the start and at the end (`which`) |
+| `tokenizer` | coordinator | Loading the tokenizer from the model file or folder. About 5 s for a GGUF file on the M5 |
+| `warmup` | coordinator | The warm-up requests of section 12 |
+| `teardown` | coordinator | From the start of the shutdown to the point just before it writes its own file |
+
+`timeline.phases` reads them and adds the requests. It is stored as `phases` in `record.json`:
+
+- `spans`: the spans above, sorted by start, each with its rank and host.
+- `requests`: for every request its prefill interval and its decode interval, and whether it is a warm-up request. They come from the step spans of the coordinator's rank: a step of one token is a decode step, a step of more tokens is prefill. With `--prefill-chunk` the prefill interval runs from the first chunk to the last.
+- `inference`: the inference window. It starts when the first counted request starts and ends with the last token of the last counted request. Warm-up requests are before it.
+- `setup`: from the first recorded span to the start of the inference window. The warm-up requests are inside it, as the `warmup` span. To compare the setup of a run with warm-up and of one without, take the warm-up time off (`warmup.s` in the record, `warmup_s` in the report).
+- `teardown`: the coordinator's teardown span.
+- `run`: from the first recorded span to the last.
+
+A run folder from before session 11 has no spans. `recorded` is then false, and `requests` and `inference` are still given.
+
+Limits.
+
+- The spans of a rank before the first clock exchange are moved to the coordinator clock with the offset measured later and the drift between the two exchanges. On one host this is exact. Between hosts it adds the drift over a few seconds, far below the alignment error.
+- A span is the time the process spent in that part of the code. `ship` on the coordinator and `receive_slices` on the rank overlap, and their lengths differ by what waited in the socket buffers.
+- A prompt of one token would be read as a decode step. The chat template makes every prompt longer than that.
+- The clock exchange at the start is after the load, so the first spans of a run are the ones that rely most on the extrapolation above.
+
+## 10. Device states: where every instant of a device went (session 11)
+
+`timeline.partition` answers one question for every device: over the inference window, what was the device doing at each instant. A device is a host and a device name (`gtx cuda`, `m5 mps`). Several ranks on one device are one device: their spans are merged first.
+
+Every instant of the window gets exactly one state. The first rule that holds wins:
+
+| state | holds when | group (Chen, 2026-12-01) |
+|---|---|---|
+| `compute` | some rank of the device is in a `compute` span | compute |
+| `transfer` | some rank is in a `host_copy`, `send`, `tx_send` or `tx_wait` span | communication |
+| `net_wait` | some rank is in a wait span (`recv_wait`, `allreduce_wait`), and the sender of the frame it waits for has already started to send it | communication |
+| `peer_wait` | some rank is in a wait span, and the sender has not started to send yet | idle |
+| `idle` | none of the above: no span, or the coordinator's Python between steps (`other`) | idle |
+
+The point that divides a wait span into `peer_wait` and `net_wait` is the start of the matching send span on the sender, on the coordinator clock. Sends and waits are matched per socket by their order, as in section 3.1 (`timeline.mark_waits`).
+
+**Exact sums.** All times are rounded to whole nanoseconds first. The five interval lists are built by set subtraction in the order of the table, so they are disjoint and cover the window. Their lengths are integers and add up to the window with no remainder. Each row carries `sum_ns`, `window_ns` and `exact`. The run card prints a warning if a row is not exact. The tests check this on synthetic time lines with known answers and on runs the engine recorded.
+
+**What is reported**, per device, for three windows:
+
+- `window`: the inference window (section 9).
+- `prefill` and `decode`: the same state function, restricted to the time in which some counted request was in prefill, or in decode. These windows are the union of the request intervals of section 9. With several requests in flight they overlap each other.
+- For each: ns and share of every state, the three groups, `utilization` (the compute share), and three more numbers.
+- `hidden_comm_ns`: compute time during which the device's own frames were being copied, sent or in flight. This is communication that cost the device no time. It is zero in a plain pipeline with one request at a time. It is large with `--async-send`, with several requests in flight, and in a TP group even with the options off: while one rank of a group waits, its own frame is still in flight to a rank that computes (11 percent of the window on `OVc_pair_tp2_off_r1`).
+- `near_split_ns`: wait time that lies within one clock bound of its split point. The bound of a wait is the sum of the bounds of the two ranks (half the larger control link round trip of each, zero for the coordinator's rank). This part of the wait could belong to either kind of wait. A rank with no clock measurement has no bound: it counts as zero here, and the card and the report name the rank.
+- `unsplit_wait_ns`: wait time on a link whose sends and receives do not match (a run that failed part way, or a file from before the channel column). It is counted as `net_wait` and the link is named in `unmatched_links`.
+- `tagged_compute_ns` (prefill and decode only): the compute time of the prefill steps, or of the decode steps, by the step tag of each compute span, wherever it falls.
+
+**Why the phase windows go by time and not by tag.** A middle stage finishes its part of a prefill and then waits for its next frame while a later stage still works on the same prefill. By the step tag that wait already belongs to the next decode step, so the prefill row of the middle stage would show the time as idle. By time it is what it is: waiting for a peer. On `K2_m5coord_gtx_air_pp3_7b_q8_r1` the tag rule gave gtx 43 percent idle in prefill; the time rule gives 73 percent waiting for a peer and no idle.
+
+**Relation to the busy share of section 3.1.** `compute` here is the same union of compute spans. The time base differs: the busy share divides by the time in which at least one request is in work, the partition by the whole inference window, gaps between requests included. With requests one after another the two differ by the gaps (95.97 against 95.95 percent on `OVc3_gtx_pp4_off_l3_r1`).
+
+Limits.
+
+- **The split between the two waits is only as good as the clocks.** On loopback the bound is far below 0.1 ms and the split is sharp. Between machines on Wi-Fi it is 2 to 4 ms. A pipeline wait lasts hundreds of ms, so the split is sound there (under 1 percent of the window near the split on K2). A TP group exchanges twice per layer and each wait lasts a few ms, so almost all of its wait time is within one bound of the split point: 29 percent of the window on `OVc_pair_tp2_off_r1`, which is nearly all of its wait time. For TP between machines, read the sum of the two waits. Do not read their ratio, and do not read Chen's communication against idle from it. The compute and transfer shares do not depend on the clocks of other ranks.
+- A frame is in flight until the receiver reads it (section 3.1). `net_wait` therefore holds the time on the wire and the time the frame sat in the receiver's socket buffer while the receiver was already waiting, which is none. It does not hold time the frame waited while the receiver computed: that instant is `compute`.
+- With `--async-send`, `compute` is the time of the compute thread (section 3.1). On CUDA the device may still be working after the thread went on. Use the GPU sampler for the device.
+- `idle` includes the coordinator's own Python between steps: sampling, the tokenizer, bookkeeping. It is small.
+- Several ranks on one device share it. The state of the device is the best state of any of its ranks, so a loopback run with three ranks on one GPU shows a high compute share even though each rank waits most of the time.
+
+## 11. Link probe (session 11)
+
+`--link-probe` measures every link of the run before any weight or data frame travels on it. Off by default. It uses the engine's own sockets, so it measures the path the run will use: the same addresses, the same tunnel if there is one, the same socket options.
+
+- Order: the links are up, then the probe, then shipping. One link at a time, so two probes never share the network.
+- Which links: the control link of every rank, and every data link (a group link or a pipeline link), each once (`probe.link_list`). The coordinator probes its own links. For a link between two other ranks it tells the lower rank, over that rank's control link, to probe it and to send back the result.
+- One probe from the active end: one round trip that is not counted (the far end may not be listening yet), then 16 round trips of a 64 byte frame (minimum and median), then the bulk out, then the bulk back.
+- Bulk: `--link-probe-mib` MiB (default 8) in frames of 1 MiB of random bytes. Out is timed from the first frame to the far end's answer. Back is timed from the request to the last frame. Each time includes one small frame trip. MB/s is 10^6 bytes of frame bytes per second.
+- Record: `link_probe` in `record.json`: for every link its two ranks and hosts, the channel, `rtt_min_ns`, `rtt_median_ns`, and `out` and `back` with bytes, seconds and MB/s. Also the total time of the probe. The `config` block holds a summary, and the links table of the run card shows the probe speed next to each link.
+- The frames are a kind of their own (`PROBE`). They are in no data counter. The counters that the frames per step come from are read after the probe.
+
+Limits.
+
+- 8 MiB is short. On a fast link it ends inside the TCP slow start, so the number is a lower bound. On Wi-Fi it is a sample of a few hundred ms and moves from run to run; that is why it is taken on every run and averaged by the report.
+- The round trip of a small frame includes the far end's Python (a `select` and a reply), about 0.1 ms on a Mac.
+- The first link that is probed reads low on a fast link: on the M5 loopback about 300 MB/s against about 1000 on the links after it. The one time cost is about 20 ms, so on Wi-Fi it is a few percent of that one link.
+- The config block gives the slowest and the fastest direction over all probed links. The report keeps, for two ranks that have a data link and a control link, the data link.
+- The probe adds its time to the setup of the run and nothing to the inference window (checked in `experiments/session11_measure/VERIFY.md`).
+- Security: the probe opens nothing. It sends on links that are already open. ADR-009 still defers authentication.
+
+## 12. What a run is: the config block, the workload, warm-up, a cold run (session 11)
+
+**Config block.** Every record has `config` (`runconfig.config_of`): the model (key and sha256), the split kind, the ranks in stage order with host, device, layers and group size, the options (requests in flight, prefill chunk, pairs in a TP group, background sends), the dtypes, the workload, the number of warm-up requests, the cache state, the network label, a summary of the link probe, the git SHA and the coordinator host. Also the share of the heads and of the MLP rows of every rank of a TP group, whether the tree had uncommitted changes, and the hash of the engine code on the hosts (the preflight value). The block is always derived from the other keys of the record, so a record of any session gets the same block.
+
+The split kind is one of five words. They are the words in the title of every figure.
+
+| kind | meaning |
+|---|---|
+| `single` | one rank |
+| `pp` | a pipeline: one rank per stage, one stage after another |
+| `pp_interleaved` | a pipeline in which a device holds stages that are not neighbours (gtx, pc, gtx, pc) |
+| `tp` | one stage, split over a group |
+| `hybrid` | several stages, at least one of them a TP group |
+
+**Workload file.** `--workload FILE` gives the prompts as one JSON file, in place of `--subset`, `--tokens`, `--long` and `--fixed`. The record holds its path and the sha256 of its bytes. `experiments/session11_measure/workload_w1.json` is the set of the l3 runs of session 10 part 3: 8 eval prompts with up to 32 tokens, then 3 long prompts with 96 fixed tokens, and one warm-up prompt. A changed set is a new file with a new hash.
+
+**Warm-up.** `--warmup N` runs N short requests before the counted ones (the warm-up prompt of the workload file, 8 fixed tokens by default). They take the path the counted requests will take. They are recorded and marked (`requests[].warmup`, the `warmup` block, the `warmup` span). They are before the first counter snapshot, so no frame, byte, step or token of them is in `frames`, `throughput`, the timeline summary, the partition, the overlap share or the links table. Two things do see them. `link_counters` and `ranks[].steps` in the record are the totals of the process since it started, so they include the warm-up and the probe; no number of this document is formed from them. And with `--timeline` the request number rides in a header field of the TOKEN and HIDDEN frames, so the counted requests carry numbers that start after the warm-up: the frames have the same count and size, and a header field differs.
+
+**A cold run.** `--cold-cache` gives the rank processes an empty slice cache of this run (`~/.nocturne/cache_cold/<run id>` on each host; ranks on one host share the folder), so every slice is sent. The folder is removed after the run, and the record says per host how many bytes it held and whether it is gone (`cold_cache`). It needs shipped weights and cannot be combined with `--cache-dir`. A warm run is the same command without the flag, after a run that filled the usual cache; its record shows 0 shipped bytes. The config block says `cold`, `warm`, `partly or fully sent` or `not shipped`. `cold` is said only when every rank was sent its whole manifest. A run with the flag that sent less says `cold asked, not all sent`, and is then a config of its own. A folder of the same run id that could not be removed before the run stays in the record under `left_before`.
+
+**Network label.** `--network LABEL` is the operator's word for the network (wifi, wired, loopback). It is a label only. The link probe is the measurement.
+
+Limits.
+
+- Cold means the slice caches of the ranks are empty. The model file on the coordinator host may still be in the operating system's page cache.
+- The coordinator keeps its usual cache folder in a cold run. It holds the hashes of the model file, not slices.
+
+## 13. The run card (session 11)
+
+```bash
+python -m nocturne.engines.torch_tp.card <run_dir> [--out DIR]
+```
+
+One self contained page, `run_card.html`, with the same layout for every run, and its figures as PNG files. A run with `--timeline` gets it at the end. For a run folder of an earlier session give `--out`: a run folder is evidence and is not changed. What such a run did not record says "not recorded".
+
+Layout, top to bottom: the header (model, split in words, ranks in stage order, options, workload, cache, network label, link probe, clock bound per rank, tokens per second, git SHA); the whole run in phases; the prefill of the request with the longest prompt; five decode steps in the middle of the longest request; the partition per device as stacked bars and as a table in ms and percent, with Chen's three groups; the links table; the clocks table.
+
+Chart rules (Chen, 2026-12-01), fixed in `palette.py` and used by the card, the report and the dashboard:
+
+- A color means one state on every device. Compute is blue, transfer is orange, wait with data in flight is light orange with a hatch, wait for a peer is gray with a hatch, idle is light gray.
+- The peer of a wait or of a frame is never a color. It is a thin arrow between the two device rows, or a label.
+- Stacked panels share one time scale.
+- The title names the split in words.
+- Every axis has a title with its unit.
+
+The figures need matplotlib. The engine's Python has none, so `card.build_for_run` hands the work to the repository's `.venv` when it must. `card.collect` gives the same data without matplotlib.
+
+## 14. The report across runs (session 11)
+
+```bash
+python -m nocturne.engines.torch_tp.report --config NAME=RUN_GLOB [--config NAME=RUN_GLOB ...] [--baseline NAME] --out DIR
+```
+
+A config is a name and the run folders its glob matches. The runs of one config must be the same experiment: the same model, workload, split kind, hosts, devices, layers and TP shares in stage order, options, cache state, and dtypes of the activations and of the all-reduce (`runconfig.guard_key`). If they are not, the tool says in what they differ and writes nothing. Runs that did not complete are left out and named. The network label, the engine code and the number of warm-up requests may differ. The page notes per config: network labels that differ, engine code that differs between the runs (engine hash and git SHA), runs from a tree with uncommitted changes, a run with a link whose frames could not be matched, and a run with a rank that has no clock measurement.
+
+Per config it gives n, mean, standard deviation (sample, n minus 1), minimum and maximum of:
+
+- tokens per second of the whole system; ms per decode step, pooled over the prompts; prefill ms per prompt token.
+- Per device and for each of the three windows: utilization, the five states, the three groups. Hidden communication and the share near the split point.
+- Bytes per decode step; bytes per run per link and in total (counted requests).
+- Shipped bytes and ship time, in total and per rank; load time per rank; setup, warm-up, inference and teardown time.
+- Link probe MB/s and round trip per direction; the clock bound of the worst rank.
+
+Files: `report.json` (everything), `report.csv` (one row per config and metric), `compare.html`, `compare_timeline.png`, `compare_states.png`. The page shows, per config, the device rows of its representative run (the one with the median tokens per second) on one shared time scale, the stacked state bars of the means with the three group totals, a table of means with spread, and the full table with the same cells as the csv.
+
+**The change rule**, fixed before any run and printed on the page: a difference between a config and the baseline counts only when their minimum to maximum ranges do not overlap, and only with two or more runs on each side. Otherwise the page says "no clear change" or "not enough runs". Ranges that touch overlap.
+
+Limits.
+
+- The rule is about these runs. With three repeats it is a coarse filter, not a test of significance. It says nothing about cause.
+- The representative run is one run. The bars and the table are the means.
+- A mean of shares over runs with different window lengths weights every run the same.
+
+**Dashboard.** The run page links the run card when the run folder has one, and shows the device states with the same colors. In the runs list, tick two or more runs and press Compare: the server runs the report over them, puts runs of the same experiment in one config, takes the config of the oldest run as the baseline, and writes the page under `experiments/dashboard/compare/<id>/`. Nothing is written into a run folder.
+
+## 15. Reproduce the session 11 measurements
+
+```bash
+python -m nocturne.engines.torch_tp.hybrid_run --placement <placement.yaml> --session-dir experiments/<session> --run-id <id> --timeline --link-probe --warmup 1 --workload experiments/session11_measure/workload_w1.json --network wifi --ship-weights
+```
+
+```bash
+.venv/bin/python -m nocturne.engines.torch_tp.report --config A="experiments/<session>/runs/A_r*" --config B="experiments/<session>/runs/B_r*" --baseline A --out experiments/<session>/reports/A_vs_B
+```
+
+The checks behind these sections are in `experiments/session11_measure/VERIFY.md`.

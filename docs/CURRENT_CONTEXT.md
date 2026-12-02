@@ -2,6 +2,22 @@
 
 Updated: 2026-11-02. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## What changed on 2026-12-02 (session 11, part 1, one measurement for every run)
+
+1. Every run of our torch engine can now give the same files and the same page: phases of the run, per device compute, transfer, two kinds of wait and idle that add up to the window exactly, per link bytes with a probed link speed, the config block, the run card, and a report across repeated runs with a fixed change rule. Flags: `--timeline --link-probe --warmup N --workload FILE --network LABEL --cold-cache`, all off by default. Definitions: `docs/MEASUREMENT.md` sections 9 to 15. Checks: `experiments/session11_measure/VERIFY.md`.
+2. No experiment rows yet. Part 2 (`experiments/session11_measure/02_EXPERIMENTS.md`) runs them on three machines. The chart shown on 2026-12-01 has a correction note at the end of `experiments/RESULTS.md`.
+
+## What changed on 2026-11-28 (dashboard)
+
+1. New: `nocturne/dashboard/`, a local web page on the operator machine. Start it with `.venv/bin/python -m nocturne.dashboard` and open http://127.0.0.1:8095/. Described in `docs/DASHBOARD.md`.
+2. Pages: overview with charts, workers (reachable now and not, with a probe history), connect a device (wraps the join tool), new run (placement, prompts, time estimate, start), runs (every record under `experiments/*/runs`, with machines, prompts and time per rank).
+3. It reads the existing files and calls the existing operator and join tool. No engine file changed. A run with prompts of your own goes through `nocturne/dashboard/launch_run.py`.
+4. Runs started from the page go to `experiments/dashboard/runs/`. One check run exists there: `D_Q8_15b_1rank_20261128-111101` (1.5B Q8_0, one rank on the M5, one prompt, 24 tokens). It is a function check, not an experiment row.
+5. Not done: sign-in and remote access (ADR-009), a run queue, llama.cpp bench records in the run list. The Apply step of the join page ran in preview mode only.
+6. Automatic placement, version 1 (`nocturne/placement/auto.py`, pure, with tests; `check.py` asks the engine planner). On the New run page you choose a local model and the machines; the engine takes one rank when the model fits on this machine, else the fewest machines and the split with the lowest expected time from the recorded runs. Today that means PP. The policy is a proposal for the team: `docs/DASHBOARD.md`, "Automatic placement".
+7. Check run of that path: `D_auto_Qwen2.5-1.5B-Instruct-Q8_0_PP_2m_c4096_20261128-113329`. The M5 budget was set to 1.5 GB on purpose, the engine chose PP over m5 and air, 1.44 GB was shipped to the Air, 16 tokens, frames as predicted. A function check, not an experiment row.
+8. The overview compares one machine with many per model and split. A model key of `peers.yaml` and its file now count as one model in the run index.
+
 ## What changed on 2026-11-28 (session 10, part 3, overlap options of our torch engine)
 
 1. Built and verified, all off by default: `--slots K` (several requests in flight), `--prefill-chunk C`, `--tp-interleave 2`, `--async-send`, and a host in several pipeline stages with a per host sum in the planner. With every option off the engine sends the same frames and bytes as before; that gate held on 1.5B and 7B. Record: `experiments/session10_cuda_pair/VERIFY_overlap.md`. Design: `docs/ENGINE_DESIGN.md` section 11.

@@ -27,12 +27,17 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
   15_join.sh, 15_join.ps1  run on a new machine: check, fix, write a report (docs/JOIN.md)
   16_join_apply.py       operator side: invite | listen | apply a join report to ssh config and peers.yaml
   17_timesync.sh, .ps1   clock offset of this host to one NTP server; --set steps the clock (sudo). docs/MEASUREMENT.md
-nocturne/     Python package (O5): tracker/, worker_agent/, requester/, placement/ (stubs)
+nocturne/     Python package (O5): tracker/, worker_agent/, requester/ (stubs)
+  placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md
   bench/                 experiment matrix runner (cells x decode x network). README.md there; run with .venv (uv, Python 3.12)
+  dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
+  engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
+                         timeline (phases, device states), probe, runconfig, card (run card), report (across runs), palette
 experiments/  RESULTS.md (append-only), R0_PROTOCOL.md, r0/, r3/, inventory/. Raw run folders are evidence; never edit them
 docs/         CURRENT_CONTEXT, GOAL_AND_OBJECTIVES (v4), FLOW, PLATFORM, BACKGROUND_AND_DESIGN, ARCHITECTURE,
               DECISIONS, SETUP_GUIDE, LEARNING_RESOURCES, BACKENDS (background), archive/ (superseded versions)
-              ENGINE_DESIGN (how a run of our torch engine works, step by step), MEASUREMENT (where every number comes from), JOIN
+              ENGINE_DESIGN (how a run of our torch engine works, step by step), MEASUREMENT (where every number comes from), JOIN,
+              DASHBOARD (the operator console)
 docs/he/      Hebrew: MEETING_CHEN_2026-10-11, NEXT_STEPS_2026-10-17, CONNECTIVITY, RUNBOOK_R0, GUIDE_R0_TO_R3,
               STATUS/ONE_PAGER (11.10 snapshots), PARTITIONING_DEEP_DIVE, SHARED_RESEARCH_AND_DECISIONS (private, gitignored)
 third_party/  llama.cpp checkout (gitignored)
@@ -64,6 +69,7 @@ bash scripts/03_start_worker.sh CUDA0         # on the worker machine
 bash scripts/04_run_two_machines.sh <worker-ip> 0,1   # on the requester machine
 bash scripts/05_bench.sh
 bash -n scripts/*.sh                          # syntax check
+.venv/bin/python -m nocturne.dashboard        # operator console on http://127.0.0.1:8095 (docs/DASHBOARD.md)
 ```
 
 ## What to do next (in order)

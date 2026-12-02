@@ -238,6 +238,7 @@ A frame is a 16 byte header (payload length, kind, dtype code, number of dims, t
 | HIDDEN | leader to next stage | the hidden state |
 | HEAD | last stage to coordinator | best value and index, or logits |
 | METRICS, RESET, SHUTDOWN | coordinator, then along the data path | none or JSON |
+| PROBE | both ends of one link, before shipping | the link probe: a request, a 64 byte frame, or 1 MiB of random bytes. Only with `--link-probe` (session 11) |
 
 Session 10 changed three things on the wire, and nothing else:
 
@@ -245,6 +246,8 @@ Session 10 changed three things on the wire, and nothing else:
 2. The CLOCK kind (section 3.9).
 3. In TOKEN and HIDDEN frames the second 32 bit field holds flags in its low byte. In a run with `--timeline` bits 8 to 23 carry the request number, which the recorder reads. Without `--timeline` they are zero, so those frames are byte for byte what they were before session 10. The frame size and every other field are unchanged.
 4. Part 3 (section 11.7): two more flag bits in that low byte (no head for this chunk, first of a pair), the slot in bits 24 to 31 of the same field, and the slot in bits 24 to 31 of the first field of a HEAD frame. All of them are zero when every overlap option is off.
+
+Session 11 added one kind and changed no other frame: PROBE (`docs/MEASUREMENT.md` section 11). It travels on control links and on data links, only with `--link-probe`, after the links are up and before the first WEIGHTS or data frame. It is in no data counter.
 
 CLOCK and WEIGHTS frames travel only on control links, never on a group or pipeline link. A rank of a later stage waits on its upstream link and on its control link at the same time, so the coordinator can reach it for the end clock measurement without using the data path.
 

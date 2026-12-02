@@ -510,3 +510,23 @@ Qwen2.5-32B-Instruct Q8_0 (34.8 GB, sha256 fc5103335689b33d), equal on the three
 | R6_gguf_hybrid_q8_32b_c512_m5raised_r1 | hybrid: TP pair m5 (heads 0-26, MLP rows 0-18176) and air (heads 26-40, rows 18176-27648) for layers 0-53 with the embedding, gtx 53-64 and head | 20480 MB | failed in the long prompt: gtx left the network at 00:06 (ssh "Operation timed out", no ping after), coordinator LinkLost at 00:36 | 8 eval prompts finished with the same token counts as R5b; their text is not in the record (the record keeps prompts only on success) | not recorded (predicted 217) | m5 18.63, air 9.73, gtx 6.53 | not recorded | 9.2 ms, 7.5 ms | about 50 s; M5 swap 8 GB |
 
 R6 is not a result about the hybrid split: the 8 eval prompts ran (22:18 to 22:45) and the long prompt ran 80 minutes before gtx dropped. No retry tonight: gtx stays unreachable.
+
+## Session 11, part 1: correction to the chart shown on 2026-12-01, and the new measurement (2026-12-02)
+
+No experiment row in this part. It builds the measurement that part 2 uses (`docs/MEASUREMENT.md` sections 9 to 15). The loopback runs under `experiments/session11_measure/runs/` are function checks of the new flags on the M5. They are described in `experiments/session11_measure/VERIFY.md` and are not results about a split.
+
+**Correction.** The chart `experiments/session10_cuda_pair/deck_2026-11-30/ov_efficiency.png` was shown to the supervisor on 2026-12-01. No row above is changed; this note says how to read that chart.
+
+- What it was said to show: "the weights are sent again for every prompt" against "the weights are sent once".
+- What it shows: the overlap options of session 10 part 3, off against on. The run ids are in `figs.py` of that folder, lines 46 to 48. One run on each side.
+
+| panel row | options off | options on | what "on" was |
+|---|---|---|---|
+| PP, 4 pipeline processes on one GTX 1070 | `OVc3_gtx_pp4_off_l3_r1`, 12.33 tokens/s | `OVc3_gtx_pp4_s3_async_l3_r1`, 18.61 | 3 requests in flight, background sends |
+| PP, 4 interleaved stages on the pair, Wi-Fi | `OVc_pair_il_off_r1`, 9.78 | `OVc_pair_il_s2_c16_async_r1`, 9.72 | 2 requests in flight, prefill in chunks of 16, background sends |
+| TP of two on the pair, Wi-Fi | `OVc_pair_tp2_off_r1`, 1.84 | `OVc_pair_tp2_pair_async_r1`, 1.91 | 2 requests interleaved in the group, background sends |
+
+- The weights are never sent per prompt. Every run ships them once, before the first request, and a rank that has the slices in its cache receives nothing. Tokens per second is taken over the requests, so shipping time is in neither bar.
+- Shipping differed between the two sides by accident and is not in the chart: `OVc_pair_il_off_r1` and `OVc_pair_tp2_off_r1` hashed and sent slices (32 s and 69 s of shipping), the other four runs found everything cached (under 0.1 s).
+- Each bar is a single run. By the change rule of `docs/MEASUREMENT.md` section 14, a difference needs two or more runs on each side with ranges that do not overlap. The two pair rows differ by under 5 percent in single runs on Wi-Fi: no claim either way. The one card row (12.33 against 18.61) agrees with the repeated rows of session 10 part 3, which stay as recorded.
+- Part 2 (`experiments/session11_measure/02_EXPERIMENTS.md`) measures the two things apart, with repeats: shipping (cold cache against warm cache) and overlap (options off against on).
