@@ -1,0 +1,39 @@
+[run] note: 1 warm-up request(s) for 3 slots: the warm-up will not have 3 requests in flight
+[torch_tp] listening on 192.168.1.242:50070; the port accepts any rank 0, security deferred by ADR-009
+[ship] manifests for 2 ranks, 9.513 GB, 362 slices hashed in 8.4 s
+[probe] 5 links in 5.3 s
+[hybrid] s0/0 loaded 5.751 GB (+ KV 0.252) in 2.1 s on mps
+[hybrid] all 3 ranks ready
+[hybrid] request warmup_1 prompt_n=36 max_tokens=8 slot=0 chunks=3
+Traceback (most recent call last):
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/hybrid.py", line 1395, in generate_many
+    drain(block=True)
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/hybrid.py", line 1347, in drain
+    raise frame
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/hybrid.py", line 972, in _loop
+    frame = link.recv(decode=self.decode)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/transport.py", line 179, in recv
+    head = _recv_exact(self.sock, HEADER.size)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/transport.py", line 148, in _recv_exact
+    _recv_into(sock, memoryview(buf))
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/transport.py", line 142, in _recv_into
+    raise ConnectionError("peer closed the connection")
+ConnectionError: peer closed the connection
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/coordinate.py", line 121, in run_job
+    rec["warmup"] = run_warmup(co, warm, [ids_of(q) for q in warm], ov, phase_span)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/coordinate.py", line 221, in run_warmup
+    res = co.generate_many([{"ids": i, "max_tokens": int(q["n"]), "ignore_eos": True, "rid": q["id"], "first_logits": True}
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/אוניברסיטה/פרוייקט גמר/nocturne/nocturne/engines/torch_tp/hybrid.py", line 1399, in generate_many
+    raise LinkLost(str(e)) from e
+nocturne.engines.torch_tp.engine.LinkLost: peer closed the connection
+
+[hybrid] end clock measurement failed: peer closed the connection
+[run] outcome error: LinkLost: peer closed the connection
