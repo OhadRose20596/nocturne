@@ -141,7 +141,9 @@ The definitions are in `docs/MEASUREMENT.md`. The run page adds only these:
 - Per decode step: pooled over prompts. A prompt of n tokens has n - 1 decode steps.
 - The four parts of a step, per rank: compute (with "other"), copy to host and send, wait for the group (all-reduce), wait for input. They exist only for runs recorded with a timeline.
   Wait for input is mostly the time the other stages compute. It is not network time alone.
-- Device states: `timeline.partition` of the record, the inference window, in ms per device. The run card splits the wait into "wait, peer has not started to send" and wait with data in flight (`docs/MEASUREMENT.md` section 10).
+- Device states: `timeline.partition` of the record, the inference window, in ms per device. The wait is split into "wait, peer has not started to send" and wait with data in flight (`docs/MEASUREMENT.md` section 10).
+  The wait rule of the run card applies here too (`timeline.split_reliable`, 20 percent). When more of the two waits of a device lies within one clock bound of their split point, the chart has one wait segment for that device, named as in the card, and the note gives the share and the bound. Compute and transfer do not depend on it.
+  The page reads the summary stored in the record; the card computes it again from the timeline files. A record from before the share was stored has the time near the split, and the page divides it by the two waits. A record with a wait and neither number gets one wait segment.
 
 ## Files
 

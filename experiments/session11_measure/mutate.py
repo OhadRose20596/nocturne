@@ -390,6 +390,22 @@ MUTATIONS = [
      '    if row.get("split_reliable", timeline.split_reliable(row)):\n        return first, f"wait: ', '    if True:\n        return first, f"wait: ', "venv", [RP]),
     ("1b item 4: the rank rows follow the order of the spans", E + "card.py",
      "    for rank in sorted(by_rank, key=lambda r: (order.index(r) if r in order else len(order), r)):", "    for rank in by_rank:", "venv", [RP]),
+    ("1b dashboard: every wait split is called reliable", "nocturne/dashboard/runs.py",
+     'and timeline.split_reliable({"near_split_share_of_wait": share})', "and True", "venv", [DB]),
+    ("1b dashboard: a wait with no clock bound check keeps its split", "nocturne/dashboard/runs.py",
+     "        ok = (share is not None or not wait) and", "        ok = True and", "venv", [DB]),
+    ("1b dashboard: an older record's near split time is not used", "nocturne/dashboard/runs.py",
+     '        if share is None and wait and w.get("near_split_ns") is not None:', "        if False:", "venv", [DB]),
+    ("1b dashboard: the bound is that of the device's own rank alone", "nocturne/dashboard/runs.py",
+     '"bound_ms": timeline.pair_bound_ns(part, name) / 1e6 if', '"bound_ms": max((part.get("bounds_ns") or {}).get(r) or 0 for r in row["ranks"]) / 1e6 if', "venv", [DB]),
+    ("1b dashboard: the two waits stay beside the one wait", "nocturne/dashboard/runs.py",
+     '        ms = {k: v / 1e6 for k, v in ns.items() if ok or k not in ("net_wait", "peer_wait")}', "        ms = {k: v / 1e6 for k, v in ns.items()}", "venv", [DB]),
+    ("1b dashboard: the one wait is not given to the page", "nocturne/dashboard/runs.py",
+     '"ms": ms if ok else dict(ms, wait=wait / 1e6),', '"ms": ms,', "venv", [DB]),
+    ("1b dashboard: the page draws a state the server did not give as 0", "nocturne/dashboard/static/app.js",
+     "st.key in d.ms ? d.ms[st.key] : null", "d.ms[st.key] || 0", "venv", [DB]),
+    ("1b dashboard: the one wait has another name than in the card", "nocturne/dashboard/static/app.js",
+     'label: "Wait (network or peer, not separable at this clock bound)"', 'label: "Wait"', "venv", [DB]),
 ]
 
 

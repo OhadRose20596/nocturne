@@ -31,8 +31,13 @@ const STATES = [
   { key: "transfer", label: "Transfer (copy, send)", color: "var(--state-transfer)" },
   { key: "net_wait", label: "Wait, data in flight", color: "var(--state-net-wait)" },
   { key: "peer_wait", label: "Wait, peer has not started to send", color: "var(--state-peer-wait)" },
+  { key: "wait", label: "Wait (network or peer, not separable at this clock bound)", color: "var(--state-wait)" },
   { key: "idle", label: "Idle", color: "var(--state-idle)" },
 ];
+// the server gives a device whose wait split cannot be read one "wait" in place of the two; null is "does not apply to this device"
+const stateParts = d => STATES.map(st => st.key in d.ms ? d.ms[st.key] : null);
+const splitWords = d => d.split_reliable !== false ? "kept" : d.near_split_share_of_wait == null ? "not separable (the record has no clock bound check)"
+  : `not separable: ${Math.round(100 * d.near_split_share_of_wait)}% of the two waits is within one clock bound (up to ${d.bound_ms.toFixed(2)} ms) of their split point`;
 const PARTS = [
   { key: "compute", label: "Compute", color: "var(--s1)", get: m => (m.compute || 0) + (m.other || 0) },
   { key: "transfer", label: "Copy to host and send", color: "var(--s2)", get: m => (m.host_copy || 0) + (m.send || 0) },
@@ -604,7 +609,9 @@ async function pageRunDetail(main, session, runId) {
   const timed = r.ranks.filter(k => k.ms && k.ms.total_ms);
   const rankRows = timed.map(k => ({ label: `${k.name} · ${k.host}`, sub: k.device, parts: PARTS.map(p => p.get(k.ms)) }));
   const c = r.correctness;
-  const stateRows = (r.states || []).map(d => ({ label: d.device, sub: `${d.ranks.length} rank${d.ranks.length > 1 ? "s" : ""}`, parts: STATES.map(st => d.ms[st.key] || 0) }));
+  const allParts = (r.states || []).map(stateParts), used = STATES.map((_, i) => i).filter(i => allParts.some(p => p[i] != null));
+  const stateSeries = used.map(i => STATES[i]), merged = (r.states || []).filter(d => d.split_reliable === false);
+  const stateRows = (r.states || []).map((d, j) => ({ label: d.device, sub: `${d.ranks.length} rank${d.ranks.length > 1 ? "s" : ""}`, parts: used.map(i => allParts[j][i]), split: splitWords(d) }));
   main.append(
     head(r.run_id, `${when(r.ts)} · ${shortModel(r.model)} · ${r.mode} · coordinator ${r.coordinator || NA} · ${r.session}`,
       outcomePill(r.outcome), r.has_card ? h("a", { class: "btn", href: file("run_card.html"), target: "_blank", rel: "noopener" }, "Open run card") : null,
@@ -628,10 +635,12 @@ async function pageRunDetail(main, session, runId) {
           { label: "Compute", num: true, get: k => k.ms ? ms(PARTS[0].get(k.ms)) : NA }, { label: "Copy and send", num: true, get: k => k.ms ? ms(PARTS[1].get(k.ms)) : NA },
           { label: "Group wait", num: true, get: k => k.ms ? ms(PARTS[2].get(k.ms)) : NA }, { label: "Input wait", num: true, get: k => k.ms ? ms(PARTS[3].get(k.ms)) : NA }], r.ranks)),
         h("p", { class: "muted small" }, "The last four columns are per decode step and exist only for runs recorded with a timeline. Definitions are in docs/MEASUREMENT.md.")) : null,
-      stateRows.length ? chartCard({ title: "Where the time of each device went", legend: STATES,
-        note: "The inference window of the run, per device. Every instant is in exactly one state, so a row adds up to the window. The colors are the ones of the run card. Definitions: docs/MEASUREMENT.md section 10.",
-        draw: w => stackedRows(w, stateRows, STATES, { fmt: ms, labelW: 130 }),
-        table: { cols: [{ label: "Device", get: x => x.label }, ...STATES.map((p, i) => ({ label: p.label, num: true, get: x => ms(x.parts[i]) }))], rows: stateRows } }) : null,
+      stateRows.length ? chartCard({ title: "Where the time of each device went", legend: stateSeries,
+        note: "The inference window of the run, per device. Every instant is in exactly one state, so a row adds up to the window. The colors are the ones of the run card. Definitions: docs/MEASUREMENT.md section 10."
+          + (merged.length ? " One wait segment: " + merged.map(d => `${d.device}, ${splitWords(d)}`).join("; ") + ". Compute and transfer do not depend on it." : ""),
+        draw: w => stackedRows(w, stateRows, stateSeries, { fmt: ms, labelW: 130 }),
+        table: { cols: [{ label: "Device", get: x => x.label }, ...stateSeries.map((p, i) => ({ label: p.label, num: true, get: x => ms(x.parts[i]) })),
+          { label: "Wait split", get: x => x.split }], rows: stateRows } }) : null,
       chartCard({ title: "Time per decode step, by rank", legend: PARTS,
         note: "Each rank's step, split into what it did. Wait for input is mostly the time the other stages compute, so it is not network time alone.",
         empty: rankRows.length ? null : (r.timeline_error ? "The timeline failed: " + r.timeline_error : "This run was recorded without a timeline."),

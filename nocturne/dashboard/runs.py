@@ -8,6 +8,8 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from ..engines.torch_tp import timeline
+
 ROOT = Path(__file__).resolve().parents[2]
 EXPERIMENTS = ROOT / "experiments"
 PROMPT_SETS = ROOT / "nocturne" / "bench" / "prompts"
@@ -156,13 +158,22 @@ def summarize(rec: dict, session: str = "", prompt_text: dict | None = None, end
 
 
 def device_states(part: dict | None) -> list[dict]:
-    """Per device, the five states of the inference window in ms (timeline.partition, session 11). Empty for older runs."""
+    """Per device, the five states of the inference window in ms (timeline.partition, session 11). Empty for older runs.
+    `split_reliable` false: the two waits cannot be told apart (timeline.split_reliable), so `ms` has one `wait` in their place."""
     out = []
     for name, row in ((part or {}).get("per_device") or {}).items():
         w = row.get("window") or {}
-        if w.get("window_ns"):
-            out.append({"device": name, "ranks": row.get("ranks"), "window_ms": w["window_ns"] / 1e6, "exact": w.get("exact"),
-                        "ms": {k: v / 1e6 for k, v in (w.get("ns") or {}).items()}})
+        if not w.get("window_ns"):
+            continue
+        ns = w.get("ns") or {}
+        wait, share = (ns.get("net_wait") or 0) + (ns.get("peer_wait") or 0), w.get("near_split_share_of_wait")
+        if share is None and wait and w.get("near_split_ns") is not None:       # a record from before the share was stored
+            share = w["near_split_ns"] / wait
+        ok = (share is not None or not wait) and timeline.split_reliable({"near_split_share_of_wait": share})
+        ms = {k: v / 1e6 for k, v in ns.items() if ok or k not in ("net_wait", "peer_wait")}
+        out.append({"device": name, "ranks": row.get("ranks"), "window_ms": w["window_ns"] / 1e6, "exact": w.get("exact"),
+                    "ms": ms if ok else dict(ms, wait=wait / 1e6), "near_split_share_of_wait": share, "split_reliable": ok,
+                    "bound_ms": timeline.pair_bound_ns(part, name) / 1e6 if row.get("ranks") else 0.0})
     return out
 
 

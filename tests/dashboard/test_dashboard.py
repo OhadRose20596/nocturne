@@ -4,6 +4,7 @@ import time
 import types
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -305,9 +306,43 @@ def test_summarize_tells_the_card_and_the_device_states():
     rec["timeline"]["partition"] = part
     s = runs.summarize(rec, files=["record.json", "run_card.html"])
     assert s["has_card"] and s["states"] == [{"device": "m5 mps", "ranks": ["s0/0"], "window_ms": 10.0, "exact": True,
-                                              "ms": {"compute": 6.0, "transfer": 1.0, "net_wait": 0.0, "peer_wait": 2.0, "idle": 1.0}}]
+                                              "ms": {"compute": 6.0, "transfer": 1.0, "idle": 1.0, "wait": 2.0},
+                                              "near_split_share_of_wait": None, "split_reliable": False, "bound_ms": 0.0}]
     old = runs.summarize(record(), files=["record.json"])
     assert not old["has_card"] and old["states"] == []
+
+
+def test_the_device_states_say_when_the_two_waits_are_one():
+    """The wait rule of the card and the report (timeline.split_reliable): over 20 percent of the two waits within one
+    clock bound of their split point, and the page gets one wait. The bound is that of the device's rank plus another."""
+    def part(near_share=None, near_ns=None, net=1_000_000, peer=1_000_000):
+        w = {"window_ns": 10_000_000, "exact": True, "ns": {"compute": 8_000_000 - 0, "transfer": 0, "net_wait": net, "peer_wait": peer, "idle": 2_000_000 - net - peer}}
+        if near_share is not None:
+            w["near_split_share_of_wait"] = near_share
+        if near_ns is not None:
+            w["near_split_ns"] = near_ns
+        return {"bounds_ns": {"s0/0": 0, "s0/1": 300_000, "s0/2": 500_000},
+                "per_device": {"gtx cuda": {"ranks": ["s0/1"], "window": w}}}
+    one = lambda **k: runs.device_states(part(**k))[0]
+    kept, merged = one(near_share=0.20), one(near_share=0.21)
+    assert kept["split_reliable"] is True and merged["split_reliable"] is False
+    assert kept["ms"] == {"compute": 8.0, "transfer": 0.0, "net_wait": 1.0, "peer_wait": 1.0, "idle": 0.0}
+    assert merged["ms"] == {"compute": 8.0, "transfer": 0.0, "wait": 2.0, "idle": 0.0}     # one wait; compute and transfer as they were
+    assert sum(merged["ms"].values()) == merged["window_ms"] == sum(kept["ms"].values())
+    assert one(near_share=0.5)["bound_ms"] == 0.8                      # 300 us of its rank plus 500 us of the worst other rank
+    older = one(near_ns=900_000)                                        # a record from before the share was stored: 0.9 ms of 2 ms
+    assert older["near_split_share_of_wait"] == 0.45 and older["split_reliable"] is False
+    assert one(near_ns=200_000)["split_reliable"] is True              # 10 percent
+    unknown = one()                                                     # a wait and nothing that says how sure its split is
+    assert unknown["near_split_share_of_wait"] is None and unknown["split_reliable"] is False
+    assert one(net=0, peer=0)["split_reliable"] is True                # no wait, nothing to tell apart
+
+
+def test_the_page_names_the_one_wait_as_the_card_does():
+    from nocturne.engines.torch_tp import palette
+    js = (Path(runs.__file__).parent / "static" / "app.js").read_text()
+    assert palette.WAIT_LABEL[1:] in js and "var(--state-wait)" in js and "--state-wait:" in palette.css_vars()
+    assert '{ key: "wait", label:' in js and "st.key in d.ms ? d.ms[st.key] : null" in js
 
 
 def test_compare_groups_the_ticked_runs_and_serves_the_page(tmp_path):
