@@ -22,7 +22,7 @@ Read `docs/PLANNER.md` first. The task text is `01_BUILD_PLANNER.md`. The gate a
 
 1. Group size first, then speed. `n_min` is the smallest number of hosts whose budgets hold the model with one KV slot, counting the requester. Only groups of exactly `n_min` hosts with the requester can be chosen. The requester always holds the first stage. A model that fits on the requester gives one rank.
 2. No gain threshold. More hosts are never chosen for speed. `--allow-extra-hosts` lifts this, is off by default, and the record says when it was used.
-3. Our reading for TP: a layout with a TP group is chosen only when no pipeline fits on the `n_min` hosts. Please say if you read the rule differently.
+3. TP: a layout with a TP group is chosen only when no pipeline fits on the `n_min` hosts. Ohad confirmed this reading on 2026-12-03.
 4. The engine planner (`plan.plan` with K KV slots) is the authority on memory. Every chosen candidate passes it.
 5. The pure files (`nocturne/placement/*.py`) import no torch and do no I/O.
 6. Every new flag is off by default. A run without `--auto` is unchanged and its record has no planner fields. The compute path of the engine is not changed.

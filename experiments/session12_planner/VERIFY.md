@@ -66,6 +66,7 @@ Ohad changed the rule while the work was in progress: group size first, then spe
 - Tests added for the rule: the chosen group has exactly `n_min` hosts and holds the requester even when a larger group is predicted faster; a model that fits on the requester gives one rank even when more hosts are predicted faster. Nine mutations plant faults in the rule and all are caught (section 6).
 
 **One reading of ours.** Line P4 of the work prompt still says a TP group is considered "where it raises `R(K)` by more than the threshold". With the threshold gone we read it as: a layout with a TP group is chosen only when no pipeline (or one rank) fits on the `n_min` hosts. A hybrid that is predicted faster than every pipeline is shown and not chosen, with the note "a pipeline fits on these hosts, so no TP group is needed". With the present model this never matters in practice, because TP is always predicted slower. Ohad should confirm the reading.
+Added later on 2026-12-03: Ohad confirmed it ("Yes, keep it"). The rule stays as coded.
 
 ## 4. Deviations and things found on the way
 
@@ -140,6 +141,7 @@ Not done from its list: the Plan button of the page is not greyed out while a ru
 - The gate: failed, as registered. Nothing was fitted on session 11.
 - No process is left running. The dashboard preview was stopped. No port is open.
 - No torch was installed or upgraded. No old run folder was changed. Nothing binds `0.0.0.0`.
+- Pushed by Ohad from his terminal: `23d95e1..ee973b2` on `origin main`. My own push hung on the macOS keychain.
 - The engine hash changed again with the review fixes. Every host needs `git pull`, and every cached profile is measured again on its next plan.
 
 Commits of this part, oldest first:
@@ -159,6 +161,6 @@ Commits of this part, oldest first:
 
 Open for Ohad:
 
-1. Confirm or correct the reading of the rule for TP (section 3).
+1. The reading of the rule for TP (section 3): confirmed by Ohad on 2026-12-03, after this record was written. Nothing to change.
 2. `git pull` on the Air, gtx and pc before part 2.
 3. Paste the Codex review into `REVIEW_CODEX.md` when it comes.
