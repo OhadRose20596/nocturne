@@ -804,3 +804,64 @@ The rows above are the record at commit `6a11d2b` and are not changed. The revie
 | the planner for the session 11 setup | P3 (10, 12, 6 layers), 17.75 tokens per second predicted | the same choice, 17.68 predicted |
 
 Files: `experiments/session12_planner/backtest_gate_review_table.md`, `backtest_review_table.md`, `plan_s11_k3/`.
+
+## Session 12, part 2: the planner on three machines (2026-12-03, evening)
+
+Work prompt: `experiments/session12_planner/02_VALIDATE.md`. Records: `experiments/session12_planner/PHASE_A.md`, `PHASE_B.md`, `PREDICTIONS.md` (gate and predictions registered at commit `3903aeb`, before round 1).
+Hosts: M5 24 GB (MPS; operator, coordinator, requester), MacBook Air M3 16 GB (MPS), gtx (GTX 1070 8 GB, CUDA, WSL2). Home Wi-Fi, VPN off for the runs. Our torch engine, engine hash `9818fb551d0633ca` on the three hosts (engine files of commit `4bd2178`).
+Models: Qwen2.5-7B-Instruct bf16, Qwen2.5-32B-Instruct Q4_K_M. Flags: `--timeline --link-probe --warmup 1 --network wifi`. Workload W1 (11 requests, 320 tokens) for 7B, `workload_x32.json` (2 prompts, 16 tokens) for 32B.
+Run folders: `experiments/session12_planner/runs/`. Rates are system tokens per second of the whole workload, prefill included.
+
+### Phase A: profiles, links, the idle link test, calibration
+
+| what | host or link | value |
+|---|---|---|
+| compute profile, 7B bf16 shape, decode ms per layer, three profiles | m5, air, gtx | 4.34, 3.99, 4.17 / 5.37, 5.33, 5.11 / 2.92, 2.97, 2.88 |
+| compute profile, 32B Q4_K_M shape, first kind of layer, ms per layer | m5, air, gtx | 295.8, 299.9, 303.6 / 424.1, 423.9, 424.0 / 117.0, 139.1, 104.8 (gtx spreads 29 percent, median used) |
+| link profile, median of three, port 50078 (round trip ms, MB/s) | m5 to gtx, gtx to m5, m5 to air, air to m5, gtx to air, air to gtx | 6.0, 12.8 / 6.0, 14.7 / 10.0, 9.6 / 10.0, 6.1 / 6.2, 17.0 / 6.2, 6.3 |
+| idle link test, 390 s idle (`idle_pair.sh`) | m5 with air, m5 with gtx | with keepalive all eight cases live. Without it one of four died: the link gtx opens to the M5 |
+| cold run `A4_cold_c1`, the planner's choice for 7B at K = 3 | m5 0-10 / air 10-18 / gtx 18-28 | shipping 405 s, then computed, check passed, 10.15 tokens per second on its short workload |
+
+Calibration runs (7B bf16, options off, four prompts of W1, one run each; the only runs the part 2 fit reads besides session 10 part 3):
+
+| run | split | tokens per s | ms per decode step |
+|---|---|---|---|
+| `CAL_p3_off` | PP, m5 0-10 / gtx 10-22 / air 22-28 | 6.14 | 155.3 |
+| `CAL_p6_off` | the same layers as six interleaved stages | 5.14 | 185.3 |
+| `CAL_h2_off` | m5 stage, then TP(air + gtx) | 1.94 | 477.3 |
+| `CAL_t3_off` | TP of three hosts | 0.765 | 1174.8 |
+| `CAL_t3_s2` | the same, two slots, no pairs | 0.783 | 1119.0 |
+| `CAL_t3_pair` | the same, two slots, `--tp-interleave 2` | 0.811 | 1236.1 |
+
+### Phase B: the planner's layouts, three runs each
+
+| config | split | K | predicted | measured mean (min to max) | error % |
+|---|---|---|---|---|---|
+| `C1_r1_k1`, the choice (budgets m5 7.0, gtx 6.5, air 6.0 GB) | PP, m5 0-11 / gtx 11-24 / air 24-28 | 1 | 5.91 | 5.73 (5.12 to 6.20) | +3 |
+| `C1_r2_k1` | PP, m5 0-11 / air 11-18 / gtx 18-28 | 1 | 5.79 | 5.82 (5.45 to 6.13) | -1 |
+| `C1_r3_k1` | hybrid, m5 0-11 / TP(air 10h + gtx 18h) 11-28 | 1 | 1.80 | 2.43 (2.39 to 2.46) | -26 |
+| `C1_p3_k1`, the hand placement of session 11 | PP, m5 0-10 / gtx 10-22 / air 22-28 | 1 | none | 5.59 (5.39 to 5.88) | |
+| `C1_r1_k3`, the choice | PP, m5 0-10 / air 10-18 / gtx 18-28 | 3 | 15.87 | 17.52 (15.18 to 18.75) | -9 |
+| `C1_r2_k3`, the layers of the hand placement | PP, m5 0-10 / gtx 10-22 / air 22-28 | 3 | 15.78 | 14.42 (12.48 to 17.78) | +9 |
+| `C1_r3_k3` | hybrid, TP(m5 12h + gtx 16h) 0-19 / air 19-28 | 3 | 2.11 | 2.79 (2.65 to 2.90) | -24 |
+| `C2_a_k1`, the choice (budgets m5 11.0, gtx 6.5, air 6.0 GB) | PP, m5 0-18 / gtx 18-28 | 1 | 6.58 | 7.42 (7.36 to 7.46) | -11 |
+| `C2_a_k3`, the choice | PP, m5 0-18 / gtx 18-28 | 3 | 10.00 | 12.94 (12.80 to 13.06) | -23 |
+| `C3_a_k2`, the choice (budgets m5 7.0, gtx 4.0, air 6.0 GB; K asked 3, used 2) | hybrid, TP(m5 18h + gtx 10h) 0-19 / air 19-28 | 2 | 1.93 | 2.20 (2.01 to 2.38) | -12 |
+| `C3_pp_k3`, comparison, needs 11.0 GB on the M5 | PP, m5 0-19 / air 19-28 | 3 | 9.41 | 12.37 (12.12 to 12.62) | -24 |
+| `C4_a_k1`, the choice for 32B Q4_K_M, default budgets, one run | PP, m5 0-46 / gtx 46-64 | 1 | 0.065 | 0.060 | +8 |
+
+32B run `C4_a_k1_r1`: shipping 6.03 GB to gtx took 342 s. Decode step 16.58 s (predicted 15.38 s). Compute per step: M5 14.25 s for 46 layers (planned 12.98 s), gtx 2.29 s for 18 layers (planned 2.40 s).
+
+What this says.
+
+- The registered gate failed on B1 and passed on B2. B1 fails only for C2 at K = 3: the rule "smallest group first" chooses two hosts (12.94) where three hosts give 17.52, a clear change. The planner predicted this itself. At K = 1 the two hosts are clearly faster (7.42 against 5.59 to 5.82).
+- The planner's choice for the session 11 setup reaches the hand placement at K = 1 and K = 3. No clear change in either direction.
+- Median error of the predicted rate: 11.3 percent over 11 configs. Three stage pipelines are within 9 percent. Two stage pipelines at K = 3 and hybrids are predicted 12 to 26 percent too slow.
+- A TP stage is chosen only when memory forces it, with a group of two. It costs a factor of 5.6 against the pipeline that the memory limit forbids (2.20 against 12.37).
+
+Not measured.
+
+- The pc. It was not at home. No profile and no run of it.
+- Repeats of the 32B run, and any 32B run with K above 1.
+- A run made to test the idle gap reading of finding B-1 (`PHASE_B.md` section 3).
+- The planner with its own link probe on these hosts. The probe port is outside the gtx firewall rule, so the links were measured separately and passed as a file.

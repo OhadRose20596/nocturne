@@ -141,6 +141,24 @@ What the fit says and does not say.
 - The per host overhead `o_h` of the work prompt is not fitted. Too few runs per host exist, and the Air is in none. The profile measures `step_ms` on the host instead.
 - The rate of the Wi-Fi link was not measured in session 10. The fit assumes 30 MB/s. A frame is 3 to 7 kB, so this hardly matters.
 
+### The fit of part 2 (2026-12-03, evening)
+
+Code: `experiments/session12_planner/calibrate2.py`. Output: `nocturne/placement/fit.json` (the file the planner reads) and `experiments/session12_planner/calibration_part2.json`. The part 1 values stay in `calibration.json`.
+
+It reads session 10 part 3 and six calibration runs on the M5, the Air and gtx over Wi-Fi (`experiments/session12_planner/PHASE_A.md`, A5). It reads nothing of session 11 and nothing of phase B.
+
+| constant | part 1 | part 2 |
+|---|---|---|
+| `alpha` | 0.667 | 0.804 |
+| `delta_ms` | 0.532 | 0.450 |
+| `hop_rtt` | 0.648 | 0.603 |
+| `hop_fixed_ms` | 0.144 | 0.214 |
+| `pair_step` | 1.61 | 2.10 |
+| `tp_fixed_ms` | 3.46 (two ranks of one run) | 3.87 (seven ranks of three runs, 2.2 to 6.2) |
+
+- `pair_step` of part 1 was a fault. The simulation uses it as the time of a pair step over a single step. Part 1 fitted the ratio of the times per token, which is half of that. Part 2 has one matched pair of runs.
+- A factor per host on the compute profile was added in phase A: m5 1.293, air 1.241, gtx 1.076 (`phase_a_scale.py`). It is in a profile file, not in the planner code. Phase B showed that it is not a constant of the host (section 11).
+
 ## 7. The backtest in short
 
 The gate was written to `experiments/session12_planner/PREDICTIONS.md` before the first prediction: the rank order of the 16 session 11 configs is right for every pair whose measured ranges do not overlap, and the median absolute error of the rate is under 25 percent.
@@ -181,10 +199,10 @@ After the Codex review the simulation changed (section 4) and the first logits w
 - **A link listener started over ssh can outlive a failed probe** until its own time limit of 60 s. The operator stops the ssh client, not the remote process.
 - **A workload is checked against `prefill_max` and the context only when its token counts are exact** (the tokenizer, or a token file). Estimated counts are too rough to refuse a workload on.
 - **`--tp-interleave 2` with `--auto`.** The memory check counts the work space of a pair. The rate is planned without pairs, so the prediction of such a run is the prediction of the same layout without them.
-- **Data behind the constants.** One Wi-Fi TP run of two ranks. No group of three over a real link. One interleaved run (four stages on gtx and pc). `pair_step` mixes paired and single steps (section 6).
+- **Data behind the constants.** Part 1: one Wi-Fi TP run of two ranks, no group of three over a real link, one interleaved run. Part 2 added one group of three, one group of two, a three stage and a six stage pipeline and one matched pair, one run each (section 6).
 - **No fixed time per stage beyond `step_ms`.** The hand timing has none. A measured profile has `step_ms`, and whether it covers the 5 ms per extra stage seen in session 11 is not tested.
-- **Profiles of the Air and gtx do not exist yet.** Both were off on 2026-12-03. The backtest and the planner's table for the session 11 setup use the session 11 hand timing for all three hosts.
-- **Profile repeatability is not established.** Two profiles of the 1.5B shape on the M5, 20 minutes apart, gave 1.02 and 0.87 ms per layer. The M5 had other apps open.
+- **Profiles of the Air and gtx exist since part 2** (`experiments/session12_planner/phase_a/`). The part 1 backtest and its table for the session 11 setup used the session 11 hand timing for all three hosts.
+- **Profile repeatability.** Two profiles of the 1.5B shape on the M5, 20 minutes apart, gave 1.02 and 0.87 ms per layer with other apps open. In part 2 three profiles per host of the 7B shape spread 8.4 percent (M5), 4.9 (Air) and 3.0 (gtx). The 32B Q4_K_M shape on gtx spread 29 percent.
 - **The profile uses random weights.** The time of a layer does not depend on the values for bf16. For quantized blocks the bytes are random with small finite scales. This was run on CPU in the tests and not yet compared with a real quantized run.
 - **Options not modeled.** `--prefill-chunk` and `--async-send` have no term. A config with them is predicted as without.
 - **Hosts that cannot hold one layer are dropped** before the search. A host that could only hold the embedding or the head is not considered.
@@ -192,6 +210,11 @@ After the Codex review the simulation changed (section 4) and the first logits w
 - **Memory is planned bytes.** The engine planner accepts a plan by bytes. A host can still run out of memory, as the Air did on 32B.
 - **The link profile is one probe before the run.** A link that changes during the run is not seen.
 - **The output head stays on the last stage.** The planner does not move it to the requester.
+
+- **The profile runs steps back to back.** A host that waits long between its steps computes a step slower than its profile: up to 30 percent on the Air, 10 to 16 percent on the M5, 10 percent on gtx, with one request in flight. With three in flight it is within 9 percent (section 11).
+- **One `alpha` for every group size.** An all-reduce of three hosts waits about twice as long as one of two. A group of three is predicted about 29 percent too fast.
+- **One `tp_fixed_ms` for every host.** gtx needs less than the median, so a TP rank on gtx is planned at 171 to 186 ms per step and computes 106 to 109.
+- **The link probe uses port 50068.** A host that allows only the ports of the run (gtx: 50070 to 50079) refuses it, and `--auto` then needs `--links FILE`.
 
 ## 9. How to run it
 
@@ -234,3 +257,13 @@ tests/bench/test_session12_planner.py     engine side tests, need the engine Pyt
 ```
 
 The pure files import no torch and do no I/O. `plan.py` of the engine imports torch, so the memory check runs in the engine Python.
+
+## 11. Part 2: the planner on three machines
+
+Record: `experiments/session12_planner/PHASE_A.md`, `PHASE_B.md`, `PREDICTIONS.md`, `FOR_CHEN.md`. 33 runs of the 7B model and one of 32B Q4_K_M on the M5, the Air and gtx over Wi-Fi, 2026-12-03. The gate and the predictions were registered before the first run.
+
+- **The gate.** B1 (the choice is at least as fast as every other layout run in its case) holds in four of five cases. It fails where the rule and the speed disagree: with room for 18 layers on the M5 the planner takes two hosts at K = 3 (12.9 tokens per second) and three hosts give 17.5. At K = 1 the two hosts win (7.4 against 5.6 to 5.8). B2 (median error under 20 percent) holds: 11.3 percent over 11 configs.
+- **Errors by family.** Pipelines of three stages: within 9 percent. Pipelines of two stages: 11 percent too slow at K = 1, 23 to 24 at K = 3. Hybrids: 12 to 26 percent too slow. 32B: 8 percent too fast.
+- **The factor per host.** With the profile as measured, without the factor, the median error over the same configs is 9.0 percent: the two stage pipelines are then within 2 percent and the three stage ones 7 to 30 percent too fast. The missing term is the cost of the idle gap between the steps of a host. It is not built.
+- **TP.** Chosen only in the case where no pipeline fits, as a group of two. Measured 2.2 tokens per second against 12.4 for the pipeline that the memory limit forbids.
+- **32B.** Step 16.58 s measured, 15.38 s predicted. The profile times the quantized block and is within 10 percent of the measured compute per host.

@@ -2,6 +2,14 @@
 
 Updated: 2026-12-03. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## What changed on 2026-12-03, evening (session 12, part 2, the planner on three machines)
+
+1. 33 runs of the 7B model and one of 32B Q4_K_M on the M5, the Air and gtx, with every prediction registered first. The planner's choice reaches the hand placement of session 11 (17.5 against 14.4 tokens per second at K = 3, no clear change). Median error of the predicted rate: 11.3 percent. Records: `experiments/session12_planner/PHASE_A.md`, `PHASE_B.md`, `FOR_CHEN.md`; `experiments/RESULTS.md`, section "Session 12, part 2".
+2. The registered gate failed in one place, as expected: with room on the M5 the rule "smallest group first" takes two hosts, and at K = 3 three hosts are 35 percent faster. At K = 1 the two hosts are faster. Whether the rule should depend on K is Ohad's decision.
+3. Open, each needs a decision before code (`PHASE_B.md` section 4): the planner's link probe port (50068) is outside the gtx firewall rule, so `--auto` needs `--links FILE` there; a cost term for the idle gap between a host's steps in place of the factor per host; `tp_fixed_ms` per host; a second alpha for TP groups of three.
+4. `nocturne/placement/fit.json` now holds the part 2 fit (session 10 part 3 plus six calibration runs). The idle link keepalive was tested with 390 s of idle time and holds; a cold 7B run shipped for 405 s and then computed.
+5. The pc over the internet: ssh only, through a port forward to the Air and a reverse tunnel. A rank behind another router needs an engine change (a reach address apart from the bind address) or an overlay network. Not done. Security of the forward is deferred by ADR-009, not forgotten; remove the forward after use.
+
 ## What changed on 2026-12-03 (session 12, part 1, the partition planner)
 
 1. The planner exists: `plan --auto` and `hybrid_run --auto` profile the hosts and links, build every layout, check memory with the engine planner and choose by the rule "smallest group that holds the model, with the requester, then the highest predicted rate" (`docs/PLANNER.md`). For the session 11 setup it chooses the hand made P3 (10, 12, 6 layers).

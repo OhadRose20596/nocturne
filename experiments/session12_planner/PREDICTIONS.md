@@ -127,3 +127,33 @@ Added before any phase B run. Everything above is unchanged. Work prompt: `02_VA
 - B1 on C2: I expect it to fail at K = 3. The rule puts the size of the group before speed, and the planner itself predicts the three host pipeline at 15.9 tokens per second against 10.0 for its choice of two hosts. At K = 1 it predicts the two host choice faster (6.58 against 5.91). The run measures what the rule costs.
 - B1 on C3: holds by construction if no other layout that fits is run. The pipeline without gtx is predicted 4.9 times as fast as the hybrid.
 - B2: I expect it to hold. The pipelines were within 1 to 14 percent in the check against session 11 with these inputs. The hybrids are the risk: 14 percent too slow in that check. C4 has profiles that spread 29 percent on gtx.
+
+## Part 2, phase B: outcome (2026-12-03, night)
+
+Added after the runs. The registration above is unchanged. Full record: `PHASE_B.md`. Numbers: `phase_b/RESULT.md`, `phase_b/result.json`.
+
+33 runs of the 7B model in three rounds and one run of the 32B model. All 33 passed their checks. The 32B check has no evaluation prompt to count, and its two long prompts are identical to the session 11 reference.
+
+| gate | outcome |
+|---|---|
+| B1, C1 at K = 1 | holds. Choice 5.73 (5.12 to 6.20). Others: 5.82, 5.59, 2.43. None clearly faster |
+| B1, C1 at K = 3 | holds. Choice 17.52 (15.18 to 18.75). Others: 14.42 (12.48 to 17.78), 2.79 |
+| B1, C2 at K = 1 | holds. Choice 7.42 (7.36 to 7.46). The three host pipelines reach 5.59 to 5.82 |
+| B1, C2 at K = 3 | **fails**. Choice 12.94 (12.80 to 13.06). The three host pipeline `C1_r1_k3` is clearly faster: 17.52 (15.18 to 18.75) |
+| B1, C3 | holds. Choice 2.20 (2.01 to 2.38). No other layout fits |
+| B2 | holds. Median absolute error 11.3 percent over 11 configs, limit 20 |
+
+**The gate as registered failed on B1**, for C2 at K = 3, and passed on B2.
+
+Against what I expected:
+
+- B1 on C1: as expected, no clear change between the two pipeline orders.
+- B1 on C2: as expected. It fails at K = 3 and holds at K = 1. The planner predicted 15.9 against 10.0. Measured 17.5 against 12.9.
+- B1 on C3: as expected. The pipeline without gtx is 5.6 times as fast as the hybrid (predicted 4.9).
+- B2: holds, as expected. The hybrids are predicted too slow by 12 to 26 percent, more than the 14 percent of the check against session 11. Not expected: the two stage pipelines at K = 3 are predicted 23 to 24 percent too slow.
+
+Error per config, predicted over measured: `C1_r1_k1` +3, `C1_r2_k1` -1, `C1_r3_k1` -26, `C1_r1_k3` -9, `C1_r2_k3` +9, `C1_r3_k3` -24, `C2_a_k1` -11, `C2_a_k3` -23, `C3_a_k2` -12, `C3_pp_k3` -24, `C4_a_k1` +8.
+
+The column that was registered as not gated (the profile as measured, without the factor per host) has a median error of 9.0 percent over the same 11 configs. The factor that phase A added helped the three stage pipelines and hurt the two stage ones. `PHASE_B.md`, finding B-1.
+
+Nothing was fitted on a phase B run. `nocturne/placement/fit.json` is the file of commit `3903aeb`.
