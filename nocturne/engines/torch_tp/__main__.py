@@ -6,6 +6,7 @@ compare: greedy output against transformers generate (stage 1 and 2 of the B1t p
   python -m nocturne.engines.torch_tp.microbench listen|run ...   (transport exchange benchmark, no model)
 Session 6, hybrid placement (stages of TP groups; README "Placement file"):
   python -m nocturne.engines.torch_tp plan --placement <yaml> [--force]          planner table and frame formula
+  python -m nocturne.engines.torch_tp plan --auto --hosts m5,air,gtx --model <key> --k 3 [--out DIR]   the partition planner (docs/PLANNER.md)
   python -m nocturne.engines.torch_tp launch --placement <yaml> --port 8092       start every rank, serve HTTP
   python -m nocturne.engines.torch_tp rank --listen <addr[,addr]> --port N [--model <dir>] --device mps   (started by the operator)
   python -m nocturne.engines.torch_tp.coordinate --job <job.json>   (the coordinator of a recorded run, started by hybrid_run)"""
@@ -40,8 +41,14 @@ def main(argv=None):
     r.add_argument("--run-dir", default=None, help="where this rank writes its timeline files")
     r.add_argument("--cache-dir", default=None, help="slice cache for shipped weights (default ~/.nocturne/cache)")
     pl = sub.add_parser("plan")
-    pl.add_argument("--placement", required=True); pl.add_argument("--peers", default="~/.nocturne/peers.yaml")
+    pl.add_argument("--placement", default=None); pl.add_argument("--peers", default="~/.nocturne/peers.yaml")
     pl.add_argument("--force", action="store_true", help="print the plan even when a rank is over its budget")
+    pl.add_argument("--auto", action="store_true", help="the partition planner (docs/PLANNER.md): profile the hosts, build the "
+                    "candidate table and choose a placement; needs --hosts and --model")
+    pl.add_argument("--out", default=None, help="--auto: where plan_table.json, .csv, .md and placement_auto.yaml go (default: here)")
+    pl.add_argument("--workload", default=None, help="--auto: the workload file the rate is predicted for")
+    from .autoplan import add_arguments
+    add_arguments(pl)
     la = sub.add_parser("launch")
     la.add_argument("--placement", required=True); la.add_argument("--peers", default="~/.nocturne/peers.yaml")
     la.add_argument("--port", type=int, default=8092); la.add_argument("--log-dir")
@@ -55,7 +62,12 @@ def main(argv=None):
         return rank_main(a.listen.split(","), a.port, os.path.expanduser(a.model) if a.model else None, a.device,
                          run_dir=os.path.expanduser(a.run_dir) if a.run_dir else None,
                          cache_dir=os.path.expanduser(a.cache_dir) if a.cache_dir else None)
+    if a.cmd == "plan" and a.auto:
+        from .autoplan import plan_main
+        return plan_main(a)
     if a.cmd == "plan":
+        if not a.placement:
+            ap.error("plan needs --placement, or --auto with --hosts and --model")
         import os
         from .config import load_config
         from .launch import load_peers, model_dir_of

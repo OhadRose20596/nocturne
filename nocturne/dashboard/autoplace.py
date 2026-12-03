@@ -12,15 +12,13 @@ from pathlib import Path
 import yaml
 
 from ..placement.auto import NAMES, Candidate, choose
+from ..placement.budget import CUDA_SHARE, DEVICE, MPS_MARGIN_GB, machine_budget  # noqa: F401
 from ..placement.check import MARK
 from .jobs import ROOT, JobError, operator_python
 from .peers import PEERS_PATH, load_peers
 from .runs import model_name
 
 MODELS = Path.home() / "models"
-DEVICE = {"metal": "mps", "mps": "mps", "cuda": "cuda", "cpu": "cpu"}
-MPS_MARGIN_GB = 1.5          # MPS held 1.3 to 1.5 GB above the plan in the 32B runs (engine GGUF part 2)
-CUDA_SHARE = 0.9             # 7.2 GB of an 8 GB card, as in the three machine placements
 CONTEXTS = (512, 2048, 4096)
 SPLITS = ("auto", "single", "PP", "hybrid", "TP")
 _cache: dict[str, dict] = {}
@@ -36,18 +34,6 @@ def local_models(root: Path = MODELS) -> list[dict]:
         if size:
             out.append({"path": "~/" + str(d.parent.relative_to(Path.home())), "name": d.parent.name, "kind": "safetensors", "bytes": size})
     return out
-
-
-def machine_budget(peer: dict) -> tuple[float, str]:
-    """(GB a rank may plan on this machine, where the number comes from). The memory policy of the automatic placement."""
-    mem = float(peer.get("mem_gb") or 0)
-    if DEVICE.get(str(peer.get("backend")), "cpu") == "mps":
-        ws = float(peer.get("metal_working_set_gb") or 0.75 * mem)
-        src = "Metal working set" if peer.get("metal_working_set_gb") else "75% of memory"
-        return max(round(ws - MPS_MARGIN_GB, 1), 0.0), f"{ws:.1f} GB {src}, minus {MPS_MARGIN_GB} GB that MPS holds above the plan"
-    if peer.get("backend") == "cuda":
-        return round(CUDA_SHARE * mem, 1), f"{int(CUDA_SHARE * 100)}% of the {mem:.0f} GB card"
-    return round(0.5 * mem, 1), "half of the memory (CPU)"
 
 
 def machines(peers_path: str = PEERS_PATH, latest: dict | None = None) -> list[dict]:

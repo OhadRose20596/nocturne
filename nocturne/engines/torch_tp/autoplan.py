@@ -1,0 +1,369 @@
+"""The partition planner for our engine (session 12): profiles, the search, the engine planner's check, the table.
+Usage: python -m nocturne.engines.torch_tp plan --auto --hosts m5,air,gtx --model <key or path> --k 3 [--out DIR]
+         [--requester m5] [--budget m5=7.0,gtx=6.5] [--k-max 4] [--workload FILE] [--workload-tokens FILE]
+         [--allow-extra-hosts] [--reprofile] [--profiles FILE] [--links FILE] [--max-seq-len 4096]
+The pure parts are nocturne/placement/cost.py, sim.py and search.py (docs/PLANNER.md). This file does the I/O around
+them: the model numbers, the compute profile of every host (profile.py, cached), the link profile (linkprofile.py,
+measured every time), the fitted constants (nocturne/placement/fit.json), the engine planner as the memory check
+(plan.plan with kv_slots = K), and the files plan_table.json, plan_table.csv, plan_table.md and the chosen placement.
+--profiles and --links take a file in place of a measurement (hosts that are off, a backtest on recorded timing)."""
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+from ...placement import table
+from ...placement.budget import device_of, machine_budget
+from ...placement.cost import Constants, HostProfile, Link, Shape, World
+from ...placement.search import GB, Host, ModelBytes, Options, Result, search
+from . import profile as prof
+from .plan import (MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
+                   placement_from_dict, plan, workspace_bytes)
+
+ROOT = Path(__file__).resolve().parents[3]
+FIT = ROOT / "nocturne" / "placement" / "fit.json"
+DEFAULT_WORKLOAD = ROOT / "experiments" / "session11_measure" / "workload_w1.json"
+DIMS_MARK = "DIMS_JSON "
+CHAT_TOKENS = 30            # tokens the chat template adds to a prompt, when no tokenizer is at hand
+EVAL_TOKENS = 4             # tokens of a short answer that ends at EOS, when no tokenizer is at hand
+
+
+# ---- the model ---------------------------------------------------------------------------------------------------------
+def dims_of(model_path: str) -> Dims:
+    from .config import load_config
+    from .gguf_source import weight_meta
+    path = os.path.expanduser(model_path)
+    return Dims.of(load_config(path), weight_meta(path))
+
+
+def dims_to_json(d: Dims) -> dict:
+    return dataclasses.asdict(d)
+
+
+def dims_from_json(j: dict) -> Dims:
+    q = j.get("quant")
+    quant = QuantInfo(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in q.items()}) if q else None
+    return Dims(**{**j, "quant": quant})
+
+
+def remote_dims(peer: dict, model_path: str, timeout: float = 120.0) -> Dims:
+    """The model numbers from the host that holds the file (the requester, when it is not this machine)."""
+    from .hybrid_run import sh
+    from .operate import shell_path
+    r = sh(peer, f"{shell_path(peer.get('python') or 'python3')} -m nocturne.engines.torch_tp.autoplan dims --model {shell_path(model_path)}", timeout)
+    for line in r.stdout.splitlines():
+        if line.startswith(DIMS_MARK):
+            return dims_from_json(json.loads(line[len(DIMS_MARK):]))
+    raise RuntimeError(f"{peer.get('name')} could not read {model_path}: {(r.stderr or r.stdout).strip()[-300:]}")
+
+
+def model_bytes(model: str, d: Dims, opt: Options) -> ModelBytes:
+    """The bytes of the model as the engine planner counts them, per layer (a GGUF file may mix quant types)."""
+    layer = []
+    hu = 1
+    for i in range(d.n_layers):
+        u = d.units(i, i + 1)
+        layer.append(d.n_heads * u.q_head + d.n_kv_heads * u.kv_head + d.intermediate * u.mlp_row + u.norms)
+        hu = max(hu, u.o_block // math.gcd(u.o_block, d.head_dim))
+    u = d.units(0, d.n_layers)
+    ws = workspace_bytes(d, 1, d.n_heads, d.n_kv_heads, d.intermediate, 0, False, opt.prefill_max, opt.max_seq_len)
+    ws_head = workspace_bytes(d, 1, d.n_heads, d.n_kv_heads, d.intermediate, d.vocab, True, opt.prefill_max, opt.max_seq_len)
+    return ModelBytes(model=model, layer_bytes=tuple(layer), kv_layer_bytes=d.n_kv_heads * d.kv_cache_per_head(opt.max_seq_len),
+                      embed_bytes=d.vocab * u.embed_row, head_bytes=d.vocab * u.head_row, workspace_bytes=ws,
+                      head_extra_bytes=ws_head - ws + 2 * d.hidden, tied=d.tied, n_heads=d.n_heads, n_kv_heads=d.n_kv_heads,
+                      head_unit=hu, process_bytes=dict(PROCESS_OVERHEAD), mps_floor=MPS_HEAP)
+
+
+def verifier(d: Dims):
+    """verify(stages, placement, k) for search(): the engine planner with K KV slots has the last word on memory."""
+    def verify(stages, placement, k):
+        try:
+            p = placement_from_dict(placement)
+            specs = plan(d, p, kv_slots=k)
+        except PlanError as e:
+            return {"ok": False, "error": str(e)}
+        tot = host_totals(specs, p.host_budget_gb)
+        return {"ok": True, "hosts": {h: {"total": t["total"], "budget": t["budget"]} for h, t in tot.items()},
+                "frames_per_step": frames_per_step(specs)["total"], "bytes_per_step": bytes_per_step(specs, d.hidden)}
+    return verify
+
+
+# ---- constants, profiles, links ----------------------------------------------------------------------------------------
+def load_constants(path: Path = FIT) -> tuple:
+    """(Constants, where they come from). Without the fit file: the defaults of cost.py, said so."""
+    if not Path(path).exists():
+        return Constants(), {"source": "defaults of cost.py (no fit file)"}
+    j = json.loads(Path(path).read_text())
+    return Constants(**j["constants"]), {"source": j.get("source"), "date": j.get("date"), "file": str(Path(path).relative_to(ROOT))
+                                         if Path(path).is_relative_to(ROOT) else str(path), "constants": j["constants"]}
+
+
+def host_profile(name: str, p: dict, n_layers: int) -> HostProfile:
+    """A profile.py result, or a hand entry {"decode_ms": per layer, "prefill_ms": per layer and token, ...}."""
+    if "kinds" in p:
+        dec, pre = prof.per_layer(p, "decode_ms", n_layers), prof.per_layer(p, "prefill_ms", n_layers)
+    else:
+        dec, pre = float(p["decode_ms"]), float(p.get("prefill_ms") or 0.0)
+    return HostProfile(name, dec, pre, float(p.get("head_ms") or 0.0), float(p.get("embed_ms") or 0.0),
+                       float(p.get("step_ms") or 0.0), float(p.get("contention") or 1.0))
+
+
+def links_of(j: dict) -> dict:
+    """{"a -> b": {"rtt_ms", "mb_per_s"}} -> {(a, b): Link}."""
+    out = {}
+    for key, v in j.items():
+        a, b = (x.strip() for x in key.split("->"))
+        out[(a, b)] = Link(float(v["rtt_ms"]), float(v["mb_per_s"]))
+    return out
+
+
+def torch_version(peer: dict) -> str | None:
+    from .hybrid_run import sh
+    from .operate import shell_path
+    try:
+        r = sh(peer, f"{shell_path(peer.get('python') or 'python3')} -c 'import torch; print(torch.__version__)'", 60)
+    except subprocess.TimeoutExpired:
+        return None
+    return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
+
+
+def measure_profiles(hosts: list, peers: dict, shape: dict, devices: dict, reprofile: bool = False, log=print,
+                     root: str = "~/.nocturne/profile") -> dict:
+    from .hybrid_run import engine_hash_local
+    eh = engine_hash_local()
+    out = {}
+    for h in hosts:
+        peer = dict(peers["peers"][h], name=h)
+        tv = torch_version(peer)
+        if tv is None:
+            raise RuntimeError(f"host {h} does not answer (ssh, or its engine python): no profile. Use --profiles FILE for hosts that are off")
+        out[h] = prof.cached(h, peer, peer.get("python") or sys.executable, shape, devices[h], eh, tv, reprofile, root, log=log)
+    return out
+
+
+# ---- the workload ------------------------------------------------------------------------------------------------------
+def workload_tokens(prompts: list, tok=None) -> tuple:
+    """([(prompt tokens, tokens to generate)], how they were found). A prompt that ignores EOS generates its n; a short
+    answer ends at EOS after about the tokens of its expected text."""
+    out = []
+    for q in prompts:
+        if tok is not None:
+            from .engine import chat_ids
+            n = len(chat_ids(tok, [{"role": "user", "content": q["prompt"]}]))
+            g = int(q["n"]) if q.get("ignore_eos") else min(int(q["n"]), len(tok.encode(str(q.get("expected") or ""), add_special_tokens=False)) + 1)
+        else:
+            n = len(q["prompt"]) // 4 + CHAT_TOKENS
+            g = int(q["n"]) if q.get("ignore_eos") else min(int(q["n"]), EVAL_TOKENS)
+        out.append((max(1, n), max(1, g)))
+    return out, ("counted with the tokenizer; a short answer ends at EOS after its expected text" if tok is not None
+                 else f"estimated: 4 characters per token plus {CHAT_TOKENS}, a short answer of {EVAL_TOKENS} tokens")
+
+
+# ---- the plan ----------------------------------------------------------------------------------------------------------
+def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, peers_path: str = "~/.nocturne/peers.yaml",
+              requester: str | None = None, budgets: dict | None = None, k_max: int = 4, allow_extra_hosts: bool = False,
+              reprofile: bool = False, workload: str | None = None, workload_tokens_file: str | None = None,
+              profiles_file: str | None = None, links_file: str | None = None, max_seq_len: int = 4096, prefill_max: int = 256,
+              constants: Constants | None = None, dims: Dims | None = None, log=print) -> dict:
+    """Profiles, search, check. Returns {"result": Result, "summary", "rows", "profile", "world", "mb", "dims"}."""
+    from .launch import load_peers, model_dir_of
+    peers = peers or load_peers(peers_path)
+    known = peers.get("peers") or {}
+    missing = [h for h in hosts if h not in known]
+    if missing or len(set(hosts)) != len(hosts) or not hosts:
+        raise ValueError(f"--hosts: unknown or repeated hosts {missing or hosts}; peers.yaml has {sorted(known)}")
+    requester = requester or next((h for h in hosts if not known[h].get("ssh")), hosts[0])
+    if requester not in hosts:
+        raise ValueError(f"the requester {requester} must be one of the hosts {hosts}")
+    k_max = max(k_max, k)
+    opt = Options(k=k, k_max=k_max, max_seq_len=max_seq_len, prefill_max=prefill_max, allow_extra_hosts=allow_extra_hosts)
+    model_path = model_dir_of(model, peers, requester)
+    if dims is None:
+        rp = dict(known[requester], name=requester)
+        dims = remote_dims(rp, model_path) if rp.get("ssh") else dims_of(model_path)
+    mb = model_bytes(model, dims, opt)
+    devices = {h: device_of(known[h]) for h in hosts}
+    budget_note = {}
+    host_list = []
+    for h in hosts:
+        gb, why = machine_budget(known[h])
+        if budgets and h in budgets:
+            gb, why = float(budgets[h]), "given on the command line"
+        budget_note[h] = why
+        host_list.append(Host(h, devices[h], gb))
+    shape = prof.shape_of(dims)
+
+    notes = []
+    if profiles_file:
+        pj = json.loads(Path(profiles_file).read_text())
+        raw_profiles = {h: pj["hosts"][h] for h in hosts}
+        notes.append(f"Compute profiles from the file {profiles_file}: {pj.get('source', 'no source given')}.")
+    else:
+        raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log)
+    if links_file:
+        lj = json.loads(Path(links_file).read_text())
+        raw_links = {"links": lj["links"], "file": links_file, "source": lj.get("source")}
+        notes.append(f"Link profile from the file {links_file}: {lj.get('source', 'no source given')}.")
+    elif len(hosts) > 1:
+        from . import linkprofile
+        raw_links = linkprofile.measure(hosts, peers, log=log)
+    else:
+        raw_links = {"links": {}}
+    const, fit = (constants, {"source": "given by the caller"}) if constants else load_constants()
+    w = World({h: host_profile(h, raw_profiles[h], dims.n_layers) for h in hosts}, links_of(raw_links["links"]),
+              Shape(dims.n_layers, dims.hidden), const)
+
+    wl, wl_info = None, None
+    wpath = Path(workload) if workload else (DEFAULT_WORKLOAD if DEFAULT_WORKLOAD.exists() else None)
+    if workload_tokens_file:
+        tj = json.loads(Path(workload_tokens_file).read_text())
+        wl = [tuple(x) for x in tj["requests"]]
+        wl_info = {"file": workload_tokens_file, "tokens": tj.get("source", "given as token counts")}
+    elif wpath:
+        from . import runconfig
+        loaded = runconfig.load_workload(wpath)
+        tok = None
+        if not known[requester].get("ssh"):
+            try:
+                from .gguf_source import load_tokenizer
+                tok = load_tokenizer(os.path.expanduser(model_path))
+            except Exception as e:      # noqa: BLE001 - no tokenizer on this machine: estimate, and say so
+                log(f"[plan] no tokenizer for {model} here ({type(e).__name__}); token counts of the workload are estimated")
+        wl, how = workload_tokens(loaded["prompts"], tok)
+        wl_info = {"file": str(wpath.resolve().relative_to(ROOT)) if wpath.resolve().is_relative_to(ROOT) else str(wpath),
+                   "sha256": loaded["sha256"], "name": loaded["name"], "tokens": how}
+    if wl_info:
+        wl_info.update(requests=len(wl), prompt_tokens=sum(n for n, _ in wl), generated_tokens=sum(g for _, g in wl))
+
+    t0 = time.time()
+    res = search(host_list, requester, mb, w, opt, wl, verifier(dims))
+    rows = table.rows(res, dims.n_heads)
+    summary = {"model": model, "requester": requester, "n_min": res.n_min, "k_asked": res.k_asked, "k": res.k, "k_max": k_max,
+               "objective": res.objective, "reason": res.reason, "allow_extra_hosts": allow_extra_hosts,
+               "hosts": {h.name: h.budget_gb for h in host_list}, "budget_notes": budget_note, "notes": notes,
+               "workload": wl_info, "constants": fit, "search_s": time.time() - t0,
+               "candidates": len(rows), "feasible": sum(r["feasible"] for r in rows)}
+    profile = {"hosts": {h: _profile_record(raw_profiles[h]) for h in hosts}, "links": raw_links.get("links"),
+               "link_probe": {k_: v for k_, v in raw_links.items() if k_ not in ("links", "probes")}, "shape_key": prof.shape_key(shape)}
+    return {"result": res, "summary": summary, "rows": rows, "profile": profile, "world": w, "mb": mb, "dims": dims}
+
+
+def _profile_record(p: dict) -> dict:
+    """What a record keeps of a host profile: the numbers and where they come from, not the raw timing."""
+    out = {k: p[k] for k in ("decode_ms", "prefill_ms", "head_ms", "embed_ms", "step_ms", "contention", "device", "torch",
+                             "engine_sha256", "time", "host", "cache", "source") if k in p}
+    if "kinds" in p:
+        out["kinds"] = [{"layers": [k["layers"][0], k["layers"][-1] + 1], "n": len(k["layers"]), "decode_ms": k["decode_ms"],
+                         "prefill_ms": k["prefill_ms"]} for k in p["kinds"]]
+    return out
+
+
+def prediction_of(plan_out: dict) -> dict | None:
+    """The `prediction` block of a run record: what the planner expects of the layout it chose."""
+    res: Result = plan_out["result"]
+    if res.chosen is None:
+        return None
+    r = next(x for x in plan_out["rows"] if x["chosen"])
+    s = plan_out["summary"]
+    return {"layout": r["layout"], "form": r["form"], "hosts": r["hosts"], "k": r["k"], "k_asked": s["k_asked"], "n_min": s["n_min"],
+            "tau1_ms": r["tau1_ms"], "ttft_ms": r["ttft_ms"], "busy_ms": r["busy_ms"], "rate": r["rate"], "limit": r["limit"],
+            "recommended_k": r["recommended_k"], "workload": r["workload"], "bytes_per_token": r["bytes_per_token"],
+            "bottleneck": r["bottleneck"], "memory_gb": r["memory_gb"], "objective": s["objective"], "reason": s["reason"],
+            "allow_extra_hosts": s["allow_extra_hosts"], "constants": s["constants"], "workload_basis": s["workload"],
+            "candidates": s["candidates"], "feasible": s["feasible"]}
+
+
+def placement_text(plan_out: dict) -> str:
+    res: Result = plan_out["result"]
+    s = plan_out["summary"]
+    head = (f"# Planner (session 12): {res.chosen.form} over {', '.join(dict.fromkeys(res.chosen.hosts))}, K = {res.k}.\n"
+            f"# {s['reason']}.\n")
+    return head + yaml.safe_dump(res.chosen.placement, sort_keys=False, default_flow_style=None, width=140)
+
+
+def write(plan_out: dict, out_dir: str | Path, stem: str = "plan_table") -> dict:
+    """plan_table.json, .csv, .md and placement_auto.yaml (when something was chosen) in out_dir."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    s, rows = plan_out["summary"], plan_out["rows"]
+    (out / f"{stem}.json").write_text(json.dumps({"summary": s, "profile": plan_out["profile"], "rows": rows}, indent=1, default=str) + "\n")
+    (out / f"{stem}.csv").write_text(table.csv_text(rows, s["k_max"]))
+    (out / f"{stem}.md").write_text(table.md_text(rows, s["k_max"], s))
+    files = {"json": str(out / f"{stem}.json"), "csv": str(out / f"{stem}.csv"), "md": str(out / f"{stem}.md")}
+    if plan_out["result"].chosen is not None:
+        text = placement_text(plan_out)
+        (out / "placement_auto.yaml").write_text(text)
+        files.update(placement=str(out / "placement_auto.yaml"), placement_sha256=hashlib.sha256(text.encode()).hexdigest())
+    return files
+
+
+def parse_budgets(text: str | None) -> dict:
+    out = {}
+    for part in (text or "").split(","):
+        if part.strip():
+            h, _, v = part.partition("=")
+            out[h.strip()] = float(v)
+    return out
+
+
+def add_arguments(ap) -> None:
+    """The planner's options, shared by `plan --auto` and `hybrid_run --auto`."""
+    ap.add_argument("--hosts", default=None, help="--auto: the hosts to plan over, comma separated (names of peers.yaml)")
+    ap.add_argument("--model", default=None, help="--auto: a model key of peers.yaml, or a path on the requester")
+    ap.add_argument("--k", type=int, default=1, help="--auto: requests in flight to plan for (the run then uses --slots K)")
+    ap.add_argument("--k-max", type=int, default=4, help="--auto: the table shows R(K) up to this K")
+    ap.add_argument("--requester", default=None, help="--auto: the host with the prompt; it coordinates and holds the first stage "
+                    "(default: the operator's own entry in peers.yaml)")
+    ap.add_argument("--budget", default=None, help="--auto: memory budgets in GB, host=GB comma separated (default: the machine policy)")
+    ap.add_argument("--allow-extra-hosts", action="store_true", help="--auto, experiments only: a group larger than the smallest "
+                    "one that holds the model may be chosen for speed. The record says when it was used")
+    ap.add_argument("--reprofile", action="store_true", help="--auto: measure the compute profile of every host again")
+    ap.add_argument("--workload-tokens", default=None, help="--auto: a JSON file {\"requests\": [[prompt tokens, generated tokens], ...]} "
+                    "in place of counting the workload's tokens")
+    ap.add_argument("--profiles", default=None, help="--auto: a JSON file of host profiles in place of the benchmark")
+    ap.add_argument("--links", default=None, help="--auto: a JSON file of link profiles in place of the measurement")
+    ap.add_argument("--max-seq-len", type=int, default=4096, help="--auto: context length of the placement")
+
+
+def from_args(a, workload: str | None = None, log=print) -> dict:
+    if not a.hosts or not a.model:
+        raise ValueError("--auto needs --hosts and --model")
+    return auto_plan([h.strip() for h in a.hosts.split(",") if h.strip()], a.model, a.k, peers_path=a.peers, requester=a.requester,
+                     budgets=parse_budgets(a.budget), k_max=a.k_max, allow_extra_hosts=a.allow_extra_hosts, reprofile=a.reprofile,
+                     workload=workload, workload_tokens_file=a.workload_tokens, profiles_file=a.profiles, links_file=a.links,
+                     max_seq_len=a.max_seq_len, log=log)
+
+
+def plan_main(a) -> int:
+    """`plan --auto`."""
+    try:
+        out = from_args(a, a.workload)
+    except (ValueError, RuntimeError, OSError, KeyError) as e:
+        print(f"plan --auto: {type(e).__name__}: {e}")
+        return 2
+    files = write(out, a.out or ".")
+    print(table.md_text(out["rows"], out["summary"]["k_max"], out["summary"]))
+    print("written: " + ", ".join(files[k] for k in ("json", "csv", "md", "placement") if k in files))
+    return 0 if out["result"].chosen is not None else 3
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("dims")
+    d.add_argument("--model", required=True)
+    a = ap.parse_args(argv)
+    print(DIMS_MARK + json.dumps(dims_to_json(dims_of(a.model))), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
