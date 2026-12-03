@@ -17,6 +17,7 @@ E = "nocturne/engines/torch_tp/"
 RP = "tests/bench/test_session11_report.py"
 ME = "tests/bench/test_session11_measure.py"
 DB = "tests/dashboard/test_dashboard.py"
+IL = "tests/bench/test_idle_links.py"
 
 # name, file, old, new, python, pytest args
 MUTATIONS = [
@@ -406,6 +407,19 @@ MUTATIONS = [
      "st.key in d.ms ? d.ms[st.key] : null", "d.ms[st.key] || 0", "venv", [DB]),
     ("1b dashboard: the one wait has another name than in the card", "nocturne/dashboard/static/app.js",
      'label: "Wait (network or peer, not separable at this clock bound)"', 'label: "Wait"', "venv", [DB]),
+    # ---- idle links (the fix after part 2)
+    ("idle links: a link does not ask for keepalive", E + "transport.py",
+     "        self.keepalive = keepalive(sock)\n", "        self.keepalive = None\n", "torch", [IL]),
+    ("idle links: keepalive is set to off", E + "transport.py",
+     "sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)", "sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 0)", "torch", [IL]),
+    ("idle links: the first probe comes after the idle limit", E + "transport.py",
+     "KEEPALIVE_IDLE_S, KEEPALIVE_INTVL_S, KEEPALIVE_CNT = 30, 10, 6", "KEEPALIVE_IDLE_S, KEEPALIVE_INTVL_S, KEEPALIVE_CNT = 600, 10, 6", "torch", [IL]),
+    ("idle links: a dead peer is found after ten minutes", E + "transport.py",
+     "KEEPALIVE_IDLE_S, KEEPALIVE_INTVL_S, KEEPALIVE_CNT = 30, 10, 6", "KEEPALIVE_IDLE_S, KEEPALIVE_INTVL_S, KEEPALIVE_CNT = 30, 10, 60", "torch", [IL]),
+    ("idle links: the idle time is left at the system value", E + "transport.py",
+     "        for _, opt, v in opts:\n", "        for _, opt, v in opts[1:]:\n", "torch", [IL]),
+    ("idle links: a socket that refuses the option ends the run", E + "transport.py",
+     "    except OSError:\n        return None\n\n\ndef _tune", "    except OSError:\n        raise\n\n\ndef _tune", "torch", [IL]),
 ]
 
 

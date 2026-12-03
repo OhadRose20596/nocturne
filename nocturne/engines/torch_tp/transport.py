@@ -24,6 +24,8 @@ A send waits and goes on when the kernel has no buffer space for a moment (ENOBU
 GBs of weights were in flight to two ranks). The bytes and their order on the wire do not change.
 Session 11 added one frame kind, PROBE (probe.py), used only with --link-probe, after the links are up and before any
 weight or data frame: aux0 is the operation, aux1 its argument. It is not a data frame and no counter of the inference sees it.
+Every link asks the kernel for TCP keepalive (keepalive below): a link that carries nothing gets a probe every 30 s, and a
+peer that does not answer for 90 s fails the socket. The probes are TCP segments without data: no frame, no counter.
 Security: the listening side accepts any peer; deferred by ADR-009, never bind 0.0.0.0 (CLAUDE.md rule 7)."""
 import errno
 import socket
@@ -99,6 +101,24 @@ class Counters:
                     "by_kind_sent": dict(self.by_kind)}
 
 
+KEEPALIVE_IDLE_S, KEEPALIVE_INTVL_S, KEEPALIVE_CNT = 30, 10, 6
+
+
+def keepalive(sock: socket.socket) -> dict | None:
+    """TCP keepalive on a link: the kernel sends a probe after KEEPALIVE_IDLE_S without traffic and then every
+    KEEPALIVE_INTVL_S. After KEEPALIVE_CNT probes without an answer it fails the socket, so a blocked receive ends with
+    an error. Returns what the kernel reports, or None where the options cannot be set."""
+    idle_opt = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", 0x10)      # Linux; macOS
+    opts = (("idle_s", idle_opt, KEEPALIVE_IDLE_S), ("intvl_s", socket.TCP_KEEPINTVL, KEEPALIVE_INTVL_S), ("cnt", socket.TCP_KEEPCNT, KEEPALIVE_CNT))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for _, opt, v in opts:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, v)
+        return {name: sock.getsockopt(socket.IPPROTO_TCP, opt) for name, opt, _ in opts}
+    except OSError:
+        return None
+
+
 def _tune(sock: socket.socket) -> tuple[int, int]:
     """Ask for SOCK_BUF in both directions. Returns what the kernel granted (send, receive), as it reports them."""
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -154,6 +174,7 @@ class Link:
 
     def __init__(self, sock: socket.socket, counters: Counters | None = None, phase: Phase | None = None):
         self.sndbuf, self.rcvbuf = _tune(sock)
+        self.keepalive = keepalive(sock)
         self.sock = sock
         self.counters = counters or Counters()
         self.phase = phase

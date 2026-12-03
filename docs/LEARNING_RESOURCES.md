@@ -96,6 +96,7 @@ Format: `- [tag] Title — why it matters for us. URL`
 - [should] **Microsoft, `w32tm`**: Windows time service status and resync. WSL2 takes its clock from Windows. https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/windows-time-service-tools-and-settings
 - [must] **psutil**: CPU time per host and per process, and bytes per network interface, read as cumulative counters by the session 10 sampler. https://psutil.readthedocs.io/en/latest/
 - [must] **Trace Event Format (Chrome JSON), opened by Perfetto**: the format of `trace.json` written by the session 10 recorder. Open it at ui.perfetto.dev. https://perfetto.dev/docs/getting-started/other-formats
+- [must] **TCP keepalive (Linux `tcp(7)`: `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`; macOS names the first one `TCP_KEEPALIVE`)**: the kernel probes an idle connection and fails the socket when the peer stops answering. Every engine link sets it (`transport.keepalive`), after idle links died on the home Wi-Fi in session 11. https://man7.org/linux/man-pages/man7/tcp.7.html
 
 ---
 

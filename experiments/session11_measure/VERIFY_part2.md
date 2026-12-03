@@ -100,3 +100,21 @@ From `TM_p3_7b_r1`, both ranks receiving at once from the M5: the Air 5.285 GB i
 - `X32_warm_r1`: completed. `check_run.py` reports one failure, "no reference was compared". No 32B reference exists. Every other check passes.
 - Stop rule of the request: no decode step over 60 s (19 s), no added swap on the M5, no lost link in the warm run.
 - After the runs: no engine process on any host, no folder under `~/.nocturne/cache_cold`.
+
+## 9. The idle link fix (2026-12-03, approved by Ohad, made after part 2)
+
+State: the change is made and tested on the M5. It is **not yet shown to keep a link alive over the Wi-Fi**, because the Air and gtx were asleep. It is not committed.
+
+- **Change.** `transport.keepalive`, called for every `Link`: `SO_KEEPALIVE`, first probe after 30 s without traffic, then every 10 s, 6 probes. A peer that stops answering fails the socket after 90 s, and a blocked receive ends with an error. No frame kind, no flag, no counter. Engine hash `6ed6510a12e28711` (was `6c87d19856f07c15`), so every host needs the new commit before the next run.
+- **Tests.** `tests/bench/test_idle_links.py`, 5 tests: the values against the 300 s limit, both ends of a link, the links the engine opens and accepts, the bytes and counters of a frame unchanged, a socket that refuses the option. Whole suite in the engine Python: 546 passed, 12 skipped.
+- **Mutations.** `mutations_round10.json`: 6 of 6 caught (name `idle links` in `mutate.py`).
+- **The M5 alone does not show the bug.** `idle_link.py`, six connections at once, each idle for 390 s: M5 to its own Wi-Fi address without keepalive (either end sends first), with TCP keepalive (either end first), with a line sent every 30 s, and one over `127.0.0.1` without keepalive. All 12 ends: `ok`. So the dead link needs a second host. The cause is still not established.
+- **Seen on the M5, not tested as a cause:** two network extensions are active (Microsoft Defender, GlobalProtect) and the application firewall is on. Every failing case of section 3 has the M5 at one end or gtx as the connecting side.
+
+Not verified by a run:
+
+1. That the probes keep a link between two hosts alive past 300 s. The test is ready: `bash experiments/session11_measure/idle_pair.sh <ssh target> <peer python> <peer address>`. It runs six connections at once for 390 s, with and without keepalive, in both connect directions. Expected if the fix works: the two cases without keepalive fail as in section 3, the four with it are `ok`.
+2. That a peer which vanishes turns into an error after 90 s. No test here can make a peer vanish without sudo.
+3. A cold 7B or 32B run that ships for more than 300 s and then computes.
+
+If case 1 fails, the kernel probes do not count as traffic for whatever closes the link. Then the engine needs a frame of its own on idle links, which is a larger change (the receivers that wait with `select` must skip it).

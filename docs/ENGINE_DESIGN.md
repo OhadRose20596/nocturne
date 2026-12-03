@@ -261,6 +261,8 @@ CLOCK and WEIGHTS frames travel only on control links, never on a group or pipel
 
 There is no recovery. A broken link ends the run and the record says which link. A rank that fails while loading sends its error text first.
 A send that finds no kernel buffer space for a moment (ENOBUFS, seen on the macOS loopback during shipping) waits and goes on; the run does not end.
+A link can carry nothing for minutes: a pipeline link while the weights are shipped on the control links. On the home Wi-Fi such a link was dead after about 300 s, and no end got an error (`experiments/session11_measure/VERIFY_part2.md` sections 3 and 9).
+So every link asks the kernel for TCP keepalive (`transport.keepalive`): a probe after 30 s without traffic, then every 10 s. After 6 probes without an answer the kernel fails the socket, a blocked receive ends with an error, and the run ends as with any broken link. The probes carry no data, so no frame and no counter changes.
 A coordinator that gives no sign of life is ended by the operator (section 3.5). An ssh connection to a host that left the network ends by itself after about a minute.
 A wrong chunk or hash during shipping ends the run. Nothing wrong can enter the cache, because a file gets its cache name only after its sha256 matched.
 
