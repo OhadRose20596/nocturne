@@ -45,6 +45,16 @@ Read `docs/PLANNER.md` first. The task text is `01_BUILD_PLANNER.md`. The gate a
 12. **The dashboard.** `planner.read` takes a plan id from the request. `jobs.build` turns the stored request into an argv for `hybrid_run --auto`. Is there a path or an argument a caller can smuggle in? The page has no authentication (ADR-009) and listens on 127.0.0.1 by default.
 13. **The card.** `card.same_workload`: a run on other prompts than the workload of the prediction gets no error for the three workload rows. Is the rule right for `--workload-tokens`?
 
+## Already found by a first review and fixed
+
+A subagent reviewed the same code before you. `VERIFY.md` section 7 has its ten findings and what was done. In short, so you need not find them again, and so you can check the fixes:
+
+- Question 10: the device is now compared, a broken or incomplete cache file is measured again, the layer map of a mixed model is in the key.
+- Question 11: the operator stops a silent listener after 60 s. `--bind 0` and `0x0` are refused like `0.0.0.0` (`transport.is_wildcard`).
+- Question 13: a prediction from `--workload-tokens` is compared only with a run of the same request count.
+- Contention is not applied at K = 1. `--auto --tp-interleave 2` is checked against `--k`, and its memory check counts the pair. The dashboard refuses a plan during a run.
+- Left as stated limits (`docs/PLANNER.md` section 8): the two contention models, the decode only front of the dynamic program (question 5), only the best split is sent to the memory check.
+
 ## How to run the checks
 
 ```bash
