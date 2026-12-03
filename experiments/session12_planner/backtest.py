@@ -1,6 +1,10 @@
 """Backtest of the cost model on the 16 configs of session 11 part 2 (PREDICTIONS.md has the gate, BACKTEST.md the result).
-Usage: python experiments/session12_planner/backtest.py [--write]     (--write: backtest.json, backtest_table.md, links_s11.json,
-       workload_w1_tokens_7b.json)
+Usage: python experiments/session12_planner/backtest.py [--gate-model] [--write]
+       (--write: backtest_review.json and backtest_review_table.md, or backtest_gate_review.* with --gate-model, and the
+       input files links_s11.json and workload_w1_tokens_7b.json)
+backtest_gate.* (the registered gate) and backtest.* were written at commit 6a11d2b and are kept as they are; they
+reproduce there. Since the fixes after the Codex review (BACKTEST.md section 8: a link carries one frame at a time, the
+first logits travel back, pairs go through pipeline stages in turn) this script writes the *_review files.
 Inputs of a prediction: the layout and the options of the config (its placement, --slots, --tp-interleave), the hand
 timing (hand_timing_7b.json, hand_timing_15b.json), the link probes of the config's own runs (median per host pair),
 the token counts of its requests, and the constants of nocturne/placement/fit.json (session 10 part 3). No measured
@@ -20,7 +24,7 @@ from nocturne.placement.sim import simulate  # noqa: E402
 RUNS = ROOT / "experiments" / "session11_measure" / "runs"
 CONFIGS = ["S1_off", "P3_off", "P3_s2", "P3_s3", "P3_all", "P6_off", "P6_s2", "P6_s3", "P6_all", "T3_off", "T3_pair", "T3_pair_async",
            "H2_off", "H2_best", "E1_cold", "E1_warm"]
-MODELS = {"7b": ("hand_timing_7b.json", 3584, 28), "1.5b": ("hand_timing_15b.json", 1536, 12)}
+MODELS = {"7b": ("hand_timing_7b.json", 3584, 28, 152064), "1.5b": ("hand_timing_15b.json", 1536, 12, 151936)}
 GATE_MEDIAN_PCT = 25.0
 
 
@@ -84,13 +88,13 @@ def predict(cfg: str, const: Constants) -> dict:
     recs = records(cfg)
     rec = recs[0]
     key = next(m for m in MODELS if m in str(rec["model"]["key"]).lower())
-    timing, hidden, n_heads = MODELS[key]
+    timing, hidden, n_heads, vocab = MODELS[key]
     hand = json.loads((HERE / timing).read_text())["hosts"]
     stages = stages_of(rec, n_heads)
     hosts = sorted({h for s in stages for h in s.hosts})
     profiles = {h: HostProfile(h, v["decode_ms"], v["prefill_ms"], v["head_ms"], v["embed_ms"], v["step_ms"], v["contention"])
                 for h, v in hand.items() if h in hosts}
-    w = World(profiles, links_of(recs), Shape(sum(s.n_layers for s in stages), hidden), const)
+    w = World(profiles, links_of(recs), Shape(sum(s.n_layers for s in stages), hidden, first_logits_bytes=vocab * 2), const)
     k, pair = int(rec["args"]["slots"]), int(rec["args"]["tp_interleave"]) == 2
     reqs = [(q["prompt_n"], q["n_gen"]) for q in requests_of(rec)]
     sim = simulate(stages, w, reqs, k, pair)
@@ -139,13 +143,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--gate-model", action="store_true", help="the model as it was when the gate ran: no fixed time per all-reduce "
-                    "in the compute of a TP rank (writes backtest_gate.json and backtest_gate_table.md)")
+                    "in the compute of a TP rank (writes backtest_gate_review.json and backtest_gate_review_table.md)")
     a = ap.parse_args()
     fit = json.loads((ROOT / "nocturne" / "placement" / "fit.json").read_text())
     if a.gate_model:
         fit["constants"]["tp_fixed_ms"] = 0.0
     const = Constants(**fit["constants"])
-    stem = "backtest_gate" if a.gate_model else "backtest"
+    stem = ("backtest_gate" if a.gate_model else "backtest") + "_review"
     rows = [predict(c, const) for c in CONFIGS]
     g = gate(rows)
     print(table(rows))

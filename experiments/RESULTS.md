@@ -791,3 +791,16 @@ Not measured.
 - Profiles of the Air and gtx, and any link profile between hosts. The link probe ran on loopback only.
 - A run on more than one host that the planner planned. Part 2 (`experiments/session12_planner/02_VALIDATE.md`) does that.
 - Repeats. One `--auto` run. The two 1.5B profiles differ by 15 percent per layer, with other apps open on the M5.
+
+### After the Codex review (2026-12-03, same day, no new runs)
+
+The rows above are the record at commit `6a11d2b` and are not changed. The review fixes (`experiments/session12_planner/VERIFY.md` section 9) changed the simulation, so the same backtest was made again at commit `1660a1b`. Nothing was fitted again.
+
+| what | before | after |
+|---|---|---|
+| median error, the model as registered | 32.2 percent | 32.0 percent, gate still failed |
+| median error with the fixed time per all-reduce (post hoc) | 19.2 percent | 19.0 percent |
+| pairs in the wrong order | 2 of 108 | the same 2 of 108 |
+| the planner for the session 11 setup | P3 (10, 12, 6 layers), 17.75 tokens per second predicted | the same choice, 17.68 predicted |
+
+Files: `experiments/session12_planner/backtest_gate_review_table.md`, `backtest_review_table.md`, `plan_s11_k3/`.

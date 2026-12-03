@@ -114,9 +114,9 @@ Hosts m5, gtx, air. Budgets 7.0, 6.5 and 6.0 GB, as in session 11. K = 3. The 7B
 
 | rank | chosen | form | layout | K | tau1 ms | R(1) tok/s | R(3) tok/s | recommended K | workload tok/s | bytes per token | note |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | yes | PP | m5 0-10 / gtx 10-22 / air 22-28 | 3 | 145.3 | 6.88 | 20.64 | 3 | 17.75 | 14384 |  |
-| 2 |  | PP | m5 0-10 / air 10-18 / gtx 18-28 | 3 | 148.6 | 6.73 | 19.23 | 3 | 16.92 | 14384 | not chosen: predicted no faster than the chosen layout |
-| 3 |  | interleaved | m5 0-5 / gtx 5-11 / air 11-14 / m5 14-19 / gtx 19-25 / air 25-28 | 3 | 159.9 | 6.25 | 18.76 | 3 | 16.11 | 35960 | not chosen: predicted no faster than the chosen layout |
+| 1 | yes | PP | m5 0-10 / gtx 10-22 / air 22-28 | 3 | 145.3 | 6.88 | 20.64 | 3 | 17.68 | 14384 |  |
+| 2 |  | PP | m5 0-10 / air 10-18 / gtx 18-28 | 3 | 148.6 | 6.73 | 19.23 | 3 | 16.84 | 14384 | not chosen: predicted no faster than the chosen layout |
+| 3 |  | interleaved | m5 0-5 / gtx 5-11 / air 11-14 / m5 14-19 / gtx 19-25 / air 25-28 | 3 | 159.9 | 6.25 | 18.76 | 3 | 15.90 | 35960 | not chosen: predicted no faster than the chosen layout |
 | 4 |  | hybrid | m5 0-11 / TP(air 10h + gtx 18h) 11-28 | 3 | 391.4 | 2.56 | 3.05 | 2 | 2.81 | 503440 | not chosen: a pipeline fits on these hosts, so no TP group is needed |
 | 5 |  | hybrid | TP(m5 12h + gtx 16h) 0-19 / air 19-28 | 3 | 453.6 | 2.20 | 2.69 | 2 | 2.42 | 568168 | not chosen: a pipeline fits on these hosts, so no TP group is needed |
 | 6 |  | hybrid | TP(m5 16h + air 12h) 0-18 / gtx 18-28 | 3 | 457.1 | 2.19 | 2.45 | 2 | 2.29 | 539400 | not chosen: a pipeline fits on these hosts, so no TP group is needed |
@@ -124,7 +124,7 @@ Hosts m5, gtx, air. Budgets 7.0, 6.5 and 6.0 GB, as in session 11. K = 3. The 7B
 
 - `n_min` is 3: no two of the three hosts hold the model within these budgets.
 - **The planner chooses the pipeline m5 0-10, gtx 10-22, air 22-28. This is P3 of session 11, with 10, 12 and 6 layers.** The hand made placement and the planner agree.
-- Predicted workload rate 17.75 tokens per second at K = 3. Session 11 measured 15.14 (12.08 to 18.26) for this layout at K = 3.
+- Predicted workload rate 17.68 tokens per second at K = 3 (17.75 before the review fixes of section 10). Session 11 measured 15.14 (12.08 to 18.26) for this layout at K = 3.
 - The recommended K is 3. At K = 4 the M5 limits the rate (48 ms per token).
 - The interleaved pipeline, the hybrids and the TP group rank lower, in the order session 11 measured them. The other pipeline order (m5, air, gtx) was not run in session 11.
 
@@ -159,3 +159,23 @@ A second profile of the same shape 20 minutes later gave 0.87 ms per layer where
 - `hand_timing.py`, `hand_timing_7b.json`, `hand_timing_15b.json`, `links_s11.json`, `workload_w1_tokens_7b.json`: the inputs.
 - `plan_s11_k3/`: the planner's table and placement for the session 11 setup.
 - `runs/AUTO_m5_15b_k2_r1/`: the `--auto` run.
+- `backtest_gate_review.json`, `backtest_gate_review_table.md`, `backtest_review.json`, `backtest_review_table.md`: the same backtest after the Codex review fixes (section 10).
+- `REVIEW_REQUEST_CODEX.md`, `REVIEW_CODEX.md`: the review request and the review.
+
+## 10. After the Codex review (2026-12-03)
+
+The review (`REVIEW_CODEX.md`) found faults in the simulation and the search. They are fixed (`VERIFY.md` section 9). Three of the fixes change predictions: a link carries one frame at a time, the first step of a request carries the first logits back, and a pair goes through a pipeline stage in turn.
+
+The gate tables of sections 2 and 5 are the record of commit `6a11d2b` and are not changed. `backtest.py --write` now writes new files with `_review` in the name. Nothing was fitted again. The constants are the same.
+
+| | registered model | with `tp_fixed_ms` |
+|---|---|---|
+| median error before the review fixes | 32.22 percent | 19.18 percent |
+| median error after | 32.01 percent | 18.96 percent |
+| pairs in the wrong order | 2 of 108, the same two | 2 of 108, the same two |
+| gate | failed | post hoc, no gate |
+
+- No prediction moved by more than 3 points. The pipelines at K = 3 went down a little: P3 at K = 3 with overlap from 17.68 to 17.61 tokens per second, measured 15.14.
+- The planner's table of section 6 was made again. The choice and the order of the rows are the same. The numbers in section 6 are the new ones.
+- The column "steady measured" of the tables is a proxy: the tokens of the middle of the workload over the time between two request ends. It is not a gate column and no conclusion rests on it.
+- The pair factor `pair_step` (1.61) mixes paired and single steps of a run, and its single runs had other prompts. Part 2 should run one matched pair: the same placement, prompts and revision, once with pairs and once without.
