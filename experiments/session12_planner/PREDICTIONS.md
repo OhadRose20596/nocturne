@@ -63,3 +63,5 @@ Against what I expected: the TP rows and `S1_off` went as expected. The three st
 Nothing was fitted on session 11.
 
 **After the gate.** One term was added: `tp_fixed_ms`, a fixed time per all-reduce in the compute of a TP rank, 3.46 ms, fitted on the one Wi-Fi TP run of session 10 part 3. This is post hoc. With it the median error is 19.2 percent and G1 still fails on the same two pairs (`backtest.json`, `backtest_table.md`). The gate outcome stays failed, and the planner's documents say so.
+
+**Added after the review, 2026-12-03.** The text above is unchanged. One input was used and not listed in "Inputs": the head time of gtx, 4.38 ms. Session 11 never ran the head on gtx. `hand_timing.py` derives it as the M5's 7 ms times the ratio of the layer times (3.0 / 4.8). Only the last stage of the two H2 configs uses it (the TP group of the Air and gtx holds the head). It was fixed before the backtest ran, in the same file as the other hand timing numbers.

@@ -36,9 +36,10 @@ The rule came from Ohad on 2026-12-03. An earlier draft of the work prompt had a
 - `contention`: two processes compute on the device at once for 3 s. The factor is their mean step time over twice the time alone. 1.0 means the device shares its time without loss.
 
 A GGUF file may mix quantization types across layers. The profile then holds one entry per kind and the model reads one value per layer.
-A cached profile is measured again when it is older than 7 days, when the engine files changed (the engine hash), when torch changed, or with `--reprofile`. The run record keeps the profile under `profile`.
+A cached profile is measured again when it is older than 7 days, when the engine files changed (the engine hash), when torch changed, when the device changed, when the file cannot be read or is not complete, or with `--reprofile`. The run record keeps the profile under `profile`.
+The cache key is the shape. For a model of one kind the layer count is not part of it, so one profile serves any depth. For a mixed model the key also holds which layers have which kind. The file is written through a temporary file, so a reader never sees half of it.
 
-**The link profile.** For every pair of hosts, one at a time: a listener on one host, a probe on the other. It measures the round trip (median of the clock rounds) and the rate of 2 MiB in each direction. The listener binds the host's `bind` address of `peers.yaml`, takes one connection, and ends. It refuses `0.0.0.0`. The port has no authentication: security is deferred by ADR-009, not forgotten.
+**The link profile.** For every pair of hosts, one at a time: a listener on one host, a probe on the other. It measures the round trip (median of the clock rounds) and the rate of 2 MiB in each direction. The listener binds the host's `bind` address of `peers.yaml`, takes one connection, and ends. It refuses every spelling of all addresses (`0.0.0.0`, `0`, `0x0`, `::`, empty). The operator stops a listener that does not answer in 60 s. The port has no authentication: security is deferred by ADR-009, not forgotten.
 
 ## 3. The cost model
 
@@ -159,6 +160,10 @@ Within the 7B model the order pipeline, interleaved pipeline, hybrid, TP at equa
 
 - **TP predictions are optimistic.** See section 7. The planner's rule does not depend on them when a pipeline fits, because a TP group is then never chosen.
 - **Our reading of the rule for TP.** The rule change removed the gain threshold, and the work prompt still spoke of one for TP. We read it as: a TP group only when no pipeline fits on the `n_min` hosts. A hybrid that is predicted faster than every pipeline is listed and not chosen. This needs Ohad's confirmation.
+- **Contention is modeled in two ways.** The simulation scales only a step that finds its host busy. The host term of R(K) holds the factor for every step from K = 2 on, so it is the rate of a host whose stages always overlap. At K = 1 neither applies it. For a factor above 1 the simulated workload rate can lie above R(K) at a small K. A factor below 1 (the M5 measured 0.87) makes a queued step faster than a step alone in the simulation. The planner chooses by the simulation when it has a workload.
+- **The cut search ranks by decode time.** The dynamic program keeps the splits that are best per decode step, and the workload rate then chooses among the survivors. For a workload of long prompts and short answers the best split by prefill time can be pruned. The review measured 1.6 percent on prompts of 600 tokens with answers of 8.
+- **Only the best split of a layout is sent to the memory check.** When the engine planner rejects it, the same search runs again with 3 and then 8 percent of every budget left free. A second best split that would have passed at the full budget is not tried.
+- **`--tp-interleave 2` with `--auto`.** The memory check counts the work space of a pair. The rate is planned without pairs, so the prediction of such a run is the prediction of the same layout without them.
 - **Data behind the constants.** One Wi-Fi TP run of two ranks. No group of three over a real link. No interleaved run in the fit.
 - **No fixed time per stage beyond `step_ms`.** The hand timing has none. A measured profile has `step_ms`, and whether it covers the 5 ms per extra stage seen in session 11 is not tested.
 - **Profiles of the Air and gtx do not exist yet.** Both were off on 2026-12-03. The backtest and the planner's table for the session 11 setup use the session 11 hand timing for all three hosts.
@@ -184,7 +189,7 @@ Within the 7B model the order pipeline, interleaved pipeline, hybrid, TP at equa
 
 `plan --auto` writes `plan_table.json`, `plan_table.csv`, `plan_table.md` and `placement_auto.yaml`. Exit code 0 when a layout was chosen, 3 when nothing fits, 2 on an error.
 
-`hybrid_run --auto` writes the same files into the run folder, runs with the placement and `--slots K`, and records `prediction`, `profile` and `planner` in `record.json`. If planning fails, the record has the outcome `plan_rejected` and nothing starts. The run card then has the section "Predicted against measured". A run that did not run the workload of the prediction is compared per token only.
+`hybrid_run --auto` writes the same files into the run folder, runs with the placement and `--slots K`, and records `prediction`, `profile` and `planner` in `record.json`. If planning fails, the record has the outcome `plan_rejected` and nothing starts. The same holds when the planner lowered K below what `--tp-interleave 2` needs. The run card then has the section "Predicted against measured". A run that did not run the workload of the prediction is compared per token only.
 
 Options, all off by default: `--k`, `--k-max`, `--requester`, `--budget host=GB,...`, `--allow-extra-hosts`, `--reprofile`, `--profiles FILE` and `--links FILE` (numbers from a file in place of a measurement), `--workload-tokens FILE`, `--max-seq-len`.
 A run without `--auto` is unchanged, and its record has no planner fields.

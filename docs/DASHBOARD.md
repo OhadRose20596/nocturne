@@ -63,7 +63,7 @@ This is not the tracker of ADR-008. The peer list is still the static `peers.yam
 Since session 12 the New run page asks the partition planner of `docs/PLANNER.md`. It is the same code as `python -m nocturne.engines.torch_tp plan --auto` and `hybrid_run --auto`.
 
 - You choose a model, tick machines, set a budget per machine, the context length and K (requests in flight, 1 to 4). Then you press Plan.
-- The page does not plan on every change. Every plan probes the links between the machines. The first plan on a machine also times a layer there, about a minute. That profile is cached for 7 days.
+- The page does not plan on every change. Every plan probes the links between the machines. The server makes one plan at a time and refuses a plan while a run is in flight: the probe and the profile would disturb what that run measures, and the link probe uses one port. The first plan on a machine also times a layer there, about a minute. That profile is cached for 7 days.
 - The server runs `plan --auto` with the engine Python (`nocturne/dashboard/planner.py`). The plan files go to `~/.nocturne/dashboard/jobs/plans/<plan id>/`. The newest 30 plans are kept.
 - The page shows the chosen layout, the predicted rate, the time per token of one request, the mean time to the first token, the bytes per token, and the table of every layout the planner compared with the reason each one was not chosen.
 - The rule is the planner's rule: the smallest group of machines that holds the model, always with this machine, and inside it the highest predicted token rate at the K asked. "Allow more machines than needed" is off by default and is for experiments.
