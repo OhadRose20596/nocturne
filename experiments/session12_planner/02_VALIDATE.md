@@ -9,6 +9,14 @@ A1. Same SHA and engine hash on all three hosts.
 A2. The idle link fix: `bash experiments/session11_measure/idle_pair.sh` against the Air and against gtx. Expected: the cases without keepalive fail after about 300 s as in session 11, the four with it are fine. If it fails, stop and report; part 2 needs links that survive shipping.
 A3. Profiles of the three hosts for the 7B bf16 shape and the 32B Q4_K_M shape (`--reprofile`). Link profile of all six directions.
 A4. One cold run of the planner's choice for 7B, to show that a cold run ships for more than 300 s and then computes (the case that hung in session 11).
+A5. Calibration runs (added 2026-12-03 after the part 1 backtest, `BACKTEST.md` sections 4 and 8). These are the only runs the model may be fitted on in part 2. Write the fit before phase B and never fit on a phase B run.
+- Profile every host three times (`--reprofile`). Report the spread. If one host differs by more than 10 percent between profiles, use the median and say so.
+- One TP run of three hosts and one TP run of two hosts (gtx and air), 7B, options off, timeline on, short workload. Fit `alpha` and `tp_fixed_ms` on them together with session 10 part 3.
+- The same layers as three stages and as six interleaved stages, options off. Fit the hop time and a fixed time per stage.
+- One matched pair for `pair_step`: the same TP placement, prompts and revision, once with `--tp-interleave 2` and once without.
+- Then run `backtest.py` again with the new fit and the measured profiles, against session 11, and report it as a check, not as a gate.
+
+Pre-registered gate for phase B, written in `PREDICTIONS.md` before round 1: for C1 to C3 the planner's chosen layout is measured at least as fast as every other layout run in the same case, within the change rule; the median error of the predicted workload rate over all phase B configs is under 20 percent.
 
 ## 2. Phase B: the planner against what we know
 
