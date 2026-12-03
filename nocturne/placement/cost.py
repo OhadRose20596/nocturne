@@ -36,10 +36,13 @@ LOOPBACK = Link(0.1, 1000.0)
 
 @dataclass(frozen=True)
 class Shape:
-    """What the model puts on the wire: a hidden state of `hidden` values of `act_bytes` each, per token."""
+    """What the model puts on the wire: a hidden state of `hidden` values of `act_bytes` each, per token.
+    first_logits_bytes: what the output head sends back with the first token of a request (a recorded run asks for
+    the logits of the whole vocabulary); 0 when the run does not ask for them."""
     n_layers: int
     hidden: int
     act_bytes: int = 2
+    first_logits_bytes: int = 0
 
     def frame_bytes(self, tokens: int = 1) -> int:
         return tokens * self.hidden * self.act_bytes + FRAME_HEADER
@@ -143,17 +146,26 @@ def hop_ms(a: str, b: str, w: World, nbytes: int) -> float:
     return w.const.hop_rtt * ln.rtt_ms + w.const.hop_fixed_ms + nbytes / (ln.mb_per_s * 1e6) * 1e3
 
 
-def hops_ms(stages: list, w: World, tokens: int = 1) -> list:
-    """Per stage boundary: the token ids to the other ranks of a first stage that is a group (index 0), the hidden
-    state from the leader of stage s to every rank of stage s + 1, and the head results back to the coordinator (last;
-    every rank of the last stage is another process than the coordinator, except rank 0 of a layout of one stage)."""
-    coord = stages[0].hosts[0]
-    out = [max([hop_ms(coord, h, w, tokens * TOKEN_BYTES + FRAME_HEADER) for h in stages[0].hosts[1:]], default=0.0)]
+def hop_frames(stages: list, w: World, tokens: int = 1, first: bool | None = None) -> list:
+    """Per stage boundary the frames of one step as (from, to, bytes): the token ids to the other ranks of a first
+    stage that is a group (index 0), the hidden state from the leader of stage s to every rank of stage s + 1, and the
+    head results back to the coordinator (last; every rank of the last stage is another process than the coordinator,
+    except rank 0 of a layout of one stage). first: the first step of a request, whose head result carries the rank's
+    share of the first logits; by default a step of more than one token."""
+    first = tokens > 1 if first is None else first
+    coord, last = stages[0].hosts[0], stages[-1]
+    out = [[(coord, h, tokens * TOKEN_BYTES + FRAME_HEADER) for h in stages[0].hosts[1:]]]
     for a, b in zip(stages, stages[1:]):
-        out.append(max(hop_ms(a.hosts[0], h, w, w.shape.frame_bytes(tokens)) for h in b.hosts))
-    back = [h for i, h in enumerate(stages[-1].hosts) if i or len(stages) > 1]
-    out.append(max([hop_ms(h, coord, w, FRAME_HEADER) for h in back], default=0.0))
+        out.append([(a.hosts[0], h, w.shape.frame_bytes(tokens)) for h in b.hosts])
+    logits = w.shape.first_logits_bytes if first else 0
+    out.append([(h, coord, FRAME_HEADER + round((last.shares[i] if last.group else 1.0) * logits))
+                for i, h in enumerate(last.hosts) if i or len(stages) > 1])
     return out
+
+
+def hops_ms(stages: list, w: World, tokens: int = 1, first: bool | None = None) -> list:
+    """Per stage boundary the time of its slowest frame on an idle link (hop_frames says which frames)."""
+    return [max([hop_ms(a, b, w, n) for a, b, n in fr], default=0.0) for fr in hop_frames(stages, w, tokens, first)]
 
 
 def tau1_ms(stages: list, w: World, tokens: int = 1, pair: bool = False) -> float:
@@ -163,15 +175,15 @@ def tau1_ms(stages: list, w: World, tokens: int = 1, pair: bool = False) -> floa
     return sum(stage_ms(s, w, tokens) * (f if s.group else 1.0) for s in stages) + sum(hops_ms(stages, w, tokens))
 
 
-def busy_ms(stages: list, w: World) -> dict:
+def busy_ms(stages: list, w: World, shared: bool = True) -> dict:
     """U_h: compute per token of every host, summed over its stages, times its contention factor when it holds
-    more than one stage."""
+    more than one stage. shared=False leaves the factor out: with one request in flight its stages never overlap."""
     u, n = {}, {}
     for st in stages:
         for i, h in enumerate(st.hosts):
             u[h] = u.get(h, 0.0) + rank_compute_ms(st, i, w)
             n[h] = n.get(h, 0) + 1
-    return {h: v * (w.profiles[h].contention if n[h] > 1 else 1.0) for h, v in u.items()}
+    return {h: v * (w.profiles[h].contention if n[h] > 1 and shared else 1.0) for h, v in u.items()}
 
 
 def held_ms(stages: list, w: World, pair: bool = False, shared: bool = True) -> dict:

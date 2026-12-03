@@ -24,7 +24,9 @@ from ...placement.budget import device_of, machine_budget
 from ...placement.cost import Constants, HostProfile, Link, Shape, World
 from ...placement.search import GB, Host, ModelBytes, Options, Result, search
 from . import profile as prof
-from .plan import (MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
+from . import runconfig
+from .autoargs import add_arguments  # noqa: F401 - the name callers know
+from .plan import (MAX_SLOTS, MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
                    placement_from_dict, plan, workspace_bytes)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -64,8 +66,36 @@ def remote_dims(peer: dict, model_path: str, timeout: float = 120.0) -> Dims:
     raise RuntimeError(f"{peer.get('name')} could not read {model_path}: {(r.stderr or r.stdout).strip()[-300:]}")
 
 
-def model_bytes(model: str, d: Dims, opt: Options) -> ModelBytes:
-    """The bytes of the model as the engine planner counts them, per layer (a GGUF file may mix quant types)."""
+def rank_bytes_of(d: Dims, opt: Options, pair: bool = False):
+    """ModelBytes.rank_bytes for search(): the footprint of every rank of one stage exactly as plan.plan counts it
+    (weights by share, the KV heads its query heads need, its workspace, the MPS heap only for a large tensor). The
+    stage is planned inside a placement whose other layers sit on stand-in ranks without a budget."""
+    cache: dict = {}
+
+    def rank_bytes(l0, l1, embed, head, k, heads, devices):
+        key = (l0, l1, embed, head, k, heads, devices)
+        if key not in cache:
+            ranks = [{"host": f"r{i}", "device": dev, "port": 1, "weight": hd} for i, (hd, dev) in enumerate(zip(heads, devices))]
+            stages = []
+            if l0 > 0:
+                stages.append({"name": "before", "layers": [0, l0], "embed": True, "ranks": [{"host": "x0", "device": "cpu", "port": 1}]})
+            stages.append(dict({"name": "t", "layers": [l0, l1], "ranks": ranks}, **({"embed": True} if embed else {}),
+                               **({"lm_head": True} if head else {})))
+            if l1 < d.n_layers:
+                stages.append({"name": "after", "layers": [l1, d.n_layers], "lm_head": True, "ranks": [{"host": "x1", "device": "cpu", "port": 1}]})
+            y = {"model": "m", "coordinator": {"host": stages[0]["ranks"][0]["host"]}, "reduce_dtype": opt.reduce_dtype,
+                 "max_seq_len": opt.max_seq_len, "prefill_max": opt.prefill_max, "granule": opt.granule, "allow_mixed_devices": True,
+                 "stages": stages}
+            specs = plan(d, placement_from_dict(y), check_budget=False, kv_slots=k, pair=pair and k >= 2)
+            cache[key] = tuple(sp.planned["footprint"] for sp in specs if sp.stage_name == "t")
+        return cache[key]
+
+    return rank_bytes
+
+
+def model_bytes(model: str, d: Dims, opt: Options, pair: bool = False) -> ModelBytes:
+    """The bytes of the model as the engine planner counts them, per layer (a GGUF file may mix quant types), and
+    the engine's own count of a stage (rank_bytes), which the search uses to place cuts and heads."""
     layer = []
     hu = 1
     for i in range(d.n_layers):
@@ -78,7 +108,7 @@ def model_bytes(model: str, d: Dims, opt: Options) -> ModelBytes:
     return ModelBytes(model=model, layer_bytes=tuple(layer), kv_layer_bytes=d.n_kv_heads * d.kv_cache_per_head(opt.max_seq_len),
                       embed_bytes=d.vocab * u.embed_row, head_bytes=d.vocab * u.head_row, workspace_bytes=ws,
                       head_extra_bytes=ws_head - ws + 2 * d.hidden, tied=d.tied, n_heads=d.n_heads, n_kv_heads=d.n_kv_heads,
-                      head_unit=hu, process_bytes=dict(PROCESS_OVERHEAD), mps_floor=MPS_HEAP)
+                      head_unit=hu, process_bytes=dict(PROCESS_OVERHEAD), mps_floor=MPS_HEAP, rank_bytes=rank_bytes_of(d, opt, pair))
 
 
 def verifier(d: Dims, pair: bool = False):
@@ -167,6 +197,19 @@ def workload_tokens(prompts: list, tok=None) -> tuple:
                  else f"estimated: 4 characters per token plus {CHAT_TOKENS}, a short answer of {EVAL_TOKENS} tokens")
 
 
+def check_workload(wl: list, limits: list, prefill_max: int, max_seq_len: int) -> None:
+    """The coordinator refuses a prompt longer than prefill_max, and a prompt plus its requested tokens beyond
+    max_seq_len (hybrid.Coordinator). A plan for such a workload would start a run that fails. limits: the tokens
+    each request asks for (the engine checks the request, not what the answer turned out to be)."""
+    for i, ((n, _), cap) in enumerate(zip(wl, limits)):
+        if n > prefill_max:
+            raise ValueError(f"request {i + 1} of the workload has a prompt of {n} tokens; the placement is planned for prompts "
+                             f"of {prefill_max} tokens at most (prefill_max)")
+        if n + cap > max_seq_len:
+            raise ValueError(f"request {i + 1} of the workload has {n} prompt tokens and asks for {cap}: more than the context "
+                             f"of {max_seq_len} tokens (--max-seq-len)")
+
+
 # ---- the plan ----------------------------------------------------------------------------------------------------------
 def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, peers_path: str = "~/.nocturne/peers.yaml",
               requester: str | None = None, budgets: dict | None = None, k_max: int = 4, allow_extra_hosts: bool = False,
@@ -183,13 +226,15 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
     requester = requester or next((h for h in hosts if not known[h].get("ssh")), hosts[0])
     if requester not in hosts:
         raise ValueError(f"the requester {requester} must be one of the hosts {hosts}")
+    if not 1 <= k <= MAX_SLOTS:
+        raise ValueError(f"--k must be 1 to {MAX_SLOTS} (the engine's limit on --slots), got {k}")
     k_max = max(k_max, k)
     opt = Options(k=k, k_max=k_max, max_seq_len=max_seq_len, prefill_max=prefill_max, allow_extra_hosts=allow_extra_hosts)
     model_path = model_dir_of(model, peers, requester)
     if dims is None:
         rp = dict(known[requester], name=requester)
         dims = remote_dims(rp, model_path) if rp.get("ssh") else dims_of(model_path)
-    mb = model_bytes(model, dims, opt)
+    mb = model_bytes(model, dims, opt, pair)
     devices = {h: device_of(known[h]) for h in hosts}
     budget_note = {}
     host_list = []
@@ -219,16 +264,17 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         raw_links = {"links": {}}
     const, fit = (constants, {"source": "given by the caller"}) if constants else load_constants()
     w = World({h: host_profile(h, raw_profiles[h], dims.n_layers) for h in hosts}, links_of(raw_links["links"]),
-              Shape(dims.n_layers, dims.hidden), const)
+              Shape(dims.n_layers, dims.hidden, first_logits_bytes=dims.vocab * 2), const)      # a run asks the head for the first logits, bf16
 
     wl, wl_info = None, None
     wpath = Path(workload) if workload else (DEFAULT_WORKLOAD if DEFAULT_WORKLOAD.exists() else None)
     if workload_tokens_file:
         tj = json.loads(Path(workload_tokens_file).read_text())
-        wl = [tuple(x) for x in tj["requests"]]
-        wl_info = {"file": workload_tokens_file, "tokens": tj.get("source", "given as token counts")}
+        wl = [(int(n), int(g)) for n, g in tj["requests"]]
+        wl_info = {"file": workload_tokens_file, "tokens": tj.get("source", "given as token counts"),
+                   "lengths_sha256": runconfig.lengths_sha256(wl)}
+        check_workload(wl, [g for _, g in wl], prefill_max, max_seq_len)
     elif wpath:
-        from . import runconfig
         loaded = runconfig.load_workload(wpath)
         tok = None
         if not known[requester].get("ssh"):
@@ -238,6 +284,8 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
             except Exception as e:      # noqa: BLE001 - no tokenizer on this machine: estimate, and say so
                 log(f"[plan] no tokenizer for {model} here ({type(e).__name__}); token counts of the workload are estimated")
         wl, how = workload_tokens(loaded["prompts"], tok)
+        if tok is not None:             # estimated counts are too rough to refuse a workload on
+            check_workload(wl, [int(q["n"]) for q in loaded["prompts"]], prefill_max, max_seq_len)
         wl_info = {"file": str(wpath.resolve().relative_to(ROOT)) if wpath.resolve().is_relative_to(ROOT) else str(wpath),
                    "sha256": loaded["sha256"], "name": loaded["name"], "tokens": how}
     if wl_info:
@@ -302,6 +350,8 @@ def write(plan_out: dict, out_dir: str | Path, stem: str = "plan_table") -> dict
         text = placement_text(plan_out)
         (out / "placement_auto.yaml").write_text(text)
         files.update(placement=str(out / "placement_auto.yaml"), placement_sha256=hashlib.sha256(text.encode()).hexdigest())
+    else:                               # the placement of an earlier plan in this folder is not the answer to this one
+        (out / "placement_auto.yaml").unlink(missing_ok=True)
     return files
 
 
@@ -312,25 +362,6 @@ def parse_budgets(text: str | None) -> dict:
             h, _, v = part.partition("=")
             out[h.strip()] = float(v)
     return out
-
-
-def add_arguments(ap) -> None:
-    """The planner's options, shared by `plan --auto` and `hybrid_run --auto`."""
-    ap.add_argument("--hosts", default=None, help="--auto: the hosts to plan over, comma separated (names of peers.yaml)")
-    ap.add_argument("--model", default=None, help="--auto: a model key of peers.yaml, or a path on the requester")
-    ap.add_argument("--k", type=int, default=1, help="--auto: requests in flight to plan for (the run then uses --slots K)")
-    ap.add_argument("--k-max", type=int, default=4, help="--auto: the table shows R(K) up to this K")
-    ap.add_argument("--requester", default=None, help="--auto: the host with the prompt; it coordinates and holds the first stage "
-                    "(default: the operator's own entry in peers.yaml)")
-    ap.add_argument("--budget", default=None, help="--auto: memory budgets in GB, host=GB comma separated (default: the machine policy)")
-    ap.add_argument("--allow-extra-hosts", action="store_true", help="--auto, experiments only: a group larger than the smallest "
-                    "one that holds the model may be chosen for speed. The record says when it was used")
-    ap.add_argument("--reprofile", action="store_true", help="--auto: measure the compute profile of every host again")
-    ap.add_argument("--workload-tokens", default=None, help="--auto: a JSON file {\"requests\": [[prompt tokens, generated tokens], ...]} "
-                    "in place of counting the workload's tokens")
-    ap.add_argument("--profiles", default=None, help="--auto: a JSON file of host profiles in place of the benchmark")
-    ap.add_argument("--links", default=None, help="--auto: a JSON file of link profiles in place of the measurement")
-    ap.add_argument("--max-seq-len", type=int, default=4096, help="--auto: context length of the placement")
 
 
 def from_args(a, workload: str | None = None, log=print) -> dict:

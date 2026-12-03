@@ -6,7 +6,6 @@ import json
 import re
 import shutil
 import subprocess
-import threading
 import time
 from pathlib import Path
 
@@ -19,7 +18,6 @@ from .runs import model_name
 K_MAX = 4
 KEEP = 30                       # plan folders kept under the jobs folder; older ones are removed
 PLAN_ID = re.compile(r"^[0-9a-f]{12}$")
-_one_plan = threading.Lock()
 MODE = {"single": "single", "PP": "PP", "interleaved": "PP", "TP": "TP", "hybrid": "hybrid"}
 
 
@@ -114,15 +112,15 @@ def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, 
     """Ask the partition planner for one model on the ticked machines. Returns the table, the choice and a plan id; a
     run started with that id plans again from the same request, the cached compute profiles and the same link numbers."""
     v = request(req, peers_path, latest)
-    busy = jobs.active_runs()
-    if busy:
-        raise JobError(f"run {busy[0]['run_id']} is in flight; a plan probes the links and may time the machines that run is measuring. Plan when it has ended")
-    if not _one_plan.acquire(blocking=False):
-        raise JobError("another plan is being made; the link probe uses one port")
+    if not jobs.machines.acquire(blocking=False):       # the same lock as the start of a run: neither starts while the other holds it
+        raise JobError("another plan is being made, or a run is starting; the link probe uses one port")
     try:
+        busy = jobs.active_runs()
+        if busy:
+            raise JobError(f"run {busy[0]['run_id']} is in flight; a plan probes the links and may time the machines that run is measuring. Plan when it has ended")
         return _decide(v, peers_path, run)
     finally:
-        _one_plan.release()
+        jobs.machines.release()
 
 
 def _decide(v: dict, peers_path: str, run) -> dict:

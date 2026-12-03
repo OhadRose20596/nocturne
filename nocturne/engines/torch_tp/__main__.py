@@ -47,7 +47,7 @@ def main(argv=None):
                     "candidate table and choose a placement; needs --hosts and --model")
     pl.add_argument("--out", default=None, help="--auto: where plan_table.json, .csv, .md and placement_auto.yaml go (default: here)")
     pl.add_argument("--workload", default=None, help="--auto: the workload file the rate is predicted for")
-    from .autoplan import add_arguments
+    from .autoargs import add_arguments
     add_arguments(pl)
     la = sub.add_parser("launch")
     la.add_argument("--placement", required=True); la.add_argument("--peers", default="~/.nocturne/peers.yaml")

@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.request
 
+from ..engines.torch_tp.transport import is_wildcard
 from .peers import PEERS_PATH
 from .server import CODE, App, serve
 from .store import Store
@@ -61,7 +62,7 @@ def main(argv=None) -> int:
     ap.add_argument("--placement-v1", action="store_true", help="the New run page uses automatic placement v1 (memory only, expected "
                     "times from past runs) in place of the partition planner (docs/PLANNER.md)")
     a = ap.parse_args(argv)
-    if a.host in ("0.0.0.0", "::"):
+    if is_wildcard(a.host):             # every spelling of all addresses: 0.0.0.0, 0, 0x0, ::, empty
         ap.error("choose one address on purpose; this page starts processes and has no authentication (ADR-009)")
     try:
         srv, url = serve(None, a.host, a.port)

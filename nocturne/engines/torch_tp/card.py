@@ -199,11 +199,13 @@ def same_workload(rec: dict) -> bool:
     ran = rec.get("workload") or {}
     if not basis:
         return True                       # a steady state prediction: nothing workload specific to compare
-    if not ran.get("sha256"):
-        return False
     if basis.get("sha256"):
-        return basis["sha256"] == ran["sha256"]
-    return basis.get("requests") in (None, ran.get("prompts"))        # token counts given by hand: the same number of requests
+        return basis["sha256"] == ran.get("sha256")
+    # token counts given by hand: the run must have had the same prompt and generated lengths, in the same order
+    pairs = [(p.get("prompt_n"), len(p.get("tokens") or [])) for p in rec.get("prompts") or []]
+    if not basis.get("lengths_sha256") or not pairs or any(not n or not g for n, g in pairs):
+        return False
+    return basis["lengths_sha256"] == runconfig.lengths_sha256(pairs)
 
 
 def prediction_html(data: dict) -> str:

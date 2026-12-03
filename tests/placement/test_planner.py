@@ -8,10 +8,11 @@ import pytest
 
 from nocturne.placement import table
 from nocturne.placement.cost import (FRAME_HEADER, Constants, HostProfile, Link, Shape, Stage, World, allreduce_ms, allreduces, busy_ms,
-                                     bytes_per_token, held_ms, hop_ms, hops_ms, layers_ms, link_ms, rank_compute_ms, rate, recommend_k,
+                                     bytes_per_token, held_ms, hop_frames, hop_ms, hops_ms, layers_ms, link_ms, rank_compute_ms, rate, recommend_k,
                                      stage_ms, tau1_ms, ttft_ms)
-from nocturne.placement.search import (GB, MORE_HOSTS, NO_GROUP, SLOWER, Host, ModelBytes, Options, brute_partition, choose, group_heads,
-                                       partition, placement_of, rank_footprint, search, stage_bytes)
+from nocturne.placement.search import (GB, MORE_HOSTS, NO_GROUP, SLOWER, Host, ModelBytes, Options, brute_partition, choose, fits_one,
+                                       group_heads, layout_candidate, partition, placement_of, rank_footprint, search, stage_bytes,
+                                       subset_candidates)
 from nocturne.placement.sim import simulate
 
 ZERO = Constants(alpha=0.0, delta_ms=0.0, hop_rtt=0.0, hop_fixed_ms=0.0, tp_fixed_ms=0.0, pair_step=1.6)
@@ -438,3 +439,156 @@ def test_the_table_has_a_row_per_candidate_with_the_chosen_one_first():
                                  "reason": res.reason, "allow_extra_hosts": False, "hosts": {"req": 5.0, "b": 9.5, "c": 9.5}})
     assert MORE_HOSTS in md and "Smallest group that holds the model: 2 hosts" in md and "| 1 | yes | PP |" in md
     assert "—" not in md and "–" not in md
+
+
+# ---- after the Codex review (experiments/session12_planner/REVIEW_CODEX.md) ------------------------------------------------
+def test_a_link_carries_one_frame_at_a_time_so_the_rate_stays_under_what_it_can_carry():
+    # two stages of 1 ms, a hidden state of 10 kB, 1 MB/s: the link carries 99.76 tokens per second, whatever K is
+    w = World({"a": HostProfile("a", 1.0, 0.0), "b": HostProfile("b", 1.0, 0.0)}, {("a", "b"): Link(0.0, 1.0), ("b", "a"): Link(0.0, 1.0)},
+              Shape(2, 5000), ZERO)
+    st = pp(("a", 0, 1), ("b", 1, 2))
+    cap = rate(st, w, 4)
+    assert cap.limit == "link a -> b" and cap.tokens_per_s == pytest.approx(1e6 / 10024)
+    for k in (2, 4, 8):
+        got = simulate(st, w, [(1, 50)] * k, k)["tokens_per_s"]
+        assert 0.97 * cap.tokens_per_s < got <= cap.tokens_per_s
+    alone = simulate(st, w, [(1, 50)], 1)["tokens_per_s"]                    # one request never waits for its own frames
+    assert alone == pytest.approx(1e3 / tau1_ms(st, w), rel=1e-6)
+
+
+def test_the_token_of_one_rank_is_with_the_coordinator_when_its_step_ends():
+    w = World({"a": HostProfile("a", 10.0, 0.0)}, {}, Shape(1, 64), ZERO)
+    r = simulate([Stage(("a",), (0, 1), embed=True, head=True)], w, [(1, 1)] * 2, 2)
+    assert [x["first_token_ms"] for x in r["requests"]] == [10.0, 20.0] and r["ttft_ms_mean"] == 15.0 and r["wall_s"] == pytest.approx(0.020)
+
+
+def test_a_pair_goes_through_pipeline_stages_one_frame_after_the_other():
+    w = World({"a": HostProfile("a", 10.0, 0.0), "b": HostProfile("b", 10.0, 0.0)}, {("a", "b"): Link(0.0, 1e6), ("b", "a"): Link(0.0, 1e6)},
+              Shape(2, 64), ZERO)
+    r = simulate(pp(("a", 0, 1), ("b", 1, 2)), w, [(1, 1)] * 2, 2, pair=True)
+    assert [x["end_ms"] for x in r["requests"]] == pytest.approx([20.0, 30.0], abs=1e-3)       # not 40 and 40
+    # a pipeline stage in front of a TP group: the group waits for both frames and runs them as a pair
+    w3 = world({"a": 10.0, "b": 10.0, "c": 10.0}, rtt=0.0, mb=1e6, const=ZERO, n_layers=2)
+    hy = [Stage(("a",), (0, 1), embed=True), Stage(("b", "c"), (1, 2), (0.5, 0.5), head=True)]
+    r = simulate(hy, w3, [(1, 1)] * 2, 2, pair=True)
+    assert [x["end_ms"] for x in r["requests"]] == pytest.approx([20.0 + 1.6 * 5.0] * 2, abs=1e-3)
+
+
+def test_the_first_step_of_a_request_brings_the_first_logits_back():
+    w = world({"a": 1.0, "b": 1.0, "c": 1.0}, rtt=0.0, mb=1.0, const=ZERO, hidden=100)
+    w.shape = Shape(12, 100, first_logits_bytes=300_000)
+    st = pp(("a", 0, 6), ("b", 6, 12))
+    assert hop_frames(st, w, 1)[-1] == [("b", "a", FRAME_HEADER)]                                  # a decode step: the header
+    assert hop_frames(st, w, 8)[-1] == [("b", "a", FRAME_HEADER + 300_000)] == hop_frames(st, w, 1, first=True)[-1]
+    assert hops_ms(st, w, 8)[-1] - hops_ms(st, w, 8, first=False)[-1] == pytest.approx(300.0)      # 300 kB at 1 MB/s
+    assert ttft_ms(st, w, 8) - tau1_ms(st, w, 8) == 0.0 and tau1_ms(st, w) == pytest.approx(12.0 + (224 + 24) / 1e3)
+    grp = [Stage(("a",), (0, 6), embed=True), Stage(("b", "c"), (6, 12), (0.25, 0.75), head=True)]
+    assert hop_frames(grp, w, 8)[-1] == [("b", "a", FRAME_HEADER + 75_000), ("c", "a", FRAME_HEADER + 225_000)]      # every rank its rows
+    assert hop_frames([Stage(("a",), (0, 12), embed=True, head=True)], w, 8)[-1] == []             # one rank sends nothing
+    one = simulate(st, w, [(8, 3)], 1)["requests"][0]
+    assert one["first_token_ms"] == pytest.approx(tau1_ms(st, w, 8)) and one["end_ms"] - one["first_token_ms"] == pytest.approx(2 * tau1_ms(st, w))
+
+
+def test_a_cut_that_is_best_for_long_prompts_survives_the_cut_search():
+    # a decodes fast and is slow per prompt token, b the other way. By decode time alone only the split 3 and 1 was kept.
+    w = World({"a": HostProfile("a", 1.0, 1.0), "b": HostProfile("b", 2.0, 0.01)}, {("a", "b"): Link(1.0, 100.0), ("b", "a"): Link(1.0, 100.0)},
+              Shape(4, 64))
+    mb = ModelBytes(model="four", layer_bytes=tuple([1.0 * GB] * 4), kv_layer_bytes=0.0, embed_bytes=0.0, head_bytes=0.0, workspace_bytes=0.0)
+    hs = {h.name: h for h in hosts(a=100.0, b=100.0)}
+    ok = lambda *a: {"ok": True, "hosts": {}}                                # noqa: E731
+    for workload in ([(64, 1)], [(64, 4), (8, 30)], [(2, 200)]):
+        c = layout_candidate([(hs["a"],), (hs["b"],)], hs, mb, w, Options(k=1), 1, workload, ok)
+        best = max((simulate(pp(("a", 0, cut), ("b", cut, 4)), w, workload, 1)["tokens_per_s"], cut) for cut in (1, 2, 3))
+        assert c.objective == pytest.approx(best[0]) and c.stages[0].layers == (0, best[1]), workload
+    long_prompt = layout_candidate([(hs["a"],), (hs["b"],)], hs, mb, w, Options(k=1), 1, [(64, 1)], ok)
+    assert long_prompt.stages[0].layers == (0, 1) and long_prompt.objective == pytest.approx(13.70, abs=0.01)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_the_dynamic_programme_with_three_numbers_finds_what_trying_every_split_finds(seed):
+    rnd = random.Random(500 + seed)
+    n_layers, n_stages = rnd.randint(4, 9), rnd.randint(2, 4)
+    tab = {(i, a, b): (rnd.uniform(1, 9) * (b - a), rnd.uniform(1, 9) * (b - a), rnd.uniform(0, 1) * (b - a)) if rnd.random() > 0.1 else None
+           for i in range(n_stages) for a in range(n_layers) for b in range(a + 1, n_layers + 1)}
+    cost = lambda i, a, b: tab[(i, a, b)]                                    # noqa: E731
+    got, want = partition(n_layers, n_stages, cost), brute_partition(n_layers, n_stages, cost)
+    assert [(round(x, 9), round(y, 9), round(z, 9), cuts) for x, y, z, cuts in got] == [(round(x, 9), round(y, 9), round(z, 9), cuts) for x, y, z, cuts in want]
+    for pt in want:                                                          # nothing on the front is beaten in all three
+        assert not any(q is not pt and all(q[j] <= pt[j] for j in range(3)) and q[:3] != pt[:3] for q in want)
+
+
+def test_every_member_of_a_middle_tp_group_leads_it_once():
+    # a, then the group of b and c, then d. The leader of the group sends the hidden state to d, and the link b to d is bad.
+    w = world({"a": 1.0, "b": 1.0, "c": 1.0, "d": 1.0}, rtt=1.0, mb=10.0, hidden=100, n_layers=4)
+    w.links[("b", "d")] = Link(100.0, 1.0)
+    mb = ModelBytes(model="four", layer_bytes=tuple([1.0 * GB] * 4), kv_layer_bytes=0.0, embed_bytes=0.0, head_bytes=0.0, workspace_bytes=0.0,
+                    n_heads=4, n_kv_heads=2)
+    hs = {h.name: h for h in hosts(a=100.0, b=100.0, c=100.0, d=100.0)}
+    ok = lambda *a: {"ok": True, "hosts": {}}                                # noqa: E731
+    cands = subset_candidates(("a", "b", "c", "d"), hs, mb, w, Options(k=1, interleave=False), 1, None, ok, 720)
+    mid = {c.stages[1].hosts: c for c in cands if len(c.stages) == 3 and c.stages[1].group and c.stages[2].hosts == ("d",)}
+    assert set(mid) == {("b", "c"), ("c", "b")}                              # both leaders, where only the first was built
+    assert mid[("b", "c")].tau1_ms - mid[("c", "b")].tau1_ms > 40.0          # c leads: the bad link is not used
+    last = [c.stages[2].hosts for c in cands if len(c.stages) == 3 and c.stages[2].group and c.stages[2].hosts in (("c", "d"), ("d", "c"))
+            and c.stages[1].hosts == ("b",)]
+    assert len(last) == 1                                                    # the last stage sends nothing on: one order is enough
+    assert all(c.stages[0].hosts[0] == "a" for c in cands if c.stages)       # the requester leads the first stage in every layout
+
+
+def test_with_extra_hosts_allowed_k_is_capped_by_the_group_that_is_chosen():
+    mb = dataclasses.replace(MB, kv_layer_bytes=0.1 * GB)                    # the KV caches of one request: 1.2 GB over the model
+    w = world({"a": 5.0, "b": 5.0, "c": 5.0})
+    hs = hosts(a=7.0, b=7.0, c=7.0)
+    two = search(hs, "a", mb, w, Options(k=4))
+    assert two.n_min == 2 and two.k == 1 and two.chosen.n_hosts == 2 and "do not fit this group" in two.reason
+    three = search(hs, "a", mb, w, Options(k=4, allow_extra_hosts=True))
+    assert three.n_min == 2 and three.k == 4 and three.chosen.n_hosts == 3 and three.chosen.k == 4 and "lowered" not in three.reason
+    assert three.chosen.rates[3] is not None
+    tight = search(hosts(a=7.0, b=7.0, c=3.0), "a", mb, w, Options(k=4, allow_extra_hosts=True))
+    assert tight.k == 3 and tight.chosen.n_hosts == 3 and "do not fit any group of these hosts" in tight.reason
+
+
+def test_the_compute_of_a_host_with_two_stages_has_no_contention_at_one_request():
+    w = world({"a": 5.0, "b": 5.0}, rtt=0.0, const=ZERO, contention={"a": 2.0, "b": 2.0})
+    il = pp(("a", 0, 2), ("b", 2, 4), ("a", 4, 6), ("b", 6, 12))
+    assert busy_ms(il, w, shared=False) == {"a": 20.0, "b": 40.0} and busy_ms(il, w) == {"a": 40.0, "b": 80.0}
+    one = search(hosts(a=7.5, b=7.5), "a", MB, w, Options(k=1))
+    il1 = next(c for c in one.candidates if c.form == "interleaved" and c.feasible)
+    assert il1.busy_ms == busy_ms(il1.stages, w, shared=False)               # what the table and the run card show for K = 1
+    two = search(hosts(a=7.5, b=7.5), "a", MB, w, Options(k=2))
+    il2 = next(c for c in two.candidates if c.form == "interleaved" and c.feasible)
+    assert il2.busy_ms == busy_ms(il2.stages, w)
+
+
+def test_tp_shares_with_the_engines_bytes_lower_a_cap_and_then_try_every_allocation():
+    # the bytes of a rank as an engine would count them: 0.2 GB per head, and 0.5 GB more for both ranks when the cut
+    # is not at a KV head boundary (every second head)
+    def rank_bytes(l0, l1, embed, head, k, heads, devices):
+        cut_bad = len(heads) > 1 and heads[0] % 2 == 1
+        return tuple(0.2 * GB * h + (0.5 * GB if cut_bad else 0.0) for h in heads)
+    mb = ModelBytes(model="six", layer_bytes=(1.2 * GB,), kv_layer_bytes=0.0, embed_bytes=0.0, head_bytes=0.0, workspace_bytes=0.0, n_heads=6,
+                    n_kv_heads=3, rank_bytes=rank_bytes)
+    w = world({"a": 1.0, "b": 1.0}, n_layers=1)
+    args = (0, 1, True, True, mb, w, 1, 0.0)
+    assert group_heads(hosts(a=9.0, b=9.0), *args) == [3, 3]                 # by speed, memory allows it
+    assert group_heads(hosts(a=0.9, b=9.0), *args) == [2, 4]                 # a is over with 3 heads: its cap goes down
+    # 3 and 3 is over on both sides (1.1 GB each), so both caps go down and no share by speed is left; 2 and 4 fits
+    assert group_heads(hosts(a=1.06, b=1.06), *args) == [2, 4]
+    assert group_heads(hosts(a=0.5, b=0.5), *args) is None                   # far over: not tried one by one
+    assert group_heads(hosts(a=0.9, b=0.7), *args) is None
+    assert fits_one(Host("x", "cuda", 1.3), mb) and not fits_one(Host("x", "cuda", 1.1), mb)
+
+
+def test_a_split_the_memory_check_rejects_gives_way_to_the_next_best_split():
+    # a is faster, so by R(1) it should take 11 of 12 layers, then 10, then 9. The checker refuses 11 and nothing else.
+    w = world({"a": 2.0, "b": 5.0})
+    seen = []
+
+    def no_eleven(stages, placement, k):
+        seen.append(stages[0].n_layers)
+        return {"ok": False, "error": "eleven"} if stages[0].n_layers == 11 else {"ok": True, "hosts": {}}
+    res = search(hosts(a=12.0, b=8.0), "a", MB, w, Options(k=1, interleave=False), verify=no_eleven)
+    pp_c = next(c for c in res.candidates if c.form == "PP")
+    assert layers_of(pp_c) == [(("a",), (0, 10)), (("b",), (10, 12))] and pp_c.margin == 0.0 and pp_c.feasible      # the next split at the full budget
+    assert seen[:2] == [11, 10]
+

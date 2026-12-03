@@ -519,6 +519,44 @@ def test_no_plan_is_made_while_a_run_is_in_flight_and_one_plan_at_a_time(plan_en
     assert planner.decide({"model": model}, peers, run=fake_planner({}))["chosen"] is not None      # the lock is free again
 
 
+def test_no_run_starts_while_a_plan_is_being_made_and_no_plan_while_a_run_starts(plan_env, monkeypatch):
+    model, peers = plan_env
+    started = []
+    monkeypatch.setattr(jobs, "active_runs", lambda: [])
+    monkeypatch.setattr(jobs.subprocess, "Popen", lambda *a, **k: started.append(a) or types.SimpleNamespace(pid=1))
+
+    def during(argv):                                                       # a second tab presses Start run while the plan is at work
+        with pytest.raises(jobs.JobError, match="a plan is being made"):
+            jobs.launch({"placement": "x"}, None, [], peers)
+        return fake_planner({})(argv)
+    assert planner.decide({"model": model}, peers, run=during)["chosen"] is not None and not started
+    assert jobs.machines.acquire(blocking=False)                            # the plan gave the lock back
+    jobs.machines.release()
+    with pytest.raises(jobs.JobError) as e:                                 # after the plan a launch gets to its own checks
+        jobs.launch({"placement": "no such file"}, None, [], peers)
+    assert "a plan is being made" not in str(e.value) and not started
+
+    def starting(params, peers_path, now=None):                             # the other way: a plan arrives while a run starts
+        with pytest.raises(jobs.JobError, match="a run is starting"):
+            planner.decide({"model": model}, peers, run=fake_planner({}))
+        raise jobs.JobError("stopped by the test")
+    monkeypatch.setattr(jobs, "build", starting)
+    with pytest.raises(jobs.JobError, match="stopped by the test"):
+        jobs.launch({}, None, [], peers)
+    assert jobs.machines.acquire(blocking=False)
+    jobs.machines.release()
+
+
+def test_the_dashboard_refuses_every_spelling_of_all_addresses(monkeypatch):
+    from nocturne.dashboard import __main__ as entry
+    reached = []
+    monkeypatch.setattr(entry, "serve", lambda *a, **k: reached.append(a) or (_ for _ in ()).throw(OSError("not in a test")))
+    for every in ("0.0.0.0", "0", "0x0", "::", ""):
+        with pytest.raises(SystemExit):
+            entry.main(["--host", every, "--port", "1"])
+    assert not reached
+
+
 def test_old_plan_folders_are_removed_and_other_folders_are_left(plan_env):
     model, peers = plan_env
     d = planner.plans_dir()

@@ -242,3 +242,9 @@ def warmup_requests(n: int, warmup: dict | None = None) -> list[dict]:
     """The job's warm-up list: n copies of the warm-up prompt, each a fixed number of tokens."""
     wu = warmup or DEFAULT_WARMUP
     return [{"id": f"warmup_{i + 1}", "kind": "warmup", "prompt": wu["prompt"], "n": int(wu["n"]), "ignore_eos": True} for i in range(n)]
+
+
+def lengths_sha256(pairs: list) -> str:
+    """A hash of the ordered (prompt tokens, generated tokens) of the requests of a workload: what the planner's
+    simulation was given, and what the run card compares a run with when the prediction came from token counts."""
+    return hashlib.sha256(json.dumps([[int(n), int(g)] for n, g in pairs]).encode()).hexdigest()

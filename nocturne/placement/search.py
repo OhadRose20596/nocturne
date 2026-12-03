@@ -8,8 +8,11 @@ chooses one. The rule of 2026-12-03 (Ohad): group size first, then speed.
   A TP group is chosen only where no pipeline fits on the same number of hosts.
 Candidates per group of hosts: a pipeline for every order (layer counts by dynamic programming), every layout with one
 or more TP groups of two or three hosts (shares by speed under memory), and the best pipeline with two stages per host.
-Memory: the byte model here places the cuts; `verify` (the engine planner, plan.plan with kv_slots = K) has the last
-word. A candidate it rejects is built again with a margin on every budget, and listed with its reason if that fails."""
+Memory: the bytes of every rank of a stage come from ModelBytes.rank_bytes when the caller gives it (the engine
+planner's own numbers, so the search discards no split the engine would accept), else from the byte model of this file
+(tests on synthetic hosts). `verify` (the engine planner, plan.plan with kv_slots = K) has the last word. A split it
+rejects gives way to the next best split, then to a margin on every budget; a candidate is listed with the reason if
+all fail."""
 from dataclasses import dataclass, field
 from itertools import combinations, permutations
 
@@ -19,6 +22,8 @@ from .sim import simulate
 
 GB = 1e9
 MARGINS = (0.0, 0.03, 0.08)
+TRIES = 6                    # splits of one layout that are sent to the memory check, best first
+ENUM_MAX = 120               # head allocations of a TP group that are tried one by one when the shares by speed do not fit
 MORE_HOSTS = "not chosen: more hosts than needed"
 NO_GROUP = "not chosen: a pipeline fits on these hosts, so no TP group is needed"
 SLOWER = "not chosen: predicted no faster than the chosen layout"
@@ -48,6 +53,9 @@ class ModelBytes:
     head_unit: int = 1           # query heads per cut that a row split layer allows (K quants: 2 for Qwen2.5)
     process_bytes: dict = field(default_factory=dict)        # device type -> bytes of one more rank process
     mps_floor: float = 0.0
+    # (l0, l1, embed, head, k, heads per rank, device per rank) -> bytes of every rank of that stage as the engine
+    # planner counts them (its footprint, without the process). None: the byte model of this file
+    rank_bytes: object = None
 
     @property
     def n_layers(self) -> int:
@@ -135,31 +143,49 @@ def rank_footprint(mb: ModelBytes, device: str, planned: float) -> float:
     return max(planned, mb.mps_floor if _dev(device) == "mps" else 0.0) + mb.process_bytes.get(_dev(device), 0.0)
 
 
+def footprints(mb: ModelBytes, l0: int, l1: int, embed: bool, head: bool, k: int, heads: tuple, devices: tuple) -> list:
+    """What every rank of one stage costs its host, without the process. heads: query heads per rank (one rank holds
+    all of them)."""
+    if mb.rank_bytes is not None:
+        return list(mb.rank_bytes(l0, l1, embed, head, k, tuple(heads), tuple(devices)))
+    one = len(heads) == 1
+    return [max(stage_bytes(mb, l0, l1, embed, head, k, 1.0 if one else hd / mb.n_heads), mb.mps_floor if _dev(dev) == "mps" else 0.0)
+            for hd, dev in zip(heads, devices)]
+
+
+def _process(mb: ModelBytes, device: str) -> float:
+    return mb.process_bytes.get(_dev(device), 0.0)
+
+
 def room(h: Host, margin: float = 0.0) -> float:
     return h.budget_gb * GB * (1.0 - margin)
 
 
 def fits_one(h: Host, mb: ModelBytes, margin: float = 0.0) -> bool:
-    """Can the host hold one layer at all (as a middle stage, one slot)?"""
-    return rank_footprint(mb, h.device, stage_bytes(mb, 0, 1, False, False, 1)) <= room(h, margin)
+    """Can the host hold one layer at all, as a first, a middle or a last stage with one slot?"""
+    n = mb.n_layers
+    places = [(0, 1, True, n == 1), (n - 1, n, n == 1, True)] + ([(1, 2, False, False)] if n > 2 else [])
+    return any(footprints(mb, a, b, e, hd, 1, (mb.n_heads,), (h.device,))[0] + _process(mb, h.device) <= room(h, margin)
+               for a, b, e, hd in places)
 
 
 # ---- layer counts: dynamic programming over the cuts ---------------------------------------------------------------------
 def _prune(pts: list) -> list:
-    """Keep the points no other point beats in both numbers (largest held time, sum of stage times)."""
+    """Keep the points no other point beats in every number (the last item of a point is its cuts)."""
     out = []
-    for p in sorted(pts, key=lambda p: (p[0], p[1])):
-        if not out or p[1] < out[-1][1] - 1e-12:
+    for p in sorted(pts, key=lambda p: p[:-1]):         # whatever beats p sorts before it
+        if not any(all(q[j] <= p[j] + 1e-12 for j in range(len(p) - 1)) for q in out):
             out.append(p)
     return out
 
 
 def partition(n_layers: int, n_stages: int, cost) -> list:
-    """Every split of layers [0, n_layers) into n_stages contiguous ranges that no other split beats in both the
-    largest held time of a stage and the sum of the stage times. cost(i, a, b) gives (held, time) of stage i with
-    layers [a, b), or None when it does not fit. Returns [(largest held, sum, cuts)], cuts being the end of every
-    stage. Every stage gets one layer or more."""
-    front = {0: [(0.0, 0.0, ())]}
+    """Every split of layers [0, n_layers) into n_stages contiguous ranges that no other split beats in all of: the
+    largest held time of a stage, and the sum over the stages of every further number. cost(i, a, b) gives
+    (held, time, ...) of stage i with layers [a, b), or None when it does not fit. The search gives three numbers:
+    held time, decode time, and the time a further prompt token adds. Returns [(largest held, sum, ..., cuts)], cuts
+    being the end of every stage. Every stage gets one layer or more."""
+    front: dict = {0: None}
     for i in range(n_stages):
         nxt: dict = {}
         left = n_stages - i - 1
@@ -170,7 +196,11 @@ def partition(n_layers: int, n_stages: int, cost) -> list:
                 c = cost(i, a, b)
                 if c is None:
                     continue
-                nxt.setdefault(b, []).extend((max(mx, c[0]), sm + c[1], cuts + (b,)) for mx, sm, cuts in pts)
+                if pts is None:             # the first stage
+                    nxt.setdefault(b, []).append(tuple(c) + ((b,),))
+                else:
+                    nxt.setdefault(b, []).extend((max(pt[0], c[0]),) + tuple(x + y for x, y in zip(pt[1:-1], c[1:])) + (pt[-1] + (b,),)
+                                                 for pt in pts)
         front = {b: _prune(pts) for b, pts in nxt.items()}
     return front.get(n_layers, [])
 
@@ -182,7 +212,7 @@ def brute_partition(n_layers: int, n_stages: int, cost) -> list:
         ends = cuts + (n_layers,)
         cs = [cost(i, a, b) for i, (a, b) in enumerate(zip((0,) + cuts, ends))]
         if all(c is not None for c in cs):
-            pts.append((max(c[0] for c in cs), sum(c[1] for c in cs), ends))
+            pts.append((max(c[0] for c in cs),) + tuple(sum(c[j] for c in cs) for j in range(1, len(cs[0]))) + (ends,))
     return _prune(pts)
 
 
@@ -196,6 +226,8 @@ def group_heads(hosts: list, l0: int, l1: int, embed: bool, head: bool, mb: Mode
     if units < len(hosts):
         return None
     speed = [1.0 / max(1e-9, layers_ms(w.profiles[h.name], l0, l1)) for h in hosts]
+    if mb.rank_bytes is not None:
+        return _engine_heads(hosts, l0, l1, embed, head, mb, k, margin, used, unit, units, speed)
     caps = []
     for h in hosts:
         free = room(h, margin) - (used or {}).get(h.name, 0.0) - mb.process_bytes.get(_dev(h.device), 0.0)
@@ -211,6 +243,50 @@ def group_heads(hosts: list, l0: int, l1: int, embed: bool, head: bool, mb: Mode
     return [p * unit for p in parts] if parts else None
 
 
+def _compositions(total: int, n: int):
+    """Every way to write `total` as n positive integers, in order."""
+    if n == 1:
+        yield (total,)
+        return
+    for first in range(1, total - n + 2):
+        for rest in _compositions(total - first, n - 1):
+            yield (first,) + rest
+
+
+def _engine_heads(hosts: list, l0: int, l1: int, embed: bool, head: bool, mb: ModelBytes, k: int, margin: float, used: dict | None,
+                  unit: int, units: int, speed: list) -> list | None:
+    """group_heads with the engine's bytes. The shares by speed first; a rank that is over gets a lower cap. When that
+    ends without a fit and the group is not far over, every allocation is tried and the fastest that fits is taken:
+    the bytes of a rank depend on where its heads lie (a KV head at a cut is held by both sides)."""
+    devs = tuple(h.device for h in hosts)
+    free = [room(h, margin) - (used or {}).get(h.name, 0.0) - _process(mb, h.device) for h in hosts]
+
+    def over(parts):
+        b = footprints(mb, l0, l1, embed, head, k, tuple(x * unit for x in parts), devs)
+        return [i for i in range(len(hosts)) if b[i] > free[i]], sum(b)
+
+    caps, total = [units] * len(hosts), None
+    while True:
+        parts = proportional(units, speed, caps)
+        if not parts:
+            break
+        bad, total = over(parts)
+        if not bad:
+            return [x * unit for x in parts]
+        for i in bad:
+            caps[i] = parts[i] - 1
+    n_alloc = 1
+    for j in range(1, len(hosts)):
+        n_alloc = n_alloc * (units - j) // j
+    if total is None or total > sum(free) * 1.05 or n_alloc > ENUM_MAX:
+        return None
+    fit = [parts for parts in _compositions(units, len(hosts)) if not over(parts)[0]]
+    if not fit:
+        return None
+    best = min(fit, key=lambda parts: (max(x / sp for x, sp in zip(parts, speed)), parts))
+    return [x * unit for x in best]
+
+
 # ---- building candidates -------------------------------------------------------------------------------------------------
 def _layout_cost(groups: list, mb: ModelBytes, w: World, k: int, margin: float):
     """cost(i, a, b) for partition(): stage i is one host or a TP group. Also keeps the heads it chose per range."""
@@ -222,7 +298,7 @@ def _layout_cost(groups: list, mb: ModelBytes, w: World, k: int, margin: float):
         embed, head = i == 0, i == n - 1
         if len(g) == 1:
             h = g[0]
-            if rank_footprint(mb, h.device, stage_bytes(mb, a, b, embed, head, k)) > room(h, margin):
+            if footprints(mb, a, b, embed, head, k, (mb.n_heads,), (h.device,))[0] + _process(mb, h.device) > room(h, margin):
                 return None
             st = Stage((h.name,), (a, b), embed=embed, head=head)
         else:
@@ -232,7 +308,7 @@ def _layout_cost(groups: list, mb: ModelBytes, w: World, k: int, margin: float):
             heads[(i, a, b)] = hd
             st = Stage(tuple(h.name for h in g), (a, b), tuple(x / mb.n_heads for x in hd), embed, head)
         t = stage_ms(st, w)
-        return t, t
+        return t, t, stage_ms(st, w, 2) - t         # held time, decode time, what a further prompt token adds
 
     return cost, heads
 
@@ -316,7 +392,7 @@ def _fill(c: Candidate, w: World, hosts: dict, mb: ModelBytes, opt: Options, k: 
     """Predictions of a candidate whose memory was accepted at K = k."""
     c.k = k
     c.tau1_ms = tau1_ms(c.stages, w)
-    c.busy_ms = busy_ms(c.stages, w)
+    c.busy_ms = busy_ms(c.stages, w, shared=k > 1)
     c.bytes_per_token = bytes_per_token(c.stages, w)
     c.rates = []
     for kk in range(1, opt.k_max + 1):
@@ -355,17 +431,19 @@ def layout_candidate(groups: list, hosts: dict, mb: ModelBytes, w: World, opt: O
             cap = sum(h.budget_gb for g in groups for h in g)
             return Candidate(names, form, [], False, f"no split of the {mb.n_layers} layers fits these budgets ({cap:.1f} GB together) "
                                                      f"with {k} KV slot{'s' if k > 1 else ''}", k=k, margin=margin)
-        best = None
-        for _, _, cuts in front:
-            st = _stages_of(groups, cuts, heads, mb)
-            obj, _ = _objective(st, w, k, workload)
-            if best is None or obj > best[0] + 1e-12:
-                best = (obj, st)
-        y, v, mem = _accept(best[1], hosts, mb, opt, k, verify)
-        if v["ok"]:
-            c = Candidate(names, form, best[1], True, "fits", y, k, margin, memory_gb=mem)
-            return _fill(c, w, hosts, mb, opt, k, workload, verify)
-        last = "the memory check rejects it: " + v["error"]
+        scored = []
+        for pt in front:
+            st = _stages_of(groups, pt[-1], heads, mb)
+            scored.append((_objective(st, w, k, workload)[0], st))
+        scored.sort(key=lambda x: -x[0])            # stable: of equal objectives the first of the front
+        best = scored[0]
+        for i, (_, st) in enumerate(scored[:TRIES]):
+            yi, v, mem = _accept(st, hosts, mb, opt, k, verify)
+            if v["ok"]:
+                c = Candidate(names, form, st, True, "fits", yi, k, margin, memory_gb=mem)
+                return _fill(c, w, hosts, mb, opt, k, workload, verify)
+            if i == 0:
+                y, last = yi, "the memory check rejects it: " + v["error"]
     return Candidate(names, form, best[1], False, last, y, k, MARGINS[-1])
 
 
@@ -414,12 +492,13 @@ def subset_candidates(subset: tuple, hosts: dict, mb: ModelBytes, w: World, opt:
         out.append(layout_candidate([(hosts[h],) for h in order], hosts, mb, w, opt, k, workload, verify))
     for order in orders:
         for lay in _group_layouts(order):
-            # inside a group the rank order does not change the layout, except that the requester leads its group
-            key = tuple(frozenset(g) for g in lay)
+            # the first rank of a group leads it: it sends the hidden state on to the next stage, so every member leads
+            # once, except in the last stage, which sends nothing on. The requester is first in every order.
+            key = tuple((g[0] if i < len(lay) - 1 else None, frozenset(g)) for i, g in enumerate(lay))
             if key in seen:
                 continue
             seen.add(key)
-            groups = [tuple(hosts[h] for h in ([req] if req in g else []) + sorted(x for x in g if x != req)) for g in lay]
+            groups = [tuple(hosts[h] for h in (g[0],) + tuple(sorted(g[1:]))) for g in lay]
             if not opt.mixed_groups and any(len({_dev(h.device) for h in g}) > 1 for g in groups):
                 names = tuple(h.name for g in groups for h in g)
                 out.append(Candidate(names, "TP" if len(groups) == 1 else "hybrid", [], False,
@@ -495,21 +574,26 @@ def search(host_list: list, requester: str, mb: ModelBytes, w: World, opt: Optio
             c.note = "not feasible: " + c.reason
         return Result(cands, None, None, opt.k, 1, requester, "no group of these hosts holds the model within the budgets",
                       opt.allow_extra_hosts, objective)
-    k, cands = 1, by_size[n_min]
-    for kk in range(opt.k, 1, -1):                  # K is capped by the KV memory of the n_min groups
+    def larger(kk: int) -> list:                    # what more hosts would give: for the table, or to choose from with allow_extra_hosts
+        orders = opt.max_orders if opt.allow_extra_hosts else min(opt.max_orders, TABLE_ORDERS)
+        return [c for n in range(n_min + 1, len(usable) + 1) for s in _subsets(usable, requester, n)
+                for c in subset_candidates(s, hosts, mb, w, opt, kk, workload, verify, orders)]
+
+    k, cands, more = 1, by_size[n_min], None
+    for kk in range(opt.k, 1, -1):                  # K is capped by the KV memory of the groups that can be chosen
         at = [c for s in _subsets(usable, requester, n_min) for c in subset_candidates(s, hosts, mb, w, opt, kk, workload, verify, opt.max_orders)]
-        if any(c.feasible for c in at):
-            k, cands = kk, at
+        extra = larger(kk) if opt.allow_extra_hosts else None
+        if any(c.feasible for c in at + (extra or [])):
+            k, cands, more = kk, at, extra
             break
-    for n in range(n_min + 1, len(usable) + 1):     # for the table: what more hosts would give
-        for s in _subsets(usable, requester, n):
-            cands += subset_candidates(s, hosts, mb, w, opt, k, workload, verify, min(opt.max_orders, TABLE_ORDERS))
+    cands = cands + (more if more is not None else larger(k))
     best = choose(cands, n_min, opt.allow_extra_hosts)
     cands.sort(key=lambda c: (not c.chosen, not c.feasible, _rank_key(c)))
     why = (f"the smallest group that holds the model has {n_min} host{'s' if n_min > 1 else ''} with the requester {requester}; "
            + (f"{best.form} over {', '.join(dict.fromkeys(best.hosts))} has the highest predicted {objective} at K = {k}" if best else "nothing fits"))
     if k < opt.k:
-        why += f"; K was lowered from {opt.k} to {k}: the KV caches of {opt.k} requests do not fit this group"
+        why += (f"; K was lowered from {opt.k} to {k}: the KV caches of {opt.k} requests do not fit "
+                + ("any group of these hosts" if opt.allow_extra_hosts else "this group"))
     if opt.allow_extra_hosts:
         why += "; --allow-extra-hosts was on, so a larger group could win"
     return Result(cands, best, n_min, opt.k, k, requester, why, opt.allow_extra_hosts, objective)

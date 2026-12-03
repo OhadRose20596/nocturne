@@ -9,6 +9,7 @@ import statistics
 import subprocess
 import sys
 import time
+import threading
 from pathlib import Path
 
 import yaml
@@ -23,6 +24,7 @@ SESSION_DIR = ROOT / "experiments" / SESSION
 JOBS = HOME / "jobs"
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 RUN_LINE = re.compile(r"\[run\] (\S+): (\d+) tokens")
+machines = threading.Lock()         # held by a plan from start to end and by the start of a run: one of them at a time
 MODULES = ("nocturne.engines.torch_tp.hybrid_run", "nocturne.dashboard.launch_run")
 OPERATOR = re.compile(r"\S*[Pp]ython[\d.]*(\s+-[A-Za-z]+)*\s+-m\s+(" + "|".join(re.escape(m) for m in MODULES) + r")(\s|$)")
 MAX_PROMPTS, MAX_TOKENS, MAX_PROMPT_CHARS = 32, 4096, 20000
@@ -255,6 +257,15 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) 
 
 
 def launch(params: dict, store: Store, runs: list[dict], peers_path: str = PEERS_PATH) -> dict:
+    if not machines.acquire(blocking=False):
+        raise JobError("a plan is being made: it probes the links and may time the machines this run would use. Start the run when the plan is there")
+    try:
+        return _launch(params, store, runs, peers_path)
+    finally:
+        machines.release()
+
+
+def _launch(params: dict, store: Store, runs: list[dict], peers_path: str) -> dict:
     busy = active_runs()
     if busy:
         raise JobError(f"run {busy[0]['run_id']} is in flight (pid {busy[0]['pid']}); one run at a time, the ranks share ports")

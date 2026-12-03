@@ -66,11 +66,31 @@ def per_layer(profile: dict, field: str, n_layers: int) -> tuple:
     return tuple(out)
 
 
-def stale(profile: dict | None, engine_sha256: str, torch_version: str | None, now: float | None = None, device: str | None = None) -> str | None:
+def complete(profile: dict, shape: dict | None = None) -> bool:
+    """Does the profile hold every number the planner reads: per kind the layers, the decode and the prefill time,
+    and the head, embedding and step times. With a shape of several kinds: the kinds cover every layer once."""
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v < float("inf")
+
+    kinds = profile.get("kinds")
+    if not isinstance(kinds, list) or not kinds or not all(num(profile.get(f)) for f in ("head_ms", "embed_ms", "step_ms")):
+        return False
+    for k in kinds:
+        if not isinstance(k, dict) or not num(k.get("decode_ms")) or k["decode_ms"] <= 0 or not num(k.get("prefill_ms")):
+            return False
+        if not isinstance(k.get("layers"), list) or not k["layers"]:
+            return False
+    if shape and len(shape["kinds"]) > 1:
+        return sorted(i for k in kinds for i in k["layers"]) == list(range(shape["n_layers"]))
+    return True
+
+
+def stale(profile: dict | None, engine_sha256: str, torch_version: str | None, now: float | None = None, device: str | None = None,
+          shape: dict | None = None) -> str | None:
     """Why a cached profile must be measured again, or None."""
     if not profile:
         return "no cached profile"
-    if not isinstance(profile.get("kinds"), list) or not profile["kinds"]:
+    if not complete(profile, shape):
         return "the cached profile is not complete"
     if device and profile.get("device") != device:
         return "the device changed"
@@ -296,7 +316,7 @@ def cached(host: str, peer: dict, python: str, shape: dict, device: str, engine_
                 old = json.load(f)
         except (OSError, ValueError):
             broken = True
-    why = "--reprofile" if reprofile else "the cached file cannot be read" if broken else stale(old, engine_sha256, torch_version, device=device)
+    why = "--reprofile" if reprofile else "the cached file cannot be read" if broken else stale(old, engine_sha256, torch_version, device=device, shape=shape)
     if why is None:
         return dict(old, cache={"path": path, "used": True})
     log(f"[profile] {host}: measuring ({why})")
