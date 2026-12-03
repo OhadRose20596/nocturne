@@ -65,3 +65,65 @@ Nothing was fitted on session 11.
 **After the gate.** One term was added: `tp_fixed_ms`, a fixed time per all-reduce in the compute of a TP rank, 3.46 ms, fitted on the one Wi-Fi TP run of session 10 part 3. This is post hoc. With it the median error is 19.2 percent and G1 still fails on the same two pairs (`backtest.json`, `backtest_table.md`). The gate outcome stays failed, and the planner's documents say so.
 
 **Added after the review, 2026-12-03.** The text above is unchanged. One input was used and not listed in "Inputs": the head time of gtx, 4.38 ms. Session 11 never ran the head on gtx. `hand_timing.py` derives it as the M5's 7 ms times the ratio of the layer times (3.0 / 4.8). Only the last stage of the two H2 configs uses it (the TP group of the Air and gtx holds the head). It was fixed before the backtest ran, in the same file as the other hand timing numbers.
+
+## Part 2, phase B: registered before round 1 (2026-12-03, evening)
+
+Added before any phase B run. Everything above is unchanged. Work prompt: `02_VALIDATE.md`.
+
+**The gate, as the work prompt gives it.**
+
+- B1. For C1 to C3 the planner's chosen layout is measured at least as fast as every other layout run in the same case, within the change rule.
+- B2. The median absolute error of the predicted workload rate over all phase B configs is under 20 percent.
+
+**How I read it, fixed now.**
+
+- The measure is system tokens per second of the whole workload, prefill included, mean of three runs. The error is predicted minus the measured mean, over the measured mean.
+- The change rule is the one of `docs/MEASUREMENT.md`: a difference counts only when the minimum to maximum ranges of the two configs do not overlap, with three runs on each side. So B1 fails for a case only when another layout of the case is faster with ranges that do not overlap.
+- B1 compares configs with the same K, and only layouts that fit the budgets of the case.
+- C1 runs the first three rows of the table of each K. The rows of K = 1 and K = 3 differ, because the best split and the head shares depend on K. `C1_p3_k1` is the hand placement of session 11 at K = 1. It has no prediction and counts for B1 only.
+- C2: the three host pipelines of C1 (`C1_r1_k1`, `C1_r2_k1`, `C1_p3_k1`, `C1_r1_k3`, `C1_r2_k3`) fit the C2 budgets and count as the other layouts of C2.
+- C3: the pipeline over the M5 and the Air needs the M5 budget of C2. It does not fit the C3 budgets. It is run to show what the TP stage costs against leaving gtx out, and it does not count for B1.
+- C4 is one run. It counts for B2 with its one value.
+- B2 is over the 11 configs that have a prediction.
+
+**The cases.**
+
+| case | budgets GB (m5, gtx, air) | K |
+|---|---|---|
+| C1 | 7.0, 6.5, 6.0 | 1 and 3 |
+| C2 | 11.0, 6.5, 6.0 | 1 and 3 |
+| C3 | 7.0, 4.0, 6.0 | asked 3, the planner lowers it to 2 |
+| C4 | the machine policy (default) | 1 (recommended) |
+
+**Inputs of the predictions.** No phase B run is read.
+
+- Constants: `nocturne/placement/fit.json` as written by `calibrate2.py` from session 10 part 3 and the six calibration runs of phase A: alpha 0.804, delta 0.450 ms, hop 0.603 round trips and 0.214 ms, pair_step 2.10, tp_fixed 3.87 ms.
+- Compute: `phase_a/profiles_qwen2.5-7b-bf16_calibrated.json`. It is the median of three profiles per host times one factor per host: m5 1.293, air 1.241, gtx 1.076. The factor is the median ratio of measured to profiled compute of the host's nine pipeline ranks in `CAL_p3_off` and `CAL_p6_off` (`phase_a_scale.py`). It is a new term. It was added because the profile is 22 to 36 percent faster than a real pipeline run on the Macs.
+- The table also shows the prediction with the profile as measured, without the factor. That column is not gated.
+- 32B: the median profile as measured, no factor (no 32B calibration run exists).
+- Links: `phase_a/links_median.json`, the median of three link profiles of today.
+- Workload: W1 as the 7B model ran it in session 11 (`workload_w1_tokens_7b.json`), and `workload_x32.json` for C4.
+
+**The configs and their predicted rates** (`phase_b/configs.json`, tables in `phase_b/<case>/`, placements in `phase_b/placements/`).
+
+| config | case | what | form | layout | K | predicted tok/s (gated) | with the raw profile (not gated) |
+|---|---|---|---|---|---|---|---|
+| C1_r1_k1 | C1 | the choice | PP | m5 0-11 / gtx 11-24 / air 24-28 | 1 | 5.91 | 6.96 |
+| C1_r2_k1 | C1 | row 2 of the table | PP | m5 0-11 / air 11-18 / gtx 18-28 | 1 | 5.79 | 6.83 |
+| C1_r3_k1 | C1 | row 3 of the table | hybrid | m5 0-11 / TP(air 10h + gtx 18h) 11-28 | 1 | 1.80 | 1.87 |
+| C1_p3_k1 | C1 | the hand placement P3 of session 11 at K = 1; comparison only, no prediction | PP | m5 0-10 / gtx 10-22 / air 22-28 | 1 |  |  |
+| C1_r1_k3 | C1 | the choice | PP | m5 0-10 / air 10-18 / gtx 18-28 | 3 | 15.87 | 18.70 |
+| C1_r2_k3 | C1 | row 2 of the table | PP | m5 0-10 / gtx 10-22 / air 22-28 | 3 | 15.78 | 18.76 |
+| C1_r3_k3 | C1 | row 3 of the table | hybrid | TP(m5 12h + gtx 16h) 0-19 / air 19-28 | 3 | 2.11 | 2.16 |
+| C2_a_k1 | C2 | the choice (two hosts) | PP | m5 0-18 / gtx 18-28 | 1 | 6.58 | 7.91 |
+| C2_a_k3 | C2 | the choice (two hosts) | PP | m5 0-18 / gtx 18-28 | 3 | 10.00 | 12.83 |
+| C3_a_k2 | C3 | the choice (K asked 3, K used 2) | hybrid | TP(m5 18h + gtx 10h) 0-19 / air 19-28 | 2 | 1.93 | 2.00 |
+| C3_pp_k3 | C3 | the best pipeline without gtx; it needs the M5 budget of C2 (11.0 GB), so it is not a candidate of the C3 table | PP | m5 0-19 / air 19-28 | 3 | 9.41 | 12.07 |
+| C4_a_k1 | C4 | the choice, recommended K; the 32B profiles are not calibrated | PP | m5 0-46 / gtx 46-64 | 1 | 0.065 |  |
+
+**What I expect.**
+
+- B1 on C1: the two pipeline orders are predicted within 1 percent of each other at K = 3 (15.87 against 15.78), and within 2 percent at K = 1. I expect "no clear change" between them, so B1 holds on C1. The hybrid rows are far slower.
+- B1 on C2: I expect it to fail at K = 3. The rule puts the size of the group before speed, and the planner itself predicts the three host pipeline at 15.9 tokens per second against 10.0 for its choice of two hosts. At K = 1 it predicts the two host choice faster (6.58 against 5.91). The run measures what the rule costs.
+- B1 on C3: holds by construction if no other layout that fits is run. The pipeline without gtx is predicted 4.9 times as fast as the hybrid.
+- B2: I expect it to hold. The pipelines were within 1 to 14 percent in the check against session 11 with these inputs. The hybrids are the risk: 14 percent too slow in that check. C4 has profiles that spread 29 percent on gtx.

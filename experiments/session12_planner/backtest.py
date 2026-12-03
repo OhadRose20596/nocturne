@@ -24,6 +24,7 @@ from nocturne.placement.sim import simulate  # noqa: E402
 RUNS = ROOT / "experiments" / "session11_measure" / "runs"
 CONFIGS = ["S1_off", "P3_off", "P3_s2", "P3_s3", "P3_all", "P6_off", "P6_s2", "P6_s3", "P6_all", "T3_off", "T3_pair", "T3_pair_async",
            "H2_off", "H2_best", "E1_cold", "E1_warm"]
+MEASURED_7B = None
 MODELS = {"7b": ("hand_timing_7b.json", 3584, 28, 152064), "1.5b": ("hand_timing_15b.json", 1536, 12, 151936)}
 GATE_MEDIAN_PCT = 25.0
 
@@ -94,6 +95,10 @@ def predict(cfg: str, const: Constants) -> dict:
     hosts = sorted({h for s in stages for h in s.hosts})
     profiles = {h: HostProfile(h, v["decode_ms"], v["prefill_ms"], v["head_ms"], v["embed_ms"], v["step_ms"], v["contention"])
                 for h, v in hand.items() if h in hosts}
+    if key == "7b" and MEASURED_7B:            # part 2 check: the measured profiles of phase A in place of the hand timing
+        from nocturne.engines.torch_tp.autoplan import host_profile
+        measured = json.loads(Path(MEASURED_7B).read_text())["hosts"]
+        profiles = {h: host_profile(h, measured[h], 28) for h in hosts}
     w = World(profiles, links_of(recs), Shape(sum(s.n_layers for s in stages), hidden, first_logits_bytes=vocab * 2), const)
     k, pair = int(rec["args"]["slots"]), int(rec["args"]["tp_interleave"]) == 2
     reqs = [(q["prompt_n"], q["n_gen"]) for q in requests_of(rec)]
@@ -144,12 +149,16 @@ def main() -> int:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--gate-model", action="store_true", help="the model as it was when the gate ran: no fixed time per all-reduce "
                     "in the compute of a TP rank (writes backtest_gate_review.json and backtest_gate_review_table.md)")
+    ap.add_argument("--profiles-7b", help="part 2 check: a profiles file (phase_a/profiles_..._median.json) for the 7B configs in place of the hand timing")
+    ap.add_argument("--stem", help="name of the output files; with it the input files of part 1 are not written again")
     a = ap.parse_args()
+    global MEASURED_7B
+    MEASURED_7B = a.profiles_7b
     fit = json.loads((ROOT / "nocturne" / "placement" / "fit.json").read_text())
     if a.gate_model:
         fit["constants"]["tp_fixed_ms"] = 0.0
     const = Constants(**fit["constants"])
-    stem = ("backtest_gate" if a.gate_model else "backtest") + "_review"
+    stem = a.stem or ("backtest_gate" if a.gate_model else "backtest") + "_review"
     rows = [predict(c, const) for c in CONFIGS]
     g = gate(rows)
     print(table(rows))
@@ -157,6 +166,8 @@ def main() -> int:
     if a.write:
         (HERE / f"{stem}.json").write_text(json.dumps({"constants": fit["constants"], "gate": g, "rows": rows}, indent=1) + "\n")
         (HERE / f"{stem}_table.md").write_text(table(rows))
+        if a.stem:
+            return 0
         recs = [r for c in CONFIGS if not c.startswith(("S1", "E1")) for r in records(c)]
         links = links_of(recs)
         (HERE / "links_s11.json").write_text(json.dumps({

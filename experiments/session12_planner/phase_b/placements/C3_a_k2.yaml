@@ -1,0 +1,37 @@
+# Session 12 part 2, phase B, config C3_a_k2: hybrid TP(m5 18h + gtx 10h) 0-19 | air 19-28, K = 2. From the planner's table.
+model: qwen2.5-7b-bf16
+coordinator:
+  host: m5
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb:
+  air: 6.0
+  gtx: 4.0
+  m5: 7.0
+stages:
+- name: s0
+  layers:
+  - 0
+  - 19
+  ranks:
+  - host: m5
+    device: mps
+    port: 50070
+    weight: 18
+  - host: gtx
+    device: cuda
+    port: 50070
+    weight: 10
+  embed: true
+- name: s1
+  layers:
+  - 19
+  - 28
+  ranks:
+  - host: air
+    device: mps
+    port: 50070
+  lm_head: true
+allow_mixed_devices: true

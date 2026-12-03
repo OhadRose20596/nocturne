@@ -1,0 +1,30 @@
+# Session 12 part 2, phase B, config C4_a_k1: PP m5 0-46 | gtx 46-64, K = 1. From the planner's table.
+model: qwen2.5-32b-q4km
+coordinator:
+  host: m5
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb:
+  gtx: 7.2
+  m5: 16.7
+stages:
+- name: s0
+  layers:
+  - 0
+  - 46
+  ranks:
+  - host: m5
+    device: mps
+    port: 50070
+  embed: true
+- name: s1
+  layers:
+  - 46
+  - 64
+  ranks:
+  - host: gtx
+    device: cuda
+    port: 50070
+  lm_head: true
