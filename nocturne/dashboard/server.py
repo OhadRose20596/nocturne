@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 
 from ..engines.torch_tp import palette, report
-from . import autoplace, jobs, join, peers
+from . import autoplace, jobs, join, peers, planner
 from .runs import RunIndex, brief
 from .store import Store
 
@@ -44,8 +44,9 @@ CODE = code_id()          # read once, when the server starts: the code it runs,
 class App:
     """The state one server shares between its request threads."""
 
-    def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0):
+    def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0, placement_v1: bool = False):
         self.store, self.peers_path = store, peers_path
+        self.planner = "v1" if placement_v1 else "v2"       # v2: the partition planner (docs/PLANNER.md); v1: placement/auto.py
         models = peers.load_peers(peers_path).get("models") or {}
         self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
                                        if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
@@ -74,7 +75,7 @@ class App:
             return {"placements": jobs.placements()}
         if path == "/api/models":
             return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, self.store.latest()),
-                    "contexts": autoplace.CONTEXTS}
+                    "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX}
         if path == "/api/active":
             return {"active": jobs.live(self.store)}
         if path == "/api/join":
@@ -94,6 +95,8 @@ class App:
                 return peers.deep_check(body["peer"], data[body["peer"]])
             if path == "/api/placements/auto":
                 return autoplace.decide(body, self.index.all(), self.peers_path, self.store.latest())
+            if path == "/api/placements/plan":
+                return planner.decide(body, self.peers_path, self.store.latest())
             if path == "/api/estimate":
                 info = body.get("placement_info")
                 if isinstance(info, dict) and all(k in info for k in ("sha256", "model", "mode", "hosts")):

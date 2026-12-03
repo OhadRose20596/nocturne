@@ -161,11 +161,13 @@ def collect(run_dir: str | Path) -> dict:
 
 def prediction_rows(rec: dict) -> list | None:
     """Predicted against measured, for a run that the planner planned (record `prediction`): [quantity, predicted,
-    measured, error in percent]. None for a run without a prediction. A measured value that the record lacks is None."""
+    measured, error in percent]. None for a run without a prediction. A measured value that the record lacks is None.
+    The three workload rows carry no error when the run did not run the workload the prediction was made for."""
     pred = rec.get("prediction")
     if not pred:
         return None
     wl = pred.get("workload") or {}
+    same = same_workload(rec)
     tl = rec.get("timeline") if isinstance(rec.get("timeline"), dict) else {}
     reqs = [q for q in rec.get("requests") or [] if not str(q.get("rid", "")).startswith("warmup")]
     steps = sum(q["n_gen"] - 1 for q in reqs)
@@ -180,7 +182,24 @@ def prediction_rows(rec: dict) -> list | None:
         per_host[v["host"]] = per_host.get(v["host"], 0.0) + v["compute"] + v["host_copy"]
     for h, u in sorted((pred.get("busy_ms") or {}).items()):
         rows.append([f"compute per token on {h}, ms (U_h)", u, per_host.get(h)])
-    return [r + [(r[1] - r[2]) / r[2] * 100 if r[1] is not None and r[2] else None] for r in rows]
+    out = [r + [(r[1] - r[2]) / r[2] * 100 if r[1] is not None and r[2] else None] for r in rows]
+    if not same:
+        for r in out[:3]:
+            r[0], r[3] = r[0] + " (" + OTHER_WORKLOAD + ")", None
+    return out
+
+
+OTHER_WORKLOAD = "predicted for another workload, not compared"
+
+
+def same_workload(rec: dict) -> bool:
+    """True when the run ran the workload file its prediction was made for (the planner predicts a rate for one
+    workload: the file given, else the standard one). A run on other prompts is compared per token only."""
+    basis = (rec.get("prediction") or {}).get("workload_basis") or {}
+    ran = rec.get("workload") or {}
+    if not basis:
+        return True                       # a steady state prediction: nothing workload specific to compare
+    return bool(ran.get("sha256")) and basis.get("sha256") in (None, ran["sha256"])
 
 
 def prediction_html(data: dict) -> str:
@@ -193,7 +212,9 @@ def prediction_html(data: dict) -> str:
     note = (f'<p class="note">The planner chose {esc(p.get("form"))} over {esc(", ".join(p.get("hosts") or []))} at K = {esc(p.get("k"))}: '
             f'{esc(p.get("reason"))}. Steady rate R(K) predicted: {num((p.get("rate") or {}).get(str(p.get("k"))), 2)} tokens per second; '
             f'limit: {esc(p.get("bottleneck"))}.'
-            + (" --allow-extra-hosts was on." if p.get("allow_extra_hosts") else "") + "</p>")
+            + (" --allow-extra-hosts was on." if p.get("allow_extra_hosts") else "")
+            + (" This run did not run the workload of the prediction, so the rate, the step time of a request and the time to the "
+               "first token are not compared; the rows per token are." if any(OTHER_WORKLOAD in q for q, *_ in rows) else "") + "</p>")
     return "<h2>Predicted against measured</h2>" + note + body
 
 

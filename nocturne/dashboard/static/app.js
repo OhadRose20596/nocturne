@@ -384,9 +384,11 @@ async function pageConnect(main) {
 }
 
 // ---- new run ---------------------------------------------------------------------------------------------------------------------
-const form = { source: "model", model: null, ctx: 4096, split: "auto", machines: null, placement: null, mode: "custom", prompts: [""], max_tokens: 128,
+const form = { source: "model", model: null, ctx: 4096, split: "auto", k: 1, extra: false, machines: null, placement: null, mode: "custom", prompts: [""], max_tokens: 128,
   subset: 8, tokens: 32, long: 1, fixed: 256, timeline: true, ship_weights: true };
 const SPLIT_NAME = { single: "One rank", PP: "PP", hybrid: "Hybrid", TP: "TP" };
+const FORM_NAME = { single: "One rank", PP: "Pipeline", interleaved: "Interleaved pipeline", hybrid: "Hybrid", TP: "Tensor parallel" };
+const fx = (v, nd = 1) => v == null ? "" : v.toFixed(nd);
 async function pageRun(main) {
   const [pl, pd, md] = await Promise.all([api.get("/api/placements"), loadPeers(), api.get("/api/models")]);
   const placements = pl.placements;
@@ -399,7 +401,8 @@ async function pageRun(main) {
   const sourceBox = h("div", { class: "stack" }), decisionBox = h("section", { class: "card stack" });
   const launchBtn = h("button", { class: "primary", onclick: launch }, "Start run");
   let estTimer = null, decideTimer = null, decideSeq = 0, decision = null, decideErr = null, deciding = false, started = null;
-  const chosen = () => decision && decision.chosen != null ? decision.candidates[decision.chosen] : null;
+  const v2 = md.planner !== "v1";           // v2: the partition planner (docs/PLANNER.md), asked on a button. v1: placement/auto.py, asked on every change
+  const chosen = () => !decision || decision.chosen == null ? null : v2 ? decision.rows[decision.chosen] : decision.candidates[decision.chosen];
   const ready = () => form.source === "file" ? !!current() : !!chosen();
   const gate = () => { launchBtn.disabled = lastActive.length > 0 || deciding || !ready(); };
 
@@ -417,7 +420,67 @@ async function pageRun(main) {
   }
 
   // ---- source: a model and machines (the engine places it), or a placement file
-  function decideSoon() { clearTimeout(decideTimer); deciding = true; gate(); paintDecision(); decideTimer = setTimeout(decide, 450); }
+  function decideSoon() {
+    if (v2) { decideSeq++; decision = null; decideErr = null; deciding = false; gate(); paintDecision(); paintEstimate(); return; }
+    clearTimeout(decideTimer); deciding = true; gate(); paintDecision(); decideTimer = setTimeout(decide, 450);
+  }
+  async function plan() {
+    if (!form.model) return;
+    const seq = ++decideSeq;
+    deciding = true; decision = null; decideErr = null; gate(); paintDecision(); paintEstimate();
+    try {
+      const d = await api.post("/api/placements/plan", { model: form.model, max_seq_len: form.ctx, k: form.k, allow_extra_hosts: form.extra,
+        machines: md.machines.filter(m => form.machines[m.name].on).map(m => ({ name: m.name, budget_gb: form.machines[m.name].budget })) });
+      if (seq !== decideSeq) return;
+      decision = d;
+    } catch (e) { if (seq !== decideSeq) return; decideErr = e.message; }
+    deciding = false; paintDecision(); paintEstimate(); gate();
+  }
+  function paintPlan() {
+    decisionBox.style.opacity = "1";
+    const btn = h("button", { type: "button", class: decision ? "" : "primary", disabled: deciding || !form.model, onclick: plan }, decision || decideErr ? "Plan again" : "Plan");
+    if (deciding) { put(decisionBox, h("h2", null, "Placement"), h("div", { class: "empty" }, "The planner is at work. It probes the links between the machines. The first time on a machine it also times a layer there, about a minute.")); return; }
+    if (decideErr) { put(decisionBox, h("h2", null, "Placement"), h("div", { class: "callout bad" }, decideErr), h("div", { class: "row" }, btn)); return; }
+    if (!decision) {
+      put(decisionBox, h("h2", null, "Placement"), h("p", { class: "sub small" }, form.model ? "The partition planner times a layer on each machine, probes the links, and compares the layouts that fit. Press Plan when the model, the machines and K are set."
+        : "No model file found under ~/models."), h("div", { class: "row" }, btn));
+      return;
+    }
+    const c = chosen(), s = decision.summary, prof = decision.profile || {};
+    const why = s.reason.charAt(0).toUpperCase() + s.reason.slice(1) + ".";
+    const mem = r => Object.entries(r.memory_gb || {}).map(([hn, [a, b]]) => `${hn} ${a.toFixed(1)} of ${b.toFixed(1)}`).join(", ");
+    const cols = [{ label: "#", num: true, get: r => r.rank }, { label: "Form", get: r => FORM_NAME[r.form] || r.form }, { label: "Layout", get: r => r.layout + (r.chosen ? " (taken)" : "") },
+      { label: "K", num: true, get: r => r.feasible ? r.k : "" }, { label: "ms per token, one request", num: true, get: r => fx(r.tau1_ms) },
+      ...Array.from({ length: s.k_max }, (_, i) => ({ label: `R(${i + 1}), tokens/s`, num: true, get: r => fx((r.rate || {})[String(i + 1)], 2) })),
+      { label: "Best K", num: true, get: r => r.recommended_k == null ? "" : r.recommended_k },
+      { label: "Workload, tokens/s", num: true, get: r => r.workload ? fx(r.workload.tokens_per_s, 2) : "" },
+      { label: "Bytes per token", num: true, get: r => r.bytes_per_token == null ? "" : int(r.bytes_per_token) },
+      { label: "What limits it at K", get: r => r.bottleneck || "" }, { label: "Memory planned, GB", get: r => r.feasible ? mem(r) : "" },
+      { label: "Note", get: r => r.note || (r.feasible ? "" : r.reason) }];
+    const hostLine = Object.entries(prof.hosts || {}).map(([hn, p]) => `${hn} ${p.kinds && p.kinds.length ? fx(p.kinds[0].decode_ms, 2) : fx(p.decode_ms, 2)} ms per layer`
+      + (p.cache ? (p.cache.used ? ", cached profile" : ", measured now") : "")).join("; ");
+    const linkLine = Object.entries(prof.links || {}).map(([k, l]) => `${k} ${fx(l.rtt_ms)} ms`).join("; ");
+    put(decisionBox,
+      h("header", null, h("div", null, h("h2", null, c ? `${FORM_NAME[c.form] || c.form} on ${c.hosts.join(", ")}` : "No placement fits"),
+        h("p", null, c ? "Chosen by the partition planner. The engine's memory check accepts it." : "No layout of the ticked machines holds this model.")),
+        c ? h("span", { class: "pill good" }, "Fits") : h("span", { class: "pill bad" }, "Does not fit")),
+      h("div", { class: c ? "callout" : "callout bad" }, why),
+      s.allow_extra_hosts ? h("div", { class: "callout" }, "More machines than needed were allowed (--allow-extra-hosts). This is for experiments. The run record says so.") : null,
+      c ? [stagesView(c.stages, s.requester),
+        h("div", { class: "tiles" },
+          tile("Predicted rate", fx(c.workload ? c.workload.tokens_per_s : (c.rate || {})[String(c.k)], 1), c.workload ? `the standard workload at K = ${c.k}` : `steady state at K = ${c.k}`, "tokens/s"),
+          tile("One request alone", fx(c.tau1_ms, 0), "per generated token", "ms"),
+          tile("First token", c.ttft_ms == null ? NA : fx(c.ttft_ms, 0), c.workload ? "mean over the workload, with queueing" : "one request alone", "ms"),
+          tile("Sent per token", c.bytes_per_token == null ? NA : bytes(c.bytes_per_token), c.bottleneck || "")),
+        h("p", { class: "muted small" }, `K asked ${s.k_asked}, K used ${s.k}. The model predicts a rate of ${Object.entries(c.rate || {}).map(([k, v]) => `${fx(v, 1)} at K = ${k}`).join(", ")} tokens per second. Memory planned: ${mem(c)} GB.`)] : null,
+      h("details", { open: !c }, h("summary", null, `What the planner compared (${decision.rows.length} layouts, ${s.feasible} fit)`),
+        h("div", { class: "scroll wide" }, dataTable(cols, decision.rows)),
+        h("p", { class: "muted small" }, "Rule: the smallest group of machines that holds the model, always with this machine. Inside that group, the layout with the highest predicted token rate at the K asked. "
+          + "Larger groups are computed for the table and not chosen. The numbers are predictions of a cost model with measured limits (docs/PLANNER.md)."),
+        hostLine ? h("p", { class: "muted small" }, `Compute profiles: ${hostLine}.` + (linkLine ? ` Round trips: ${linkLine}.` : "")) : null,
+        (s.notes || []).map(n => h("p", { class: "muted small" }, n))),
+      h("div", { class: "row" }, btn, h("span", { class: "muted small" }, "A change of the model, the machines, a budget or K needs a new plan.")));
+  }
   async function decide() {
     if (!form.model) { deciding = false; return; }
     const seq = ++decideSeq;
@@ -430,6 +493,7 @@ async function pageRun(main) {
     deciding = false; paintDecision(); paintEstimate(); gate();
   }
   function paintDecision() {
+    if (v2) { paintPlan(); return; }
     decisionBox.style.opacity = deciding && (decision || decideErr) ? "0.55" : "1";
     if (!decision && !decideErr) { put(decisionBox, h("h2", null, "Placement"), h("div", { class: "empty" }, form.model ? "Asking the engine planner. This takes about three seconds." : "No model file found under ~/models.")); return; }
     if (decideErr) { put(decisionBox, h("h2", null, "Placement"), h("div", { class: "callout bad" }, decideErr)); return; }
@@ -484,11 +548,15 @@ async function pageRun(main) {
           h("span", { class: "muted small", style: { alignSelf: "flex-end" } }, "The longest prompt plus answer. A shorter context needs less memory."))),
       h("section", { class: "card stack" }, h("h2", null, "Machines"), h("p", { class: "sub small" }, "The engine may use the checked machines. The budget is what a rank may plan on that machine."),
         h("div", null, rows),
-        h("div", { class: "row" }, h("span", { class: "small muted" }, "Split"),
-          seg([["auto", "Automatic"], ["single", "One rank"], ["PP", "PP"], ["hybrid", "Hybrid"], ["TP", "TP"]], form.split, v => { form.split = v; decideSoon(); }))),
+        v2 ? h("div", { class: "row" },
+          h("label", { class: "field" }, "Requests in flight (K)", select(Array.from({ length: md.k_max || 4 }, (_, i) => [String(i + 1), String(i + 1)]), String(form.k), v => { form.k = Number(v); decideSoon(); })),
+          h("label", { class: "check" }, h("input", { type: "checkbox", checked: form.extra, onchange: ev => { form.extra = ev.target.checked; decideSoon(); } }),
+            h("span", null, "Allow more machines than needed", h("small", null, "Experiments only. Off: the smallest group that holds the model."))))
+          : h("div", { class: "row" }, h("span", { class: "small muted" }, "Split"),
+            seg([["auto", "Automatic"], ["single", "One rank"], ["PP", "PP"], ["hybrid", "Hybrid"], ["TP", "TP"]], form.split, v => { form.split = v; decideSoon(); }))),
       decisionBox);
     paintDecision();
-    if (!decision && !decideErr) decideSoon();
+    if (!v2 && !decision && !decideErr) decideSoon();
   }
   function paintPlacement() {
     const p = current();
@@ -518,7 +586,8 @@ async function pageRun(main) {
     let e;
     try {
       e = await api.post("/api/estimate", form.source === "file" ? { ...spec(), placement: form.placement }
-        : { ...spec(), placement_info: { sha256: c.sha256, model: c.model, mode: c.mode, hosts: c.hosts } });
+        : { ...spec(), placement_info: v2 ? { sha256: decision.placement.sha256, model: decision.placement.model, mode: decision.placement.mode, hosts: c.hosts }
+          : { sha256: c.sha256, model: c.model, mode: c.mode, hosts: c.hosts } });
     } catch (err) { put(estBox, h("div", { class: "muted" }, err.message)); return; }
     if (!e.prompts) { put(estBox, h("div", { class: "label muted" }, "Estimated time"), h("div", { class: "muted" }, "Write a prompt to get an estimate.")); return; }
     put(estBox, h("div", { class: "muted small" }, "Estimated time"),
@@ -534,8 +603,8 @@ async function pageRun(main) {
     launchBtn.disabled = true; put(msg);
     try {
       let file = form.placement;
-      if (form.source === "model") { const c = chosen(); file = (await api.post("/api/placements/save", { name: c.name, yaml: c.yaml })).file; }
-      const r = await api.post("/api/runs/launch", { ...spec(), placement: file });
+      if (form.source === "model" && !v2) { const c = chosen(); file = (await api.post("/api/placements/save", { name: c.name, yaml: c.yaml })).file; }
+      const r = await api.post("/api/runs/launch", form.source === "model" && v2 ? { ...spec(), plan: decision.plan } : { ...spec(), placement: file });
       put(msg, h("div", { class: "callout" }, "Started ", h("b", { class: "mono" }, r.run_id), ". When it ends it appears under ", h("a", { href: `#/runs/${r.session}/${r.run_id}` }, "Runs"), "."));
       started = r; await pollActive();
     } catch (e) { put(msg, h("div", { class: "callout bad" }, e.message)); }
@@ -546,7 +615,7 @@ async function pageRun(main) {
     if (started && !list.find(a => a.run_id === started.run_id)) { const r = started; started = null; cache.runsAt = 0; location.hash = `#/runs/${r.session}/${r.run_id}`; }
   });
 
-  main.append(head("New run", "Choose a model and the machines. The engine decides how to split it. The run is recorded like any other, under experiments/dashboard."), liveArea(h("div")),
+  main.append(head("New run", "Choose a model and the machines. The planner decides how to split it. The run is recorded like any other, under experiments/dashboard."), liveArea(h("div")),
     h("div", { class: "split", style: { marginTop: "16px" } },
       h("div", { class: "stack" }, sourceBox, h("section", { class: "card stack" }, h("h2", null, "Prompts"), promptBox)),
       h("div", { class: "stack" },

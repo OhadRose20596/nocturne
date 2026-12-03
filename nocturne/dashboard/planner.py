@@ -1,0 +1,129 @@
+"""The partition planner for the page (docs/PLANNER.md): one call of `plan --auto` in the engine python, its table, and
+the request a run needs to plan the same way. The page asks on a button, not on every change: every call probes the
+links between the machines, and the first call on a machine runs a compute benchmark of about a minute."""
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from . import jobs
+from .autoplace import CONTEXTS, local_models, machines
+from .jobs import ROOT, JobError, operator_python
+from .peers import PEERS_PATH, load_peers
+from .runs import model_name
+
+K_MAX = 4
+KEEP = 30                       # plan folders kept under the jobs folder; older ones are removed
+PLAN_ID = re.compile(r"^[0-9a-f]{12}$")
+MODE = {"single": "single", "PP": "PP", "interleaved": "PP", "TP": "TP", "hybrid": "hybrid"}
+
+
+def plans_dir() -> Path:
+    return jobs.JOBS / "plans"
+
+
+def request(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None) -> dict:
+    """Validate what the page sent. The operator machine has the prompt: it is the requester and always one of the hosts."""
+    model = next((m for m in local_models() if m["path"] == req.get("model")), None)
+    if not model:
+        raise JobError("choose a model from the list of this machine")
+    try:
+        ctx, k = int(req.get("max_seq_len") or 4096), int(1 if req.get("k") is None else req["k"])
+    except (TypeError, ValueError) as e:
+        raise JobError("the context length and K are whole numbers") from e
+    if ctx not in CONTEXTS or not 1 <= k <= K_MAX:
+        raise JobError(f"context length: one of {list(CONTEXTS)}; requests in flight (K): 1 to {K_MAX}")
+    known = {m["name"]: m for m in machines(peers_path, latest)}
+    op = next((m for m in known.values() if m["operator"]), None)
+    if not op:
+        raise JobError("peers.yaml has no operator entry (a peer with ssh: null); it holds the model and the prompt")
+    asked = {str(m.get("name")): m for m in req.get("machines") or [] if isinstance(m, dict)}
+    hosts = [op["name"]] + [n for n in asked if n in known and n != op["name"]]
+    budgets = {}
+    for n in hosts:
+        try:
+            gb = float(asked.get(n, {}).get("budget_gb") or known[n]["budget_gb"])
+        except (TypeError, ValueError) as e:
+            raise JobError(f"budget of {n}: a number of GB") from e
+        if not 0.5 <= gb <= 512:
+            raise JobError(f"budget of {n}: 0.5 to 512 GB")
+        budgets[n] = gb
+    return {"model": model["path"], "hosts": hosts, "requester": op["name"], "budgets": budgets, "k": k, "max_seq_len": ctx,
+            "allow_extra_hosts": bool(req.get("allow_extra_hosts"))}
+
+
+def plan_args(v: dict, links: str | None = None) -> list:
+    """The planner options of `plan --auto` and of `hybrid_run --auto` for one validated request."""
+    out = ["--hosts", ",".join(v["hosts"]), "--model", v["model"], "--k", str(v["k"]), "--requester", v["requester"],
+           "--budget", ",".join(f"{h}={gb}" for h, gb in v["budgets"].items()), "--max-seq-len", str(v["max_seq_len"])]
+    if v["allow_extra_hosts"]:
+        out.append("--allow-extra-hosts")
+    if links:
+        out += ["--links", links]
+    return out
+
+
+def run_plan(argv: list, timeout: float = 900.0) -> tuple:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=ROOT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, f"the planner gave no answer in {timeout:.0f} s"
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def stages_of(placement: dict) -> list:
+    return [{"name": s["name"], "layers": s["layers"], "embed": bool(s.get("embed")), "lm_head": bool(s.get("lm_head")),
+             "ranks": [{"host": r["host"], "device": r["device"], "heads": None} for r in s["ranks"]]} for s in placement["stages"]]
+
+
+def prune(keep: int = KEEP) -> None:
+    d = plans_dir()
+    old = sorted((p for p in d.iterdir() if p.is_dir() and PLAN_ID.fullmatch(p.name)), key=lambda p: p.stat().st_mtime) if d.is_dir() else []
+    for p in old[:-keep] if keep else old:
+        shutil.rmtree(p, ignore_errors=True)
+
+
+def read(plan_id: str) -> dict:
+    """A plan this dashboard made: its request, its table and its chosen placement. JobError when it is gone."""
+    d = plans_dir() / plan_id
+    if not PLAN_ID.fullmatch(plan_id or "") or not (d / "plan_table.json").exists() or not (d / "request.json").exists():
+        raise JobError("this plan is gone; press Plan again")
+    v, j = json.loads((d / "request.json").read_text()), json.loads((d / "plan_table.json").read_text())
+    rows = j["rows"]
+    i = next((n for n, r in enumerate(rows) if r["chosen"]), None)
+    for r in rows:
+        r["stages"] = stages_of(r["placement"]) if r.get("placement") else None
+    placement = None
+    if i is not None and (d / "placement_auto.yaml").exists():
+        text = (d / "placement_auto.yaml").read_text()
+        c = rows[i]
+        stem = re.sub(r"[^A-Za-z0-9._-]", "-", model_name(v["model"]))[:30].strip("-.")
+        placement = {"file": str(d / "placement_auto.yaml"), "yaml": text, "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                     "name": f"auto_{stem}_{c['form']}_{c['n_hosts']}m_k{c['k']}", "model": model_name(v["model"]),
+                     "mode": MODE.get(c["form"], c["form"]), "hosts": c["hosts"]}
+    return {"plan": plan_id, "dir": str(d), "request": v, "summary": j["summary"], "profile": j["profile"], "rows": rows, "chosen": i,
+            "placement": placement, "links": str(d / "links.json")}
+
+
+def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan) -> dict:
+    """Ask the partition planner for one model on the ticked machines. Returns the table, the choice and a plan id; a
+    run started with that id plans again from the same request, the cached compute profiles and the same link numbers."""
+    v = request(req, peers_path, latest)
+    plan_id = hashlib.sha256((json.dumps(v, sort_keys=True) + str(time.time_ns())).encode()).hexdigest()[:12]
+    d = plans_dir() / plan_id
+    d.mkdir(parents=True, exist_ok=True)
+    argv = [operator_python(load_peers(peers_path)), "-m", "nocturne.engines.torch_tp", "plan", "--auto", "--peers", peers_path,
+            "--out", str(d)] + plan_args(v)
+    rc, text = run(argv)
+    if not (d / "plan_table.json").exists():
+        shutil.rmtree(d, ignore_errors=True)
+        raise JobError("the planner did not finish: " + (text[-500:] or f"rc {rc}"))
+    j = json.loads((d / "plan_table.json").read_text())
+    (d / "request.json").write_text(json.dumps(v, indent=1) + "\n")
+    (d / "links.json").write_text(json.dumps({"links": j["profile"].get("links") or {},
+                                              "source": f"the link probe of plan {plan_id} of the dashboard"}, indent=1) + "\n")
+    prune()
+    return read(plan_id)

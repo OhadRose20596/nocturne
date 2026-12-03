@@ -58,6 +58,8 @@ def main(argv=None) -> int:
     ap.add_argument("--probe-interval", type=float, default=60.0, help="seconds between reachability probes of the peers; 0 turns them off")
     ap.add_argument("--state", default=None, help="SQLite file (default ~/.nocturne/dashboard/state.sqlite)")
     ap.add_argument("--restart", action="store_true", help="when a dashboard already holds the port, stop it and take its place")
+    ap.add_argument("--placement-v1", action="store_true", help="the New run page uses automatic placement v1 (memory only, expected "
+                    "times from past runs) in place of the partition planner (docs/PLANNER.md)")
     a = ap.parse_args(argv)
     if a.host in ("0.0.0.0", "::"):
         ap.error("choose one address on purpose; this page starts processes and has no authentication (ADR-009)")
@@ -85,7 +87,7 @@ def main(argv=None) -> int:
             return 1
         srv, url = got
         print(f"[dashboard] stopped the {'running' if current else 'older'} copy (pid {pid})", flush=True)
-    app = App(Store(a.state), a.peers, a.probe_interval)
+    app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1)
     srv.RequestHandlerClass.app = app
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))       # a --restart from another copy: leave through atexit
     print(f"[dashboard] {url}", flush=True)

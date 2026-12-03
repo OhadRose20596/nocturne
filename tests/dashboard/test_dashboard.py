@@ -405,3 +405,126 @@ def test_compare_groups_the_ticked_runs_and_serves_the_page(tmp_path):
         assert not list((exp / "sess").rglob("*.html")), "nothing is written into a run folder"
     finally:
         srv.shutdown()
+
+
+# ---- the partition planner on the New run page (session 12; the planner itself: tests/placement, tests/bench) -----------
+from nocturne.dashboard import planner  # noqa: E402
+
+S12_PLAN = Path(__file__).resolve().parents[2] / "experiments" / "session12_planner" / "plan_s11_k3"
+
+
+@pytest.fixture
+def plan_env(tmp_path, monkeypatch):
+    model = tmp_path / "M-Q8_0.gguf"
+    model.write_bytes(b"x")
+    for mod in (autoplace, planner):
+        monkeypatch.setattr(mod, "local_models", lambda: [{"path": str(model), "name": "M-Q8_0", "kind": "GGUF", "bytes": 1}])
+    monkeypatch.setattr(jobs, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(jobs, "SESSION_DIR", tmp_path / "experiments" / "dashboard")
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers:\n  m5: {ssh: null, backend: metal, mem_gb: 24, python: /usr/bin/true}\n"
+                     "  air: {ssh: air, backend: metal, mem_gb: 16}\n  gtx: {ssh: gtx, backend: cuda, mem_gb: 8}\n")
+    return str(model), str(peers)
+
+
+def fake_planner(seen):
+    def run(argv):
+        seen["argv"] = argv
+        out = Path(argv[argv.index("--out") + 1])
+        for name in ("plan_table.json", "placement_auto.yaml"):
+            (out / name).write_text((S12_PLAN / name).read_text())
+        return 0, "written"
+    return run
+
+
+def test_the_page_request_puts_this_machine_first_and_checks_k_and_budgets(plan_env):
+    model, peers = plan_env
+    v = planner.request({"model": model, "k": 3, "machines": [{"name": "gtx", "budget_gb": 6.5}, {"name": "nobody"}, {"name": "m5"}]}, peers)
+    assert v == {"model": model, "hosts": ["m5", "gtx"], "requester": "m5", "budgets": {"m5": 16.5, "gtx": 6.5}, "k": 3, "max_seq_len": 4096,
+                 "allow_extra_hosts": False}
+    args = planner.plan_args(v, "/x/links.json")
+    assert args == ["--hosts", "m5,gtx", "--model", model, "--k", "3", "--requester", "m5", "--budget", "m5=16.5,gtx=6.5", "--max-seq-len", "4096",
+                    "--links", "/x/links.json"]
+    assert "--allow-extra-hosts" in planner.plan_args(dict(v, allow_extra_hosts=True)) and "--links" not in planner.plan_args(v)
+    for bad in ({"model": "/etc/passwd"}, {"model": model, "k": 0}, {"model": model, "k": 5}, {"model": model, "k": "many"}, {"model": model, "max_seq_len": 7},
+                {"model": model, "machines": [{"name": "air", "budget_gb": 0.1}]}, {"model": model, "machines": [{"name": "air", "budget_gb": "big"}]}):
+        with pytest.raises(jobs.JobError):
+            planner.request(bad, peers)
+
+
+def test_a_plan_of_the_page_is_the_planners_table_and_a_run_plans_the_same_way(plan_env):
+    model, peers = plan_env
+    seen = {}
+    d = planner.decide({"model": model, "k": 3, "machines": [{"name": "gtx", "budget_gb": 6.5}, {"name": "air", "budget_gb": 6.0}]}, peers, run=fake_planner(seen))
+    a = seen["argv"]
+    assert a[:5] == ["/usr/bin/true", "-m", "nocturne.engines.torch_tp", "plan", "--auto"] and a[a.index("--peers") + 1] == peers
+    assert a[a.index("--hosts") + 1] == "m5,gtx,air" and a[a.index("--k") + 1] == "3" and "--allow-extra-hosts" not in a
+    c = d["rows"][d["chosen"]]
+    assert planner.PLAN_ID.fullmatch(d["plan"]) and c["chosen"] and c["layout"] == "m5 0-10 | gtx 10-22 | air 22-28" and d["summary"]["n_min"] == 3
+    assert [s["ranks"][0]["host"] for s in c["stages"]] == ["m5", "gtx", "air"] and c["stages"][0]["embed"] and c["stages"][2]["lm_head"]
+    pl = d["placement"]
+    assert pl["name"] == "auto_M-Q8_0_PP_3m_k3" and pl["mode"] == "PP" and pl["hosts"] == ["m5", "gtx", "air"] and len(pl["sha256"]) == 64
+    assert pl["yaml"].startswith("# Planner (session 12)") and Path(pl["file"]).parent.name == d["plan"]
+    links = json.loads(Path(d["links"]).read_text())
+    assert set(links["links"]) == set(d["profile"]["links"]) and d["plan"] in links["source"]
+    assert {r["form"] for r in d["rows"]} >= {"PP", "TP", "hybrid"} and all(r["stages"] for r in d["rows"] if r["feasible"])
+
+    b = jobs.build({"plan": d["plan"], "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, peers, now=0)
+    argv = b["argv"]
+    assert argv[:4] == ["/usr/bin/true", "-m", "nocturne.dashboard.launch_run", "--auto"] and "--placement" not in argv
+    assert argv[argv.index("--hosts") + 1] == "m5,gtx,air" and argv[argv.index("--links") + 1] == d["links"] and argv[argv.index("--k") + 1] == "3"
+    assert argv[argv.index("--budget") + 1] == "m5=16.5,gtx=6.5,air=6.0" and b["run_id"].startswith("D_auto_M-Q8_0_PP_3m_k3_")
+    assert b["placement"]["sha256"] == pl["sha256"] and argv[argv.index("--session-dir") + 1] == "experiments/dashboard"
+    for gone in ("0" * 12, "../x", ""):
+        with pytest.raises(jobs.JobError, match="gone|unknown placement"):
+            jobs.build({"plan": gone, "mode": "custom", "prompts": ["x"], "max_tokens": 8}, peers)
+
+
+def test_a_planner_that_fails_or_chooses_nothing_starts_no_run(plan_env):
+    model, peers = plan_env
+    with pytest.raises(jobs.JobError, match="host air does not answer"):
+        planner.decide({"model": model}, peers, run=lambda argv: (2, "plan --auto: RuntimeError: host air does not answer"))
+    assert not any(planner.plans_dir().iterdir())                           # the folder of a failed plan is removed
+
+    def nothing(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        j = json.loads((S12_PLAN / "plan_table.json").read_text())
+        for r in j["rows"]:
+            r["chosen"] = False
+        (out / "plan_table.json").write_text(json.dumps(j))
+        return 3, "nothing fits"
+    d = planner.decide({"model": model}, peers, run=nothing)
+    assert d["chosen"] is None and d["placement"] is None and d["rows"]
+    with pytest.raises(jobs.JobError, match="chose no placement"):
+        jobs.build({"plan": d["plan"], "mode": "custom", "prompts": ["x"], "max_tokens": 8}, peers)
+
+
+def test_old_plan_folders_are_removed_and_other_folders_are_left(plan_env):
+    model, peers = plan_env
+    d = planner.plans_dir()
+    (d / "keep_me").mkdir(parents=True)
+    ids = [planner.decide({"model": model}, peers, run=fake_planner({}))["plan"] for _ in range(4)]
+    planner.prune(keep=2)
+    left = sorted(p.name for p in d.iterdir())
+    assert "keep_me" in left and len(left) == 3 and ids[-1] in left and ids[0] not in left
+
+
+def test_the_server_names_its_planner_and_v1_stays_behind_a_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(autoplace, "local_models", lambda: [])
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers: {}\n")
+    ok = {"X-Nocturne-Dashboard": "1", "Content-Type": "application/json"}
+    for flag, name in ((False, "v2"), (True, "v1")):
+        srv, url = serve(App(Store(tmp_path / f"s{name}.sqlite"), str(peers), probe_interval=0, placement_v1=flag), port=0)
+        try:
+            m = json.loads(call(url.rstrip("/") + "/api/models")[1])
+            assert m["planner"] == name and m["k_max"] == 4
+            code, body = call(url.rstrip("/") + "/api/placements/plan", data={"model": "/etc/passwd"}, headers=ok)
+            assert code == 400 and b"choose a model" in body
+            assert call(url.rstrip("/") + "/api/runs/launch", data={"plan": "0" * 12}, headers=ok)[0] in (400, 409)
+        finally:
+            srv.shutdown()
+    js = (Path(runs.__file__).parent / "static" / "app.js").read_text()
+    assert "/api/placements/plan" in js and "/api/placements/auto" in js and 'md.planner !== "v1"' in js
+    from nocturne.dashboard import __main__ as entry
+    assert "--placement-v1" in Path(entry.__file__).read_text()

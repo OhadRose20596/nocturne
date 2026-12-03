@@ -58,7 +58,22 @@ The history starts when the dashboard first runs, and it has holes when the dash
 
 This is not the tracker of ADR-008. The peer list is still the static `peers.yaml`. The probe history lives on the operator only.
 
-## Automatic placement
+## The partition planner on the New run page
+
+Since session 12 the New run page asks the partition planner of `docs/PLANNER.md`. It is the same code as `python -m nocturne.engines.torch_tp plan --auto` and `hybrid_run --auto`.
+
+- You choose a model, tick machines, set a budget per machine, the context length and K (requests in flight, 1 to 4). Then you press Plan.
+- The page does not plan on every change. Every plan probes the links between the machines. The first plan on a machine also times a layer there, about a minute. That profile is cached for 7 days.
+- The server runs `plan --auto` with the engine Python (`nocturne/dashboard/planner.py`). The plan files go to `~/.nocturne/dashboard/jobs/plans/<plan id>/`. The newest 30 plans are kept.
+- The page shows the chosen layout, the predicted rate, the time per token of one request, the mean time to the first token, the bytes per token, and the table of every layout the planner compared with the reason each one was not chosen.
+- The rule is the planner's rule: the smallest group of machines that holds the model, always with this machine, and inside it the highest predicted token rate at the K asked. "Allow more machines than needed" is off by default and is for experiments.
+- Start run starts `hybrid_run --auto` with the same request and the link numbers of the plan shown (`--links`). The compute profiles come from the cache. The run writes `placement_auto.yaml` and the plan table into its own folder, runs with `--slots K`, and records `prediction`, `profile` and `planner`.
+- The run card of such a run has the section "Predicted against measured". The planner predicts the rate for the standard workload. A run on your own prompts is compared per token only (compute per token per machine, bytes per token), and the card says so.
+- The predictions are those of a cost model whose backtest gate failed on tensor parallel groups (`experiments/session12_planner/BACKTEST.md`). Read the table as a ranking with stated limits, not as a promise.
+
+Version 1 stays reachable: start the dashboard with `--placement-v1`. The page then works as described below.
+
+## Automatic placement (version 1, behind `--placement-v1`)
 
 On the New run page you choose a model and tick machines. The engine decides how to split the model. This is version 1 of the placement algorithm of objective O5. It is a proposal for the team to review, not a settled result.
 
@@ -108,6 +123,8 @@ The page builds one command and starts it as a background process:
 <engine python of the operator> -m nocturne.dashboard.launch_run --placement <file> --session-dir experiments/dashboard --run-id <id> ...
 ```
 
+A run planned on the page carries `--auto --hosts ... --model ... --k K --budget ... --links <plan folder>/links.json` in place of `--placement <file>`.
+
 `launch_run` calls `hybrid_run.main` with the same arguments. With prompts of your own it replaces `hybrid_run.load_prompts` in that operator process only, and passes `--reference` with no value, so the run is compared with no reference.
 No file under `nocturne/engines/torch_tp/` changes, so the engine hash that preflight compares on every host stays the same.
 A cleaner way is a `--prompt-file` option in `hybrid_run`. That is an engine change and needs a pull on every host, so it is left for a later commit.
@@ -155,6 +172,7 @@ nocturne/dashboard/
   peers.py        peers.yaml, probes, join reports, the engine check
   jobs.py         placements, runs in flight, estimate, start and stop
   autoplace.py    local models, machine budgets, expected cost from the run history, the decision
+  planner.py      the partition planner for the page: one `plan --auto` call, its table, the request of the run
   launch_run.py   the process the page starts: hybrid_run with an optional prompt list
   join.py         wrapper around scripts/16_join_apply.py
   store.py        SQLite: probe history and the runs the page started

@@ -303,6 +303,14 @@ def test_the_card_compares_the_prediction_with_what_the_run_measured():
     html = card.prediction_html({"prediction": card.prediction_rows(rec), "prediction_info": rec["prediction"]})
     assert "Predicted against measured" in html and "PP over m5, gtx at K = 2" in html and "--allow-extra-hosts" not in html
     assert card.prediction_rows({"throughput": {"tokens_per_s": 1.0}}) is None and card.prediction_html({}) == ""
+    # a run on other prompts than the workload of the prediction: the workload rows are shown and not compared
+    w1 = {"file": "w1.json", "sha256": "aa"}
+    other = dict(rec, prediction=dict(rec["prediction"], workload_basis=w1), workload={"id": "x", "prompts": 1})
+    orows = card.prediction_rows(other)
+    assert all(card.OTHER_WORKLOAD in r[0] and r[3] is None and r[2] is not None for r in orows[:3]) and orows[4][3] == pytest.approx(-10.0)
+    assert "not compared" in card.prediction_html({"prediction": orows, "prediction_info": rec["prediction"]}) and "not compared" not in html
+    assert card.same_workload(dict(other, workload={"sha256": "aa"})) and not card.same_workload(dict(other, workload={"sha256": "bb"}))
+    assert card.same_workload(dict(rec, prediction=dict(rec["prediction"], workload_basis={"file": "tokens.json"}), workload={"sha256": "bb"}))
     bare = card.prediction_rows({"prediction": {"workload": None, "busy_ms": {"m5": 1.0}}})
     assert all(r[3] is None for r in bare)                                    # nothing measured: no error is made up
 

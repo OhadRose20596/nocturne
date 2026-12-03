@@ -201,11 +201,20 @@ def operator_python(peers: dict) -> str:
 
 
 def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) -> dict:
-    """Validate a launch request and turn it into the command, the run id and the prompt list. Starts nothing."""
-    known = {p["file"]: p for p in placements()}
-    pl = known.get(params.get("placement"))
-    if not pl:
-        raise JobError("unknown placement")
+    """Validate a launch request and turn it into the command, the run id and the prompt list. Starts nothing.
+    `placement`: a placement file. `plan`: a plan of the partition planner (planner.py); the run then plans by itself
+    (hybrid_run --auto) from the same request and link numbers, and records its prediction."""
+    plan = None
+    if params.get("plan"):
+        from . import planner
+        plan = planner.read(str(params["plan"]))
+        pl = plan["placement"]
+        if not pl:
+            raise JobError("the planner chose no placement; nothing to run")
+    else:
+        pl = {p["file"]: p for p in placements()}.get(params.get("placement"))
+        if not pl:
+            raise JobError("unknown placement")
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     run_id = params.get("run_id") or f"D_{pl['name']}_{stamp}"
     if not NAME_OK.fullmatch(run_id) or run_id in (".", ".."):
@@ -216,8 +225,9 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) 
     missing = [h for h in pl["hosts"] if h not in peers["peers"]]
     if missing:
         raise JobError(f"hosts not in peers.yaml: {', '.join(missing)}")
-    argv = [operator_python(peers), "-m", "nocturne.dashboard.launch_run", "--placement", pl["file"],
-            "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path]
+    source = ["--auto"] + planner.plan_args(plan["request"], plan["links"]) if plan else ["--placement", pl["file"]]
+    argv = [operator_python(peers), "-m", "nocturne.dashboard.launch_run"] + source + [
+        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path]
     if params.get("timeline", True):
         argv.append("--timeline")
     if not params.get("ship_weights", True):
