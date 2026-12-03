@@ -42,4 +42,24 @@ Two changes of the model were made after that smoke test, for reasons outside th
 
 ## Outcome
 
-Added after the backtest.
+Added 2026-12-03, after the backtest. The text above is unchanged.
+
+**The gate failed.**
+
+- G1, rank order: 106 of 108 pairs right. Wrong: `S1_off` against `P6_s2`, and `P6_all` against `E1_cold`.
+- G2, error: the median absolute error is 32.2 percent. The limit was 25.
+- Per family: one rank -14 percent. Three stage pipelines +11 to +25. Six interleaved stages +32 to +77. Hybrid +33 to +42. TP +42 to +204.
+- The table is `backtest_gate_table.md`, the numbers are `backtest_gate.json`.
+
+Which terms are wrong (`BACKTEST.md` section 4, with the per rank compute and wait):
+
+1. The compute of a TP rank. The model has only the rank's share of the layer time. The runs show a few milliseconds more per all-reduce and rank.
+2. The all-reduce of three hosts over Wi-Fi: about 18.8 ms measured, 6.6 ms modeled.
+3. The interleaved pipeline: a hop takes about 9.5 ms against about 5 ms modeled, and every extra stage adds about 5 ms of compute.
+4. The hand timing of the M5 (4.8 ms per layer against 4.36 needed) and of the Air's last stage.
+
+Against what I expected: the TP rows and `S1_off` went as expected. The three stage pipelines at K = 1 were within 15 percent, except `E1_warm` at +16. I was wrong about G2: the interleaved rows are off by far more than I thought.
+
+Nothing was fitted on session 11.
+
+**After the gate.** One term was added: `tp_fixed_ms`, a fixed time per all-reduce in the compute of a TP rank, 3.46 ms, fitted on the one Wi-Fi TP run of session 10 part 3. This is post hoc. With it the median error is 19.2 percent and G1 still fails on the same two pairs (`backtest.json`, `backtest_table.md`). The gate outcome stays failed, and the planner's documents say so.

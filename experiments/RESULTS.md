@@ -755,3 +755,39 @@ Not measured.
 - Any overlap option, TP, or a second placement on 32B.
 
 The 32B slices are still in the worker caches: 4.9 GB on gtx, 6.6 GB on the Air (12 GB free there). They are removed only when Ohad says so.
+
+## Session 12, part 1: the partition planner, built and backtested (2026-12-03)
+
+Host: the M5 (operator, MPS, torch 2.14.1). The Air and gtx were off, and the M5 was not on the home network. Our torch engine, repository at `1905edd` plus the session 12 work. No llama.cpp binary was used.
+Full record: `experiments/session12_planner/BACKTEST.md`, `PREDICTIONS.md`, `VERIFY.md`. The model: `docs/PLANNER.md`.
+
+### The backtest (no new runs of the 16 configs: predictions of the session 11 part 2 runs)
+
+| what | result |
+|---|---|
+| gate, registered before the first prediction | rank order right for every pair with ranges that do not overlap, and median absolute error under 25 percent |
+| outcome, the model as registered | **failed**: median error 32.2 percent, 2 of 108 pairs in the wrong order |
+| error per family | one rank -14 percent. Pipeline of three stages +11 to +25. Six interleaved stages +32 to +77. Hybrid +33 to +42. TP group of three +42 to +204 |
+| after the gate, with a fixed time per all-reduce in a TP rank (3.46 ms, fitted on session 10 only, post hoc) | median 19.2 percent, the same 2 pairs wrong. Hybrid -5 percent, TP +22 to +121 |
+| the planner for the session 11 setup (7B bf16, budgets 7.0, 6.5, 6.0 GB, K = 3) | the pipeline m5 0-10, gtx 10-22, air 22-28. This is the hand made P3 (10, 12, 6 layers). Predicted 17.75 tokens per second, measured in session 11: 15.14 (12.08 to 18.26) |
+
+### Measured today on the M5
+
+| what | model, device | result |
+|---|---|---|
+| compute profile (`profile.py`, random weights, KV 256) | 7B bf16 shape, MPS | decode 4.18 ms per layer, fixed 0.40 ms per step, prefill 0.094 ms per layer and further token (64 tokens), head 10.6 ms, embedding 0.40 ms, contention 0.87 |
+| compute profile, two runs 20 minutes apart | 1.5B bf16 shape, MPS | decode 1.02 and 0.87 ms per layer, fixed 0.63 and 0.80 ms per step, head 4.4 and 4.3 ms, contention 0.63 and 0.69 |
+| run `AUTO_m5_15b_k2_r1` (`hybrid_run --auto`, one rank chosen, K = 2, workload W1, 11 requests, 320 tokens) | 1.5B bf16, MPS | 29.66 tokens per second, prefill included (predicted 29.09). Pooled decode step 56.6 ms (57.8). Mean time to the first token 92.7 ms (88.0). Compute per token 32.93 ms (33.96) |
+| run `D_auto_Qwen2.5-1.5B-Instruct_single_1m_k2_20261203-083734` (from the dashboard page, one prompt, 15 tokens) | 1.5B bf16, MPS | a function check of the page, not an experiment row. Compute per token 33.2 ms (predicted 29.9 with the second profile) |
+
+What this says.
+
+- The planner reproduces the hand made placement of session 11 from the hand timing and the links.
+- The cost model ranks the layout families of the 7B model in the measured order. Its absolute numbers are within about 25 percent only for pipelines of three stages and one rank.
+- The compute profile of the M5 is closer to the measured one rank step than the hand timing (128.4 ms against 141.4, measured 122.2).
+
+Not measured.
+
+- Profiles of the Air and gtx, and any link profile between hosts. The link probe ran on loopback only.
+- A run on more than one host that the planner planned. Part 2 (`experiments/session12_planner/02_VALIDATE.md`) does that.
+- Repeats. One `--auto` run. The two 1.5B profiles differ by 15 percent per layer, with other apps open on the M5.

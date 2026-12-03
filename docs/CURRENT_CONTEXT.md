@@ -1,6 +1,11 @@
 # Nocturne. Current project context
 
-Updated: 2026-11-02. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-03. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## What changed on 2026-12-03 (session 12, part 1, the partition planner)
+
+1. The planner exists: `plan --auto` and `hybrid_run --auto` profile the hosts and links, build every layout, check memory with the engine planner and choose by the rule "smallest group that holds the model, with the requester, then the highest predicted rate" (`docs/PLANNER.md`). For the session 11 setup it chooses the hand made P3 (10, 12, 6 layers).
+2. The backtest gate failed: median error 32.2 percent against a limit of 25, 2 of 108 pairs in the wrong order. Pipelines of three stages are within 25 percent, TP groups are predicted far too fast (`experiments/session12_planner/BACKTEST.md`). Part 2 (`02_VALIDATE.md`) starts with profiles of the Air and gtx and the idle link fix between hosts.
 
 ## What changed on 2026-12-02, night (session 11, part 2, PP against TP on three machines)
 

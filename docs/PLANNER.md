@@ -1,0 +1,212 @@
+# The partition planner
+
+Session 12, part 1 (2026-12-03). The planner decides how a model is split over the hosts for our torch engine. This file gives the model, the fit and the limits. The backtest is in `experiments/session12_planner/BACKTEST.md`.
+
+Status in one paragraph. The planner runs end to end: it profiles hosts and links, builds every layout, checks memory with the engine's own planner, and predicts a rate for each. Its backtest gate failed. The pipeline rows are within 12 to 25 percent at three stages. The tensor parallel rows are predicted too fast by 40 to 200 percent. So the table is a ranking with stated limits. It is not a calibrated predictor for layouts with a TP group.
+
+## 1. The rule
+
+1. Group size first. `n_min` is the smallest number of hosts whose budgets hold the model with one KV slot, counting the requester.
+2. The requester is always a worker. It holds the first stage and the embedding. If the requester alone holds the model, the answer is one rank and no network.
+3. Only groups of exactly `n_min` hosts that contain the requester can be chosen. More hosts are never chosen for speed.
+4. Inside the `n_min` groups the planner chooses the layout with the highest predicted rate at the K asked. K is lowered when the KV caches of K requests do not fit that group.
+5. A layout with a TP group is chosen only when no pipeline fits on the `n_min` hosts. This is our reading of the rule, see section 8.
+6. Larger groups are computed for the table and marked "not chosen: more hosts than needed".
+7. `--allow-extra-hosts` lifts rule 3. It is off by default and is for experiments. The record says when it was used.
+
+The rule came from Ohad on 2026-12-03. An earlier draft of the work prompt had a gain threshold (`--min-gain`). It was never built.
+
+## 2. Inputs
+
+| input | where it comes from | cached |
+|---|---|---|
+| compute profile of a host | `nocturne/engines/torch_tp/profile.py`, run on the host | `~/.nocturne/profile/<host>/<shape key>.json`, 7 days |
+| link profile of a host pair | `nocturne/engines/torch_tp/linkprofile.py`, both directions | never |
+| bytes of the model | the engine planner's numbers for one rank (`autoplan.model_bytes`) | no |
+| memory budget of a host | `nocturne/placement/budget.py`, or `--budget host=GB` | no |
+| K, requests in flight | `--k` | no |
+| workload | the workload file of the run, else the standard one (`experiments/session11_measure/workload_w1.json`) | no |
+
+**The compute profile.** The benchmark builds one layer of the model's shape with random weights on the host's device. It is the engine's own layer code (`Qwen2TP`), with the quantization types of the model file. It measures:
+
+- `decode_ms`: one layer, one token, with a KV cache of 256 tokens. Taken as the slope between one layer and three, median of 20 steps after 5 warm-up steps.
+- `step_ms`: the fixed time of a step of a rank process. It is the intercept of the same two points.
+- `prefill_ms`: what every further token of a prefill step adds to a layer, from a prefill of 64 tokens.
+- `head_ms` and `embed_ms`: the output head over the whole vocabulary, and one embedding lookup.
+- `contention`: two processes compute on the device at once for 3 s. The factor is their mean step time over twice the time alone. 1.0 means the device shares its time without loss.
+
+A GGUF file may mix quantization types across layers. The profile then holds one entry per kind and the model reads one value per layer.
+A cached profile is measured again when it is older than 7 days, when the engine files changed (the engine hash), when torch changed, or with `--reprofile`. The run record keeps the profile under `profile`.
+
+**The link profile.** For every pair of hosts, one at a time: a listener on one host, a probe on the other. It measures the round trip (median of the clock rounds) and the rate of 2 MiB in each direction. The listener binds the host's `bind` address of `peers.yaml`, takes one connection, and ends. It refuses `0.0.0.0`. The port has no authentication: security is deferred by ADR-009, not forgotten.
+
+## 3. The cost model
+
+Code: `nocturne/placement/cost.py`. It is pure: no I/O, no torch. Times are milliseconds.
+
+A layout is a list of stages. A stage is a layer range on one host (a pipeline stage), or on a TP group of two or three hosts with a share per host.
+
+**Compute of a rank for one step.**
+
+```
+c(rank) = share * (layers of the stage on this host) + share * embedding + share * head
+          + step_ms + (all-reduces of the stage) * tp_fixed_ms
+```
+
+A decode step has one token. A prefill step of n tokens costs a decode step plus (n - 1) times `prefill_ms` per layer.
+
+**An all-reduce of a group G.** Every rank sends its partial result to the others and waits for theirs.
+
+```
+A(G) = alpha * (longest round trip in G) + frame bytes * (|G| - 1) / (slowest rate in G) + delta
+```
+
+A TP stage has two all-reduces per layer, and one more when it holds the embedding.
+
+**A stage.** `T_s` is the compute of the slowest rank plus the all-reduces: `T_s = max c(rank) + (all-reduces) * A(G)`. For a pipeline stage it is the compute alone.
+
+**A hop** carries a frame from one process to the next: `hop = hop_rtt * round trip + hop_fixed_ms + bytes / rate`. There is a hop from every stage to the next and one back to the coordinator with the head result.
+
+**One token of one request.** `tau1 = sum of T_s + sum of hops`.
+
+**Compute per token of a host.** `U_h` is the sum of `c(rank)` over the host's ranks. When the host holds more than one stage it is multiplied by the host's contention factor.
+
+**Held time of a host.** The time per token in which the host can take no other request. For a pipeline stage it is the compute. For a TP stage it is the whole `T_s`, because a rank blocks in every all-reduce.
+
+**The steady rate at K requests in flight.**
+
+```
+R(K) = min( K / tau1,  1 / (largest held time),  1 / (largest send time per token on a link) )
+```
+
+The table names which term is the minimum: the requests, a host, or a link. The recommended K is the smallest K that reaches 90 percent of the best R.
+
+**Pairs.** With `--tp-interleave 2` two requests share a TP step. Such a step takes `pair_step` times a single step.
+
+## 4. The workload rate
+
+`R(K)` is a steady rate. A measured tokens per second also holds the prefill of every prompt and the end of the workload, when fewer than K requests are left. `nocturne/placement/sim.py` is an event simulation that follows the engine's scheduler: K slots, first ready first served, each stage serves one frame at a time, a host that holds several stages serves one of them at a time. It returns the wall time, tokens per second, the pooled time per decode step and the time to the first token of every request.
+
+When a workload is given, the objective of the search is the simulated workload rate. Without one it is `R(K)`.
+The TTFT column of the table is the mean over the workload and includes queueing behind earlier requests. It is not the first token time of a request alone.
+
+## 5. The search
+
+Code: `nocturne/placement/search.py`. Pure. `search(hosts, requester, model bytes, world, options, workload, verify)`.
+
+1. Hosts that cannot hold one layer are dropped. The requester is always kept.
+2. `n_min`: for n = 1, 2, ... the planner builds every candidate of every group of n hosts with the requester, with one KV slot. The first n with a feasible candidate is `n_min`.
+3. K: the candidates of the `n_min` groups are built again at the K asked. If none fits, K goes down by one until something fits.
+4. Candidates of one group of hosts:
+   - Pipelines. Every order of the hosts with the requester first. For one order, a dynamic program over the cut points keeps every split that no other split beats in both the largest held time and the sum of the stage times. The split with the best objective is taken. The tests compare the dynamic program with a brute force over all splits.
+   - TP groups. Every way to cut an order into consecutive stages of one, two or three hosts with a group in it. Inside a group the query heads go to the ranks in proportion to their speed, and no rank gets more than its memory holds.
+   - Interleaving. Two stages per host in a repeating order, with the layers per host of the best pipeline.
+5. Memory. Every candidate becomes a placement and goes to the engine planner (`plan.plan` with K KV slots). That check is the authority. A candidate it rejects is built again with 3 percent, then 8 percent, of every budget left free. If that fails it is listed as not feasible with the planner's text.
+6. The choice is rule 1 to 5 of section 1. Ties go to fewer hosts, then the shorter time per token, then fewer stages.
+7. For the table only: groups larger than `n_min`, with at most 24 orders each.
+
+## 6. The fit
+
+Code: `experiments/session12_planner/calibrate.py`. Output: `nocturne/placement/fit.json` and `experiments/session12_planner/calibration.json`.
+
+The constants are fitted on the session 10 part 3 runs only (`experiments/session10_cuda_pair/runs/OV*`). Session 11 is not read.
+
+| constant | value | from |
+|---|---|---|
+| `alpha`, round trips per all-reduce | 0.667 | least squares, 35 runs with the overlap options off |
+| `delta_ms`, fixed time per all-reduce | 0.532 | the same fit |
+| `hop_rtt`, round trips per hop | 0.648 | the same fit |
+| `hop_fixed_ms` | 0.144 | the same fit |
+| `pair_step` | 1.61 | median of 7 pair runs over the single run of the same placement (1.09 to 1.81) |
+| `tp_fixed_ms`, per all-reduce and rank | 3.46 | one TP run over Wi-Fi: gtx 3.02 ms, pc 3.90 ms. Added after the gate |
+
+How the fit works. For each run, the measured compute of every rank goes into the cost model as that rank's speed. Only the network constants are then free. They are the least squares solution for the relative error of the time per decode step. The two runs over Wi-Fi weigh as much as the 33 one host runs together.
+
+What the fit says and does not say.
+
+- The residuals are small: median 0.19 percent, largest 6.5 percent. This only says that the network terms, with four free constants, can reproduce the step time when the compute is given. It is not a test of the model.
+- Only 2 of the 35 runs cross a real link, and only one of them is a TP group. So `alpha` over Wi-Fi rests on one group of two hosts.
+- The fit never tested the compute term of a TP rank, because the measured compute was an input. The backtest found that term wrong (section 7).
+- The per host overhead `o_h` of the work prompt is not fitted. Too few runs per host exist, and the Air is in none. The profile measures `step_ms` on the host instead.
+- The rate of the Wi-Fi link was not measured in session 10. The fit assumes 30 MB/s. A frame is 3 to 7 kB, so this hardly matters.
+
+## 7. The backtest in short
+
+The gate was written to `experiments/session12_planner/PREDICTIONS.md` before the first prediction: the rank order of the 16 session 11 configs is right for every pair whose measured ranges do not overlap, and the median absolute error of the rate is under 25 percent.
+
+Result with the model as registered: **failed**. Median error 32.2 percent. 2 of 108 pairs in the wrong order. Nothing was fitted on session 11.
+
+| family | configs | error of the predicted rate |
+|---|---|---|
+| one rank on the M5 | 1 | -14 percent |
+| pipeline, three stages (7B and 1.5B) | 6 | +11 to +25 percent |
+| pipeline, six interleaved stages | 4 | +32 to +77 percent |
+| hybrid, one stage and a group of two | 2 | +33 to +42 percent |
+| TP, a group of three | 3 | +42 to +204 percent |
+
+Which terms are wrong, from the per rank compute and wait of the runs:
+
+1. The compute of a TP rank. The model said share times layer time. In the group of three the ranks compute 324, 351 and 282 ms per step where the shares give 48, 33 and 45 ms. Every all-reduce costs a rank a few milliseconds of its own.
+2. The all-reduce of three hosts over Wi-Fi. Measured about 18.8 ms each, modeled 6.6 ms. The fit has no group of three over a real link.
+3. Interleaved stages. A hop costs about 9.5 ms where the model says about 5 ms. Each extra stage also adds about 5 ms of compute per step that the hand timing does not have.
+4. The compute numbers themselves. The hand timing says 4.8 ms per layer on the M5 and the one rank run needs 4.36. The Air computes 54.7 ms in the three stage pipeline where the hand timing gives 47.
+
+After the gate, `tp_fixed_ms` was added for term 1, fitted on session 10 only. It is a post hoc change and is labeled so everywhere. With it the median error is 19.2 percent, the hybrid rows are at -5 percent, the TP rows at +22 to +121 percent, and the same two pairs are still in the wrong order. The gate outcome stays failed.
+
+Within the 7B model the order pipeline, interleaved pipeline, hybrid, TP at equal K is predicted right by both versions.
+
+## 8. Limits
+
+- **TP predictions are optimistic.** See section 7. The planner's rule does not depend on them when a pipeline fits, because a TP group is then never chosen.
+- **Our reading of the rule for TP.** The rule change removed the gain threshold, and the work prompt still spoke of one for TP. We read it as: a TP group only when no pipeline fits on the `n_min` hosts. A hybrid that is predicted faster than every pipeline is listed and not chosen. This needs Ohad's confirmation.
+- **Data behind the constants.** One Wi-Fi TP run of two ranks. No group of three over a real link. No interleaved run in the fit.
+- **No fixed time per stage beyond `step_ms`.** The hand timing has none. A measured profile has `step_ms`, and whether it covers the 5 ms per extra stage seen in session 11 is not tested.
+- **Profiles of the Air and gtx do not exist yet.** Both were off on 2026-12-03. The backtest and the planner's table for the session 11 setup use the session 11 hand timing for all three hosts.
+- **Profile repeatability is not established.** Two profiles of the 1.5B shape on the M5, 20 minutes apart, gave 1.02 and 0.87 ms per layer. The M5 had other apps open.
+- **The profile uses random weights.** The time of a layer does not depend on the values for bf16. For quantized blocks the bytes are random with small finite scales. This was run on CPU in the tests and not yet compared with a real quantized run.
+- **Options not modeled.** `--prefill-chunk` and `--async-send` have no term. A config with them is predicted as without.
+- **Hosts that cannot hold one layer are dropped** before the search. A host that could only hold the embedding or the head is not considered.
+- **At most three hosts in a TP group**, and at most 720 pipeline orders per group of hosts (24 for the table only groups).
+- **Memory is planned bytes.** The engine planner accepts a plan by bytes. A host can still run out of memory, as the Air did on 32B.
+- **The link profile is one probe before the run.** A link that changes during the run is not seen.
+- **The output head stays on the last stage.** The planner does not move it to the requester.
+
+## 9. How to run it
+
+```bash
+# the table and the chosen placement, nothing runs
+~/dev/nocturne-torch/bin/python -m nocturne.engines.torch_tp plan --auto --hosts m5,air,gtx --model qwen2.5-7b-bf16 --k 3 --out /tmp/plan
+
+# plan, then run with the chosen placement and --slots K
+~/dev/nocturne-torch/bin/python -m nocturne.engines.torch_tp.hybrid_run --auto --hosts m5,air,gtx --model qwen2.5-7b-bf16 --k 3 \
+  --workload experiments/session11_measure/workload_w1.json --session-dir experiments/session12_planner --run-id MY_RUN --timeline
+```
+
+`plan --auto` writes `plan_table.json`, `plan_table.csv`, `plan_table.md` and `placement_auto.yaml`. Exit code 0 when a layout was chosen, 3 when nothing fits, 2 on an error.
+
+`hybrid_run --auto` writes the same files into the run folder, runs with the placement and `--slots K`, and records `prediction`, `profile` and `planner` in `record.json`. If planning fails, the record has the outcome `plan_rejected` and nothing starts. The run card then has the section "Predicted against measured". A run that did not run the workload of the prediction is compared per token only.
+
+Options, all off by default: `--k`, `--k-max`, `--requester`, `--budget host=GB,...`, `--allow-extra-hosts`, `--reprofile`, `--profiles FILE` and `--links FILE` (numbers from a file in place of a measurement), `--workload-tokens FILE`, `--max-seq-len`.
+A run without `--auto` is unchanged, and its record has no planner fields.
+
+The dashboard's New run page calls the same planner (`docs/DASHBOARD.md`). Version 1 of automatic placement stays behind `--placement-v1`.
+
+## 10. Code and tests
+
+```
+nocturne/placement/cost.py      the cost model (pure)
+nocturne/placement/sim.py       the event simulation of a workload (pure)
+nocturne/placement/search.py    candidates, the dynamic program, the rule (pure)
+nocturne/placement/table.py     the table as rows, CSV and Markdown (pure)
+nocturne/placement/budget.py    the default memory budget of a machine (pure)
+nocturne/placement/fit.json     the fitted constants
+nocturne/engines/torch_tp/profile.py      the compute benchmark and its cache
+nocturne/engines/torch_tp/linkprofile.py  the link probe between two hosts
+nocturne/engines/torch_tp/autoplan.py     the glue: profiles, model bytes, the engine's memory check, the files
+nocturne/dashboard/planner.py             the page's call of the planner
+experiments/session12_planner/            calibrate.py, backtest.py, PREDICTIONS.md, BACKTEST.md, VERIFY.md
+tests/placement/test_planner.py           pure tests, run under either Python
+tests/bench/test_session12_planner.py     engine side tests, need the engine Python
+```
+
+The pure files import no torch and do no I/O. `plan.py` of the engine imports torch, so the memory check runs in the engine Python.

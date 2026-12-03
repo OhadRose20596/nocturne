@@ -29,15 +29,17 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
   17_timesync.sh, .ps1   clock offset of this host to one NTP server; --set steps the clock (sudo). docs/MEASUREMENT.md
 nocturne/     Python package (O5): tracker/, worker_agent/, requester/ (stubs)
   placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md
+                         the partition planner (session 12, docs/PLANNER.md): cost.py, sim.py, search.py, table.py (pure), fit.json
   bench/                 experiment matrix runner (cells x decode x network). README.md there; run with .venv (uv, Python 3.12)
   dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
                          timeline (phases, device states), probe, runconfig, card (run card), report (across runs), palette
+                         Planner (docs/PLANNER.md): profile (compute benchmark, cached), linkprofile, autoplan (plan --auto, hybrid_run --auto)
 experiments/  RESULTS.md (append-only), R0_PROTOCOL.md, r0/, r3/, inventory/. Raw run folders are evidence; never edit them
 docs/         CURRENT_CONTEXT, GOAL_AND_OBJECTIVES (v4), FLOW, PLATFORM, BACKGROUND_AND_DESIGN, ARCHITECTURE,
               DECISIONS, SETUP_GUIDE, LEARNING_RESOURCES, BACKENDS (background), archive/ (superseded versions)
               ENGINE_DESIGN (how a run of our torch engine works, step by step), MEASUREMENT (where every number comes from), JOIN,
-              DASHBOARD (the operator console)
+              DASHBOARD (the operator console), PLANNER (the partition planner: the model, the fit, the limits)
 docs/he/      Hebrew: MEETING_CHEN_2026-10-11, NEXT_STEPS_2026-10-17, CONNECTIVITY, RUNBOOK_R0, GUIDE_R0_TO_R3,
               STATUS/ONE_PAGER (11.10 snapshots), PARTITIONING_DEEP_DIVE, SHARED_RESEARCH_AND_DECISIONS (private, gitignored)
 third_party/  llama.cpp checkout (gitignored)

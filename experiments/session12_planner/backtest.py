@@ -129,7 +129,7 @@ def table(rows: list) -> str:
            "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         f = lambda v, nd=2: "" if v is None else f"{v:.{nd}f}"      # noqa: E731
-        out.append(f"| {r['config']} | {r['layout']} | {r['k']}{' pair' if r['pair'] else ''} | {r['predicted']:.2f} | {r['measured_mean']:.2f} "
+        out.append(f"| {r['config']} | {r['layout'].replace(' | ', ' / ')} | {r['k']}{' pair' if r['pair'] else ''} | {r['predicted']:.2f} | {r['measured_mean']:.2f} "
                    f"({r['measured_min']:.2f} to {r['measured_max']:.2f}) | {r['error_pct']:+.0f} | {r['steady_predicted']:.2f} | "
                    f"{f(r['steady_measured'])} | {f(r['tau1_ms'], 0) if r['k'] == 1 else ''} | {f(r['step_ms_measured'], 0)} |")
     return "\n".join(out) + "\n"
