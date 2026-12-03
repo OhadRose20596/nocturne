@@ -50,11 +50,14 @@ class Constants:
     """Fitted on recorded runs (docs/PLANNER.md, "The fit"). An all-reduce costs alpha round trips of the slowest link
     of its group, its bytes over the slowest rate, and delta_ms. A hop costs hop_rtt round trips, its bytes over the
     rate, and hop_fixed_ms (a frame through two processes; it is there on one host too).
+    tp_fixed_ms: what every all-reduce adds to the compute of a rank of a TP group (wait for the device, copy the
+    partial to the host, hand it to the sockets). 0 in the model that was backtested first (BACKTEST.md).
     pair_step: a TP step that carries two requests in lockstep (--tp-interleave 2) over a step that carries one."""
     alpha: float = 1.0
     delta_ms: float = 1.0
     hop_rtt: float = 0.5
     hop_fixed_ms: float = 0.0
+    tp_fixed_ms: float = 0.0
     pair_step: float = 1.6
 
 
@@ -101,8 +104,8 @@ def layers_ms(p: HostProfile, l0: int, l1: int, tokens: int = 1) -> float:
 
 
 def rank_compute_ms(st: Stage, i: int, w: World, tokens: int = 1) -> float:
-    """Compute of rank i of a stage for one step: its share of the layers, of the embedding and of the head, and the
-    fixed time of a step."""
+    """Compute of rank i of a stage for one step: its share of the layers, of the embedding and of the head, the
+    fixed time of a step, and in a TP group the fixed time of every all-reduce."""
     p = w.profiles[st.hosts[i]]
     sh = st.shares[i] if st.group else 1.0
     t = sh * layers_ms(p, st.layers[0], st.layers[1], tokens)
@@ -110,7 +113,7 @@ def rank_compute_ms(st: Stage, i: int, w: World, tokens: int = 1) -> float:
         t += sh * p.embed_ms
     if st.head:
         t += sh * p.head_ms
-    return t + p.step_ms
+    return t + p.step_ms + allreduces(st) * w.const.tp_fixed_ms
 
 
 def allreduce_ms(hosts: tuple, w: World, tokens: int = 1) -> float:

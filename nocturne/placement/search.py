@@ -21,7 +21,7 @@ GB = 1e9
 MARGINS = (0.0, 0.03, 0.08)
 MORE_HOSTS = "not chosen: more hosts than needed"
 NO_GROUP = "not chosen: a pipeline fits on these hosts, so no TP group is needed"
-SLOWER = "not chosen: slower than the chosen layout"
+SLOWER = "not chosen: predicted no faster than the chosen layout"
 TABLE_ORDERS = 24            # pipeline orders per group of hosts that is computed for the table only
 
 
@@ -350,7 +350,7 @@ def layout_candidate(groups: list, hosts: dict, mb: ModelBytes, w: World, opt: O
         cost, heads = _layout_cost(groups, mb, w, k, margin)
         front = partition(mb.n_layers, len(groups), cost)
         if not front:
-            if last:            # the byte model found a split, the engine planner refused it, and a margin leaves none
+            if last:            # the byte model found a split, the memory check refused it, and a margin leaves none
                 break
             cap = sum(h.budget_gb for g in groups for h in g)
             return Candidate(names, form, [], False, f"no split of the {mb.n_layers} layers fits these budgets ({cap:.1f} GB together) "
@@ -365,7 +365,7 @@ def layout_candidate(groups: list, hosts: dict, mb: ModelBytes, w: World, opt: O
         if v["ok"]:
             c = Candidate(names, form, best[1], True, "fits", y, k, margin, memory_gb=mem)
             return _fill(c, w, hosts, mb, opt, k, workload, verify)
-        last = "the engine planner rejects it: " + v["error"]
+        last = "the memory check rejects it: " + v["error"]
     return Candidate(names, form, best[1], False, last, y, k, MARGINS[-1])
 
 
@@ -383,7 +383,7 @@ def interleaved_candidate(base: Candidate, hosts: dict, mb: ModelBytes, w: World
         a += n
     y, v, mem = _accept(stages, hosts, mb, opt, k, verify)
     if not v["ok"]:
-        return Candidate(base.hosts, "interleaved", stages, False, "the engine planner rejects it: " + v["error"], y, k)
+        return Candidate(base.hosts, "interleaved", stages, False, "the memory check rejects it: " + v["error"], y, k)
     return _fill(Candidate(base.hosts, "interleaved", stages, True, "fits", y, k, memory_gb=mem), w, hosts, mb, opt, k, workload, verify)
 
 
@@ -438,7 +438,8 @@ def _subsets(names: list, requester: str, n: int) -> list:
 
 
 def _rank_key(c: Candidate) -> tuple:
-    return (-(c.objective or 0.0), c.n_hosts, len(c.stages), c.hosts)
+    """The highest objective first; of equal objectives the fewer hosts, then the shorter time per token, then fewer stages."""
+    return (-round(c.objective or 0.0, 6), c.n_hosts, round(c.tau1_ms or 0.0, 6), len(c.stages), c.hosts)
 
 
 def choose(cands: list, n_min: int, allow_extra_hosts: bool = False) -> Candidate | None:

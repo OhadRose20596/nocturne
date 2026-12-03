@@ -3,7 +3,8 @@ Usage: python experiments/session12_planner/calibrate.py [--write]     (--write:
 Per run with the overlap options off: the measured compute of every rank (compute and host copy per decode step) and
 the measured round trips go into the cost model; the constants alpha, delta_ms, hop_rtt and hop_fixed_ms are the least
 squares solution for the relative error of the time per decode step. pair_step is the median, over the pair runs, of
-the step time of a pair over the step time of the options-off run of the same placement. Session 11 is not read."""
+the step time of a pair over the step time of the options-off run of the same placement. tp_fixed_ms (added after the
+gate, BACKTEST.md section 4) is what an all-reduce adds to the compute of a TP rank. Session 11 is not read."""
 import argparse
 import json
 import statistics
@@ -87,15 +88,47 @@ def columns(stages: list, w: World) -> tuple:
     return base, [at(**{n: 1.0}) - base for n in NAMES]
 
 
+def tp_fixed(recs: list) -> list:
+    """Per rank of every options-off TP run: (compute and host copy - its share of the layer time) / all-reduces. The
+    layer time of a host is the median over its pipeline ranks without the head in the options-off runs of the same
+    model. Used for the constant: only groups whose ranks sit on different hosts (ranks of one GPU wait for each other)."""
+    per_layer: dict = {}
+    off = [r for r in recs if not (r.get("overlap") or {}).get("on") and not r["args"].get("async_send")]
+    for r in off:
+        pr = r["timeline"]["per_rank_ms_per_step"]
+        for p in r["planned"]:
+            if p["group_size"] == 1 and p.get("head_rows") is None:
+                L = p["layers"][1] - p["layers"][0]
+                per_layer.setdefault((p["host"], Path(str(r["model"]["key"])).name), []).append((pr[p["name"]]["compute"] + pr[p["name"]]["host_copy"]) / L)
+    out = []
+    for r in off:
+        pr = r["timeline"]["per_rank_ms_per_step"]
+        for p in r["planned"]:
+            key = (p["host"], Path(str(r["model"]["key"])).name)
+            if p["group_size"] < 2 or key not in per_layer:
+                continue
+            L = p["layers"][1] - p["layers"][0]
+            n_ar = 2 * L + (1 if p.get("embed_rows") is not None else 0)
+            ranks = [q for q in r["planned"] if q["stage"] == p["stage"]]
+            share = (p["q1"] - p["q0"]) / sum(q["q1"] - q["q0"] for q in ranks)
+            c = statistics.median(per_layer[key])
+            v = pr[p["name"]]
+            out.append({"run": r["run_id"], "rank": p["name"], "host": p["host"], "share": share, "layer_ms": c,
+                        "compute_ms": v["compute"] + v["host_copy"], "ms_per_allreduce": (v["compute"] + v["host_copy"] - share * L * c) / n_ar,
+                        "used": len({q["host"] for q in ranks}) > 1})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--write", action="store_true")
     a = ap.parse_args()
-    rows, steps = [], {}
+    rows, steps, loaded = [], {}, []
     for d in sorted(RUNS.glob("OV*")):
         r = load(d)
         if not r:
             continue
+        loaded.append(r)
         args = r["args"]
         first = r["planned"][0]["name"]
         steps[r["run_id"]] = (r["placement"]["sha256"], args, r["timeline"]["per_rank_ms_per_step"][first]["total_ms"])
@@ -126,6 +159,8 @@ def main() -> int:
             if off:
                 pairs.append({"run": run, "pair_ms": step, "off_ms": statistics.mean(off), "ratio": step / statistics.mean(off)})
     fit["pair_step"] = statistics.median(p["ratio"] for p in pairs)
+    tp = tp_fixed(loaded)
+    fit["tp_fixed_ms"] = statistics.mean(t["ms_per_allreduce"] for t in tp if t["used"])
     err = [abs(r["error_pct"]) for r in rows]
     out = {"constants": fit, "source": "experiments/session10_cuda_pair/runs/OV* (session 10 part 3), overlap options off",
            "date": time.strftime("%Y-%m-%d"), "runs": len(rows), "runs_over_wifi": n_wifi, "pair_runs": len(pairs),
@@ -137,9 +172,12 @@ def main() -> int:
         print(f"| {r['run']} | {r['model']} | {', '.join(r['hosts'])} | {r['groups']} | {r['measured_ms']:.1f} | {r['predicted_ms']:.1f} | {r['error_pct']:+.1f} |")
     for p in pairs:
         print(f"pair {p['run']}: {p['pair_ms']:.1f} ms over {p['off_ms']:.1f} ms = {p['ratio']:.2f}")
+    for t in tp:
+        print(f"tp_fixed {t['run']} {t['rank']} on {t['host']}: compute {t['compute_ms']:.1f} ms, share {t['share']:.2f} of {t['layer_ms']:.2f} ms per layer, "
+              f"{t['ms_per_allreduce']:.2f} ms per all-reduce{'' if t['used'] else ' (one host, not used)'}")
     if a.write:
         (ROOT / "nocturne" / "placement" / "fit.json").write_text(json.dumps(out, indent=1) + "\n")
-        (Path(__file__).parent / "calibration.json").write_text(json.dumps({**out, "rows": rows, "pairs": pairs}, indent=1) + "\n")
+        (Path(__file__).parent / "calibration.json").write_text(json.dumps({**out, "rows": rows, "pairs": pairs, "tp_fixed": tp}, indent=1) + "\n")
     return 0
 
 

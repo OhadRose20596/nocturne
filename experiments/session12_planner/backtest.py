@@ -138,16 +138,21 @@ def table(rows: list) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--gate-model", action="store_true", help="the model as it was when the gate ran: no fixed time per all-reduce "
+                    "in the compute of a TP rank (writes backtest_gate.json and backtest_gate_table.md)")
     a = ap.parse_args()
     fit = json.loads((ROOT / "nocturne" / "placement" / "fit.json").read_text())
+    if a.gate_model:
+        fit["constants"]["tp_fixed_ms"] = 0.0
     const = Constants(**fit["constants"])
+    stem = "backtest_gate" if a.gate_model else "backtest"
     rows = [predict(c, const) for c in CONFIGS]
     g = gate(rows)
     print(table(rows))
     print(json.dumps(g, indent=1))
     if a.write:
-        (HERE / "backtest.json").write_text(json.dumps({"constants": fit["constants"], "gate": g, "rows": rows}, indent=1) + "\n")
-        (HERE / "backtest_table.md").write_text(table(rows))
+        (HERE / f"{stem}.json").write_text(json.dumps({"constants": fit["constants"], "gate": g, "rows": rows}, indent=1) + "\n")
+        (HERE / f"{stem}_table.md").write_text(table(rows))
         recs = [r for c in CONFIGS if not c.startswith(("S1", "E1")) for r in records(c)]
         links = links_of(recs)
         (HERE / "links_s11.json").write_text(json.dumps({
