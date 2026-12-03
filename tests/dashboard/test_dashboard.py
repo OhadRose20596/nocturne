@@ -475,6 +475,10 @@ def test_a_plan_of_the_page_is_the_planners_table_and_a_run_plans_the_same_way(p
     assert argv[argv.index("--hosts") + 1] == "m5,gtx,air" and argv[argv.index("--links") + 1] == d["links"] and argv[argv.index("--k") + 1] == "3"
     assert argv[argv.index("--budget") + 1] == "m5=16.5,gtx=6.5,air=6.0" and b["run_id"].startswith("D_auto_M-Q8_0_PP_3m_k3_")
     assert b["placement"]["sha256"] == pl["sha256"] and argv[argv.index("--session-dir") + 1] == "experiments/dashboard"
+    import shutil
+    shutil.copytree(planner.plans_dir() / d["plan"], planner.plans_dir().parent / "outside")
+    with pytest.raises(jobs.JobError, match="gone"):
+        planner.read("../outside")                                          # a plan id is never a path
     for gone in ("0" * 12, "../x", ""):
         with pytest.raises(jobs.JobError, match="gone|unknown placement"):
             jobs.build({"plan": gone, "mode": "custom", "prompts": ["x"], "max_tokens": 8}, peers)

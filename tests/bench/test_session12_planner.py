@@ -124,6 +124,11 @@ def test_the_files_of_a_plan_and_the_prediction_of_the_record(tmp_path):
     assert p["k"] == 2 and p["n_min"] == 3 and p["allow_extra_hosts"] is False and set(p["busy_ms"]) == {"m5", "gtx", "air"}
     assert p["tau1_ms"] > 0 and p["rate"]["2"] > p["rate"]["1"] and p["workload"]["tokens_per_s"] > 0 and p["constants"]["source"]
     assert autoplan.parse_budgets("m5=7.0, gtx=6.5") == {"m5": 7.0, "gtx": 6.5} and autoplan.parse_budgets(None) == {}
+    extra = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, peers=PEERS, budgets={"m5": 12.0, "gtx": 6.5, "air": 6.0}, dims=Q7B,
+                               allow_extra_hosts=True, profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(S12 / "links_s11.json"),
+                               workload_tokens_file=str(S12 / "workload_w1_tokens_7b.json"), log=lambda *a: None)
+    assert autoplan.prediction_of(extra)["allow_extra_hosts"] is True and "--allow-extra-hosts was on" in extra["summary"]["reason"]
+    assert not any(r["note"] == MORE_HOSTS for r in extra["rows"])
 
 
 def test_auto_plan_refuses_unknown_hosts_and_a_requester_outside_them():
@@ -244,6 +249,23 @@ def test_the_listener_refuses_every_address_and_ends_when_nobody_connects():
     assert linkprofile.listen_main("127.0.0.1", free_ports(1)[0], accept_s=0.3) == 1 and time.time() - t0 < 5
     with pytest.raises(ValueError, match="bind address"):
         linkprofile.measure_pair("m5", "x", {"peers": {"m5": {"bind": "127.0.0.1"}, "x": {"bind": "0.0.0.0"}}})
+
+
+def test_the_listening_socket_is_closed_on_every_way_out(monkeypatch):
+    closed = []
+
+    class Srv:
+        def settimeout(self, s):
+            pass
+
+        def accept(self):
+            raise TimeoutError
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(transport, "listen", lambda bind, port: Srv())
+    assert linkprofile.listen_main("127.0.0.1", 1, accept_s=0.1) == 1 and closed == [True]
 
 
 def test_every_pair_is_probed_once_and_gives_two_directed_links():

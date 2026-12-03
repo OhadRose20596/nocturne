@@ -1,5 +1,6 @@
 """The partition planner (session 12), pure parts: cost.py, sim.py, search.py, table.py on synthetic hosts with known
 answers. No torch: runs under either Python. The engine side is tests/bench/test_session12_planner.py."""
+import dataclasses
 import itertools
 import random
 
@@ -10,7 +11,7 @@ from nocturne.placement.cost import (FRAME_HEADER, Constants, HostProfile, Link,
                                      bytes_per_token, held_ms, hop_ms, hops_ms, layers_ms, link_ms, rank_compute_ms, rate, recommend_k,
                                      stage_ms, tau1_ms, ttft_ms)
 from nocturne.placement.search import (GB, MORE_HOSTS, NO_GROUP, SLOWER, Host, ModelBytes, Options, brute_partition, choose, group_heads,
-                                       partition, placement_of, search, stage_bytes)
+                                       partition, placement_of, rank_footprint, search, stage_bytes)
 from nocturne.placement.sim import simulate
 
 ZERO = Constants(alpha=0.0, delta_ms=0.0, hop_rtt=0.0, hop_fixed_ms=0.0, tp_fixed_ms=0.0, pair_step=1.6)
@@ -352,6 +353,36 @@ def test_the_memory_check_has_the_last_word_and_a_margin_is_tried():
     # a six and six split plans 6.36 GB: the checker allows 97 percent of 6.6 GB, the byte model 100 percent; no margin helps here
     tight = search(hs, "a", MB, w, Options(k=1), verify=strict(0.96))
     assert tight.chosen is None or tight.chosen.margin > 0.0
+    # a is five times faster, so with the whole budget it takes 7 layers (7.37 GB of 7.5). The checker allows 97 percent:
+    # rejected. With 3 percent of every budget left free the split is six and six, and the checker accepts it.
+    retry = search(hosts(a=7.5, b=8.0), "a", MB, world({"a": 1.0, "b": 5.0}), Options(k=1), verify=strict(0.97))
+    assert retry.chosen.margin == 0.03 and [st.layers for st in retry.chosen.stages] == [(0, 6), (6, 12)]
+
+
+def test_a_rank_costs_its_host_the_process_and_at_least_the_mps_heap():
+    mbp = dataclasses.replace(MB, process_bytes={"cuda": 0.5 * GB, "mps": 0.3 * GB}, mps_floor=1.0 * GB)
+    assert rank_footprint(mbp, "cuda:0", 5 * GB) == 5.5 * GB and rank_footprint(mbp, "mps", 0.5 * GB) == 1.3 * GB
+    assert rank_footprint(mbp, "cpu", 2 * GB) == 2 * GB
+    w = world({"a": 5.0, "b": 5.0})
+    assert search(hosts(a=6.6, b=6.6), "a", MB, w).chosen is not None
+    assert search(hosts(a=6.6, b=6.6), "a", mbp, w).chosen is None          # 6.36 GB planned and the process do not fit 6.6 GB
+
+
+def test_a_pair_makes_a_tp_stage_longer_and_leaves_pipeline_stages_alone():
+    w = world({"a": 4.0, "b": 4.0}, const=ZERO)
+    tp = [Stage(("a", "b"), (0, 12), (0.5, 0.5), embed=True, head=True)]
+    assert tau1_ms(tp, w, pair=True) - tau1_ms(tp, w) == pytest.approx(0.6 * stage_ms(tp[0], w))
+    line = pp(("a", 0, 6), ("b", 6, 12))
+    assert tau1_ms(line, w, pair=True) == pytest.approx(tau1_ms(line, w))
+
+
+def test_a_markdown_row_has_as_many_cells_as_the_header():
+    res = search(hosts(req=5.0, b=9.5, c=9.5), "req", MB, world({"req": 6.0, "b": 3.0, "c": 2.0}, rtt=0.2), Options(k=2))
+    rs = table.rows(res, 12)
+    md = table.md_text(rs, 4, {"model": "m", "requester": "req", "n_min": res.n_min, "k_asked": 2, "k": res.k, "objective": res.objective,
+                               "reason": res.reason, "hosts": {"req": 5.0, "b": 9.5, "c": 9.5}})
+    lines = [ln for ln in md.splitlines() if ln.startswith("|")]
+    assert any(" | " in r["layout"] for r in rs) and len(lines) == len(rs) + 2 and len({ln.count("|") for ln in lines}) == 1
 
 
 def test_the_placement_names_the_requester_the_budgets_and_the_group_weights():
