@@ -1,0 +1,97 @@
+{
+ "run_id": "C4_a_k1_r1",
+ "tag": "C4_a_k1_r1",
+ "coordinator": "m5",
+ "coordinator_hostname": "MMF4FWRG4R",
+ "placement": {
+  "model": "qwen2.5-32b-q4km",
+  "coordinator": {
+   "host": "m5"
+  },
+  "reduce_dtype": "float32",
+  "max_seq_len": 4096,
+  "prefill_max": 256,
+  "granule": 128,
+  "host_budget_gb": {
+   "gtx": 7.2,
+   "m5": 16.7
+  },
+  "stages": [
+   {
+    "name": "s0",
+    "layers": [
+     0,
+     46
+    ],
+    "ranks": [
+     {
+      "host": "m5",
+      "device": "mps",
+      "port": 50070
+     }
+    ],
+    "embed": true
+   },
+   {
+    "name": "s1",
+    "layers": [
+     46,
+     64
+    ],
+    "ranks": [
+     {
+      "host": "gtx",
+      "device": "cuda",
+      "port": 50070
+     }
+    ],
+    "lm_head": true
+   }
+  ]
+ },
+ "model_dir": "~/models/Qwen2.5-32B-Instruct-Q4_K_M.gguf",
+ "hosts": {
+  "gtx": "192.168.1.168",
+  "m5": "192.168.1.242"
+ },
+ "prompts": [
+  {
+   "id": "x32_sum",
+   "kind": "long",
+   "prompt": "Compute 347 + 589. Reply with the number only.",
+   "n": 8,
+   "ignore_eos": true
+  },
+  {
+   "id": "x32_capital",
+   "kind": "long",
+   "prompt": "What is the capital of France? Answer in one word.",
+   "n": 8,
+   "ignore_eos": true
+  }
+ ],
+ "ship_weights": true,
+ "cache_dir": null,
+ "force": false,
+ "mps_fraction_cap": false,
+ "reduce_dtype": null,
+ "timeline": true,
+ "tokenizer_dir": null,
+ "dtype": null,
+ "verify_cache": false,
+ "slots": 1,
+ "prefill_chunk": 0,
+ "tp_interleave": 1,
+ "async_send": false,
+ "warmup": [
+  {
+   "id": "warmup_1",
+   "kind": "warmup",
+   "prompt": "Say hello in one short sentence.",
+   "n": 2,
+   "ignore_eos": true
+  }
+ ],
+ "link_probe": true,
+ "link_probe_mib": 8
+}
