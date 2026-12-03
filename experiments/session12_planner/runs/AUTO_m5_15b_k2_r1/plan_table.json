@@ -1,0 +1,162 @@
+{
+ "summary": {
+  "model": "qwen2.5-1.5b-bf16",
+  "requester": "m5",
+  "n_min": 1,
+  "k_asked": 2,
+  "k": 2,
+  "k_max": 4,
+  "objective": "workload rate",
+  "reason": "the smallest group that holds the model has 1 host with the requester m5; single over m5 has the highest predicted workload rate at K = 2",
+  "allow_extra_hosts": false,
+  "hosts": {
+   "m5": 16.7
+  },
+  "budget_notes": {
+   "m5": "18.2 GB Metal working set, minus 1.5 GB that MPS holds above the plan"
+  },
+  "notes": [],
+  "workload": {
+   "file": "experiments/session11_measure/workload_w1.json",
+   "sha256": "4c2ae640f7cd918e93d10c621a64b0d17d6c0f05fcf4745217c8b8f0722ef5e6",
+   "name": "w1",
+   "tokens": "counted with the tokenizer; a short answer ends at EOS after its expected text",
+   "requests": 11,
+   "prompt_tokens": 636,
+   "generated_tokens": 320
+  },
+  "constants": {
+   "source": "experiments/session10_cuda_pair/runs/OV* (session 10 part 3), overlap options off",
+   "date": "2026-12-03",
+   "file": "nocturne/placement/fit.json",
+   "constants": {
+    "alpha": 0.6671740762023536,
+    "delta_ms": 0.5321487693261562,
+    "hop_rtt": 0.648106663111725,
+    "hop_fixed_ms": 0.14389158447520997,
+    "pair_step": 1.612066884349482,
+    "tp_fixed_ms": 3.4619470796159737
+   }
+  },
+  "search_s": 0.0027811527252197266,
+  "candidates": 1,
+  "feasible": 1
+ },
+ "profile": {
+  "hosts": {
+   "m5": {
+    "head_ms": 4.420374985784292,
+    "embed_ms": 0.4142500110901892,
+    "step_ms": 0.6266877171583474,
+    "contention": 0.6332959861052253,
+    "device": "mps",
+    "torch": "2.14.1",
+    "engine_sha256": "32a5c42cf5b41a750ec2e30aa3c278ff9d5e61a003605106d2468469aa3711e9",
+    "time": 1796278629.208697,
+    "host": "MMF4FWRG4R",
+    "cache": {
+     "path": "/Users/orosentswaig/.nocturne/profile/m5/qwen2_h1536_i8960_q12_bf16_7a6f8291c7b3.json",
+     "used": false,
+     "why": "no cached profile"
+    },
+    "kinds": [
+     {
+      "layers": [
+       0,
+       28
+      ],
+      "n": 28,
+      "decode_ms": 1.0177707590628415,
+      "prefill_ms": 0.007622027335437162
+     }
+    ]
+   }
+  },
+  "links": {},
+  "link_probe": {},
+  "shape_key": "qwen2_h1536_i8960_q12_bf16_7a6f8291c7b3"
+ },
+ "rows": [
+  {
+   "rank": 1,
+   "chosen": true,
+   "feasible": true,
+   "hosts": [
+    "m5"
+   ],
+   "n_hosts": 1,
+   "form": "single",
+   "layout": "m5 0-28",
+   "k": 2,
+   "tau1_ms": 33.95889396779239,
+   "ttft_ms": 87.96189220109483,
+   "busy_ms": {
+    "m5": 33.95889396779239
+   },
+   "rate": {
+    "1": 29.447366599996727,
+    "2": 29.447366599996727,
+    "3": 29.447366599996727,
+    "4": 29.447366599996727
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host m5",
+    "3": "host m5",
+    "4": "host m5"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 2,
+    "wall_s": 11.000231548063715,
+    "tokens": 320,
+    "tokens_per_s": 29.090296745283247,
+    "ms_per_decode_step": 57.84694221006697,
+    "ttft_ms_mean": 87.96189220109483
+   },
+   "objective": 29.090296745283247,
+   "bytes_per_token": 0,
+   "bottleneck": "m5 computes 34 ms per token",
+   "memory_gb": {
+    "m5": [
+     3.584,
+     16.7
+    ]
+   },
+   "margin": 0.0,
+   "note": "",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-1.5b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "m5": 16.7
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true,
+      "lm_head": true
+     }
+    ]
+   }
+  }
+ ]
+}

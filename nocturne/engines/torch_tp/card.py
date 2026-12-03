@@ -132,6 +132,8 @@ def collect(run_dir: str | Path) -> dict:
             "stored_busy_share": {k: v.get("busy_share") for k, v in ((((rec.get("timeline") or {}) if isinstance(rec.get("timeline"), dict) else {})
                                                                       .get("overlap") or {}).get("per_device") or {}).items()},
             "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
+    if rec.get("prediction"):           # a run the planner planned (session 12)
+        data["prediction"], data["prediction_info"] = prediction_rows(rec), rec["prediction"]
     run = timeline.load(d, clocks)
     if not run["ranks"]:                # no timeline files: the record still has the requests and the clock measurements
         ph = timeline.phases(run, requests)
@@ -155,6 +157,44 @@ def collect(run_dir: str | Path) -> dict:
                  "not_aligned": [rk["meta"]["rank"] for rk in run["ranks"] if not rk["aligned"]]})
     data["work"] = work_per_token(data)
     return data
+
+
+def prediction_rows(rec: dict) -> list | None:
+    """Predicted against measured, for a run that the planner planned (record `prediction`): [quantity, predicted,
+    measured, error in percent]. None for a run without a prediction. A measured value that the record lacks is None."""
+    pred = rec.get("prediction")
+    if not pred:
+        return None
+    wl = pred.get("workload") or {}
+    tl = rec.get("timeline") if isinstance(rec.get("timeline"), dict) else {}
+    reqs = [q for q in rec.get("requests") or [] if not str(q.get("rid", "")).startswith("warmup")]
+    steps = sum(q["n_gen"] - 1 for q in reqs)
+    dec = sum(q["t1_mono_ns"] - q["first_token_mono_ns"] for q in reqs) / 1e6 / steps if steps else None
+    ttft = sum(q["first_token_mono_ns"] - q["t0_mono_ns"] for q in reqs) / 1e6 / len(reqs) if reqs else None
+    rows = [["workload tokens per second", wl.get("tokens_per_s"), (rec.get("throughput") or {}).get("tokens_per_s")],
+            ["ms per decode step of a request, pooled", wl.get("ms_per_decode_step"), dec],
+            ["ms to the first token, mean", wl.get("ttft_ms_mean"), ttft],
+            ["bytes per token between ranks", pred.get("bytes_per_token"), tl.get("decode_bytes_per_step")]]
+    per_host: dict = {}
+    for v in (tl.get("per_rank_ms_per_step") or {}).values():
+        per_host[v["host"]] = per_host.get(v["host"], 0.0) + v["compute"] + v["host_copy"]
+    for h, u in sorted((pred.get("busy_ms") or {}).items()):
+        rows.append([f"compute per token on {h}, ms (U_h)", u, per_host.get(h)])
+    return [r + [(r[1] - r[2]) / r[2] * 100 if r[1] is not None and r[2] else None] for r in rows]
+
+
+def prediction_html(data: dict) -> str:
+    rows = data.get("prediction")
+    if not rows:
+        return ""
+    p = data.get("prediction_info") or {}
+    body = table(["quantity", "predicted", "measured", "error %"],
+                 [[esc(q), num(a, 2), num(b, 2), "-" if e is None else f"{e:+.0f}"] for q, a, b, e in rows])
+    note = (f'<p class="note">The planner chose {esc(p.get("form"))} over {esc(", ".join(p.get("hosts") or []))} at K = {esc(p.get("k"))}: '
+            f'{esc(p.get("reason"))}. Steady rate R(K) predicted: {num((p.get("rate") or {}).get(str(p.get("k"))), 2)} tokens per second; '
+            f'limit: {esc(p.get("bottleneck"))}.'
+            + (" --allow-extra-hosts was on." if p.get("allow_extra_hosts") else "") + "</p>")
+    return "<h2>Predicted against measured</h2>" + note + body
 
 
 def title_of(data: dict) -> str:
@@ -612,6 +652,7 @@ def page(data: dict, figs: dict) -> str:
     for gap in (data.get("warmup") or {}).get("not_exercised") or []:
         warn += f'<p class="warn">Warm-up: {esc(gap)}.</p>'
     body = [f"<h1>Run card: {esc(data['run_id'])}</h1>", f'<p class="sub">{esc(title_of(data))}</p>', warn, header_html(data),
+            prediction_html(data),
             "<h2>The whole run</h2>", img(figs["run"], "phases of the whole run on one time axis"), phases_html(data),
             "<h2>Prefill of one request</h2>", img(figs["prefill"], "device states during the prefill of one request"),
             "<h2>Five decode steps</h2>", img(figs["decode"], "device states during five decode steps"),

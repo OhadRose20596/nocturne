@@ -85,7 +85,8 @@ def _rand(shape, dtype, device):
 
 
 def _weight(out_f: int, in_f: int, qtype: str | None, dtype, device):
-    """A weight matrix as the engine holds it: a plain tensor (safetensors), or GGUF blocks of random bytes."""
+    """A weight matrix as the engine holds it: a plain tensor (safetensors), or GGUF blocks of random bytes. Two bits of
+    every byte are cleared, so a half float scale of a block is small and finite wherever it sits in the block."""
     import torch
     from .quant import BLOCK, DENSE, QuantLinear
     if qtype is None:
@@ -93,7 +94,7 @@ def _weight(out_f: int, in_f: int, qtype: str | None, dtype, device):
     if qtype in DENSE:
         return QuantLinear(_rand((out_f, in_f), DENSE[qtype], device), qtype)
     bs, ts = BLOCK[qtype]
-    return QuantLinear(torch.randint(0, 256, (out_f, in_f // bs, ts), dtype=torch.uint8, device=device), qtype)
+    return QuantLinear(torch.randint(0, 256, (out_f, in_f // bs, ts), dtype=torch.uint8, device=device) & 0x9F, qtype)
 
 
 def build(shape: dict, kind: dict, device: str, max_seq: int):

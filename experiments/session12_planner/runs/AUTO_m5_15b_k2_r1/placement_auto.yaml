@@ -1,0 +1,16 @@
+# Planner (session 12): single over m5, K = 2.
+# the smallest group that holds the model has 1 host with the requester m5; single over m5 has the highest predicted workload rate at K = 2.
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 16.7}
+stages:
+- name: s0
+  layers: [0, 28]
+  ranks:
+  - {host: m5, device: mps, port: 50070}
+  embed: true
+  lm_head: true

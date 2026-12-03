@@ -1,0 +1,319 @@
+"""Session 12, the engine side of the partition planner: the model bytes against the engine planner, every candidate
+through plan.plan, the compute profile and its cache, the link profile, plan --auto on files, the run record and the
+run card. Needs the engine Python (torch). The pure parts are tests/placement/test_planner.py."""
+import json
+import random
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from nocturne.engines.torch_tp import autoplan, card, hybrid_run, linkprofile, transport  # noqa: E402
+from nocturne.engines.torch_tp import profile as prof  # noqa: E402
+from nocturne.engines.torch_tp.plan import Dims, PlanError, QuantInfo, placement_from_dict, plan  # noqa: E402
+from nocturne.placement.cost import Constants, HostProfile, Link, Shape, World  # noqa: E402
+from nocturne.placement.search import GB, MORE_HOSTS, Host, Options, search, stage_bytes  # noqa: E402
+
+from .test_hybrid import Q7B, Q15B, free_ports  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+S12 = ROOT / "experiments" / "session12_planner"
+Q4 = QuantInfo(*[tuple(["Q4_K"] * 28)] * 7, embed="Q4_K", head="Q6_K")
+Q7B_Q4 = Dims(hidden=3584, intermediate=18944, n_layers=28, n_heads=28, n_kv_heads=4, vocab=152064, tied=False, quant=Q4)
+PEERS = {"models": {"m7": {"torch_model": "~/models/none"}},
+         "peers": {"m5": {"host": "x", "ssh": None, "backend": "metal", "mem_gb": 24, "metal_working_set_gb": 18.2, "python": "/py", "bind": "127.0.0.1"},
+                   "gtx": {"host": "g", "ssh": "gtx", "backend": "cuda", "mem_gb": 8.0, "python": "/py", "bind": "10.0.0.2"},
+                   "air": {"host": "a", "ssh": "air", "backend": "metal", "mem_gb": 16, "metal_working_set_gb": 12.1, "python": "/py", "bind": "10.0.0.3"}}}
+
+
+def world(speeds: dict, dims: Dims, rtt=7.0, mb=20.0, const=Constants()) -> World:
+    return World({h: HostProfile(h, c, c / 50) for h, c in speeds.items()}, {(a, b): Link(rtt, mb) for a in speeds for b in speeds if a != b},
+                 Shape(dims.n_layers, dims.hidden), const)
+
+
+# ---- the model bytes and the memory check ---------------------------------------------------------------------------------
+@pytest.mark.parametrize("dims", [Q7B, Q15B, Q7B_Q4], ids=["7b-bf16", "1.5b-bf16-tied", "7b-q4k"])
+@pytest.mark.parametrize("k", [1, 3])
+def test_the_byte_model_of_the_search_agrees_with_the_engine_planner_for_one_rank(dims, k):
+    opt = Options(k=k)
+    mb = autoplan.model_bytes("m", dims, opt)
+    one = {"model": "m", "max_seq_len": opt.max_seq_len, "prefill_max": opt.prefill_max, "granule": opt.granule,
+           "stages": [{"name": "s0", "layers": [0, dims.n_layers], "embed": True, "lm_head": True, "ranks": [{"host": "h", "device": "cuda", "port": 1}]}]}
+    planned = plan(dims, placement_from_dict(one), check_budget=False, kv_slots=k)[0].planned["total"]
+    assert stage_bytes(mb, 0, dims.n_layers, True, True, k) == pytest.approx(planned, rel=0.002)
+    assert mb.n_layers == dims.n_layers and mb.tied == dims.tied and mb.head_unit == (2 if dims.quant else 1)
+
+
+def test_the_verifier_is_the_engine_planner_with_k_kv_slots():
+    opt = Options(k=1)
+    mb = autoplan.model_bytes("m7", Q7B, opt)
+    hs = [Host("m5", "mps", 7.0), Host("gtx", "cuda", 6.5), Host("air", "mps", 6.0)]
+    res = search(hs, "m5", mb, world({"m5": 4.8, "gtx": 3.0, "air": 6.5}, Q7B), opt, verify=autoplan.verifier(Q7B))
+    v = autoplan.verifier(Q7B)
+    ok = v(res.chosen.stages, res.chosen.placement, 1)
+    assert ok["ok"] and set(ok["hosts"]) == {"m5", "gtx", "air"} and ok["bytes_per_step"] == res.chosen.bytes_per_token
+    assert all(t["total"] <= t["budget"] for t in ok["hosts"].values())
+    many = v(res.chosen.stages, res.chosen.placement, 40)                    # forty KV caches do not fit
+    assert not many["ok"] and "over budget" in many["error"]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_every_feasible_candidate_passes_the_engine_planner(seed):
+    rnd = random.Random(seed)
+    dims = rnd.choice([Q7B, Q7B_Q4, Q15B])
+    names = ["m5", "gtx", "air", "pc"][:rnd.randint(2, 4)]
+    hs = [Host(n, rnd.choice(["mps", "cuda"]), round(rnd.uniform(1.5, 9.0), 1)) for n in names]
+    k = rnd.randint(1, 3)
+    opt = Options(k=k, k_max=4)
+    w = world({n: rnd.uniform(1.0, 8.0) for n in names}, dims, rtt=rnd.uniform(0.5, 12.0))
+    res = search(hs, "m5", autoplan.model_bytes("m", dims, opt), w, opt, workload=[(40, 6), (60, 30)] if seed % 2 else None,
+                 verify=autoplan.verifier(dims))
+    feas = [c for c in res.candidates if c.feasible]
+    for c in feas:
+        specs = plan(dims, placement_from_dict(c.placement), kv_slots=c.k)       # raises PlanError when it does not fit
+        assert specs[0].host == "m5" and specs[0].embed_rows is not None
+        for kk, r in enumerate(c.rates, 1):
+            if r is None:
+                with pytest.raises(PlanError):
+                    plan(dims, placement_from_dict(c.placement), kv_slots=kk)
+    if res.chosen is not None:
+        assert res.chosen in feas and res.chosen.n_hosts == res.n_min and "m5" in res.chosen.hosts
+        assert all(c.note == MORE_HOSTS for c in feas if c.n_hosts > res.n_min)
+        assert not any(c.feasible and c.n_hosts < res.n_min for c in res.candidates)
+    else:
+        assert not feas
+
+
+def test_the_session_11_setup_gives_the_hand_made_pipeline():
+    out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, peers=PEERS, budgets={"m5": 7.0, "gtx": 6.5, "air": 6.0}, dims=Q7B,
+                             profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(S12 / "links_s11.json"),
+                             workload_tokens_file=str(S12 / "workload_w1_tokens_7b.json"), log=lambda *a: None)
+    res, rows = out["result"], out["rows"]
+    assert res.n_min == 3 and res.k == 3 and rows[0]["chosen"] and rows[0]["form"] == "PP"
+    assert rows[0]["layout"] == "m5 0-10 | gtx 10-22 | air 22-28"            # P3 of session 11: 10, 12 and 6 layers
+    assert rows[0]["bytes_per_token"] == 14384 and rows[0]["workload"]["tokens"] == 320
+    forms = [r["form"] for r in rows if r["feasible"]]
+    assert {"PP", "interleaved", "hybrid", "TP"} <= set(forms)
+    assert all(r["note"].startswith("not chosen") for r in rows[1:] if r["feasible"])
+    assert out["summary"]["objective"] == "workload rate" and out["summary"]["constants"]["constants"]["tp_fixed_ms"] > 0
+    two = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, peers=PEERS, budgets={"m5": 12.0, "gtx": 6.5, "air": 6.0}, dims=Q7B,
+                             profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(S12 / "links_s11.json"),
+                             workload_tokens_file=str(S12 / "workload_w1_tokens_7b.json"), log=lambda *a: None)
+    assert two["result"].n_min == 2 and two["rows"][0]["hosts"] == ["m5", "gtx"]          # the M5 and the better partner
+    assert any(r["n_hosts"] == 3 and r["note"] == MORE_HOSTS for r in two["rows"])
+
+
+def test_the_files_of_a_plan_and_the_prediction_of_the_record(tmp_path):
+    out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, peers=PEERS, budgets={"m5": 7.0, "gtx": 6.5, "air": 6.0}, dims=Q7B,
+                             profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(S12 / "links_s11.json"),
+                             workload_tokens_file=str(S12 / "workload_w1_tokens_7b.json"), log=lambda *a: None)
+    files = autoplan.write(out, tmp_path)
+    assert {p.name for p in tmp_path.iterdir()} == {"plan_table.json", "plan_table.csv", "plan_table.md", "placement_auto.yaml"}
+    import yaml
+    y = yaml.safe_load((tmp_path / "placement_auto.yaml").read_text())
+    specs = plan(Q7B, placement_from_dict(y), kv_slots=2)
+    assert [s.host for s in specs] == ["m5", "gtx", "air"] and y["coordinator"] == {"host": "m5"} and y["host_budget_gb"]["gtx"] == 6.5
+    j = json.loads((tmp_path / "plan_table.json").read_text())
+    assert j["rows"][0]["chosen"] and j["summary"]["k"] == 2 and j["profile"]["hosts"]["gtx"]["decode_ms"] == 3.0
+    assert files["placement_sha256"] and "—" not in (tmp_path / "plan_table.md").read_text()
+    p = autoplan.prediction_of(out)
+    assert p["k"] == 2 and p["n_min"] == 3 and p["allow_extra_hosts"] is False and set(p["busy_ms"]) == {"m5", "gtx", "air"}
+    assert p["tau1_ms"] > 0 and p["rate"]["2"] > p["rate"]["1"] and p["workload"]["tokens_per_s"] > 0 and p["constants"]["source"]
+    assert autoplan.parse_budgets("m5=7.0, gtx=6.5") == {"m5": 7.0, "gtx": 6.5} and autoplan.parse_budgets(None) == {}
+
+
+def test_auto_plan_refuses_unknown_hosts_and_a_requester_outside_them():
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        autoplan.auto_plan(["m5", "zz"], "m7", 1, peers=PEERS, dims=Q7B)
+    with pytest.raises(ValueError, match="requester"):
+        autoplan.auto_plan(["m5", "gtx"], "m7", 1, peers=PEERS, dims=Q7B, requester="air")
+
+
+def test_dims_survive_json_and_the_workload_is_estimated_without_a_tokenizer():
+    for d in (Q7B, Q7B_Q4):
+        assert autoplan.dims_from_json(json.loads(json.dumps(autoplan.dims_to_json(d)))) == d
+    reqs, how = autoplan.workload_tokens([{"prompt": "x" * 400, "n": 32, "ignore_eos": False, "expected": "936"},
+                                          {"prompt": "y" * 40, "n": 96, "ignore_eos": True}])
+    assert reqs == [(130, 4), (40, 96)] and "estimated" in how
+
+
+# ---- the compute profile ----------------------------------------------------------------------------------------------------
+TINY = Dims(hidden=64, intermediate=128, n_layers=3, n_heads=4, n_kv_heads=2, vocab=256, tied=False)
+
+
+def test_the_shape_key_names_what_decides_the_time_of_a_layer():
+    a, b = prof.shape_of(Q7B), prof.shape_of(Q7B_Q4)
+    assert prof.shape_key(a) != prof.shape_key(b) and prof.shape_key(a).startswith("qwen2_h3584_i18944_q28_bf16_")
+    assert "q4_k" in prof.shape_key(b) and len(b["kinds"]) == 1 and b["kinds"][0]["layers"] == list(range(28))
+    fewer = prof.shape_of(Dims(hidden=3584, intermediate=18944, n_layers=12, n_heads=28, n_kv_heads=4, vocab=152064, tied=False))
+    assert prof.shape_key(fewer) == prof.shape_key(a)                       # the number of layers does not change the time of a layer
+    mixed = QuantInfo(*[tuple(["Q4_K"] * 14 + ["Q6_K"] * 14)] * 7, embed="Q4_K", head="Q6_K")
+    m = prof.shape_of(Dims(hidden=3584, intermediate=18944, n_layers=28, n_heads=28, n_kv_heads=4, vocab=152064, tied=False, quant=mixed))
+    assert [k["layers"] for k in m["kinds"]] == [list(range(14)), list(range(14, 28))]
+    p = {"kinds": [{"layers": list(range(14)), "decode_ms": 1.0}, {"layers": list(range(14, 28)), "decode_ms": 2.0}]}
+    assert prof.per_layer(p, "decode_ms", 28) == tuple([1.0] * 14 + [2.0] * 14)
+    with pytest.raises(ValueError):
+        prof.per_layer({"kinds": [{"layers": [0], "decode_ms": 1.0}]}, "decode_ms", 2)
+
+
+def test_a_cached_profile_is_measured_again_when_old_or_when_the_engine_or_torch_changed():
+    now = 1_000_000.0
+    p = {"time": now - 3600, "engine_sha256": "e1", "torch": "2.1"}
+    assert prof.stale(p, "e1", "2.1", now) is None
+    assert prof.stale(None, "e1", "2.1", now) == "no cached profile"
+    assert prof.stale(dict(p, time=now - 8 * 86400), "e1", "2.1", now) == "older than 7 days"
+    assert prof.stale(dict(p, time=now - 6.9 * 86400), "e1", "2.1", now) is None
+    assert prof.stale(p, "e2", "2.1", now) == "the engine files changed"
+    assert prof.stale(p, "e1", "2.2", now) == "torch changed"
+
+
+def test_the_cache_is_read_written_and_passed_by_with_reprofile(tmp_path):
+    shape, calls = prof.shape_of(TINY), []
+
+    def run(peer, python, shp, device):
+        calls.append(peer["name"])
+        return {"time": time.time(), "engine_sha256": "e1", "torch": "2.1", "kinds": [{"layers": [0, 1, 2], "decode_ms": float(len(calls)), "prefill_ms": 0.1}]}
+
+    kw = dict(root=str(tmp_path), run=run, log=lambda *a: None)
+    first = prof.cached("air", {"ssh": "x"}, "/py", shape, "mps", "e1", "2.1", **kw)
+    assert calls == ["air"] and first["cache"]["used"] is False and first["cache"]["why"] == "no cached profile"
+    path = Path(prof.cache_path("air", shape, str(tmp_path)))
+    assert path.exists() and path.parent.name == "air" and path.name == prof.shape_key(shape) + ".json"
+    again = prof.cached("air", {"ssh": "x"}, "/py", shape, "mps", "e1", "2.1", **kw)
+    assert calls == ["air"] and again["cache"]["used"] is True and again["kinds"][0]["decode_ms"] == 1.0
+    forced = prof.cached("air", {"ssh": "x"}, "/py", shape, "mps", "e1", "2.1", reprofile=True, **kw)
+    assert calls == ["air", "air"] and forced["cache"]["why"] == "--reprofile" and forced["kinds"][0]["decode_ms"] == 2.0
+    changed = prof.cached("air", {"ssh": "x"}, "/py", shape, "mps", "e2", "2.1", **kw)
+    assert len(calls) == 3 and changed["cache"]["why"] == "the engine files changed"
+    prof.cached("gtx", {"ssh": "y"}, "/py", shape, "cuda", "e1", "2.1", **kw)
+    assert calls[-1] == "gtx" and (tmp_path / "gtx").is_dir()               # one folder per host
+
+
+@pytest.mark.parametrize("quant", [None, "Q8_0", "Q4_K"])
+def test_the_benchmark_runs_the_engines_layer_on_random_weights(quant):
+    q = QuantInfo(*[tuple([quant] * 3)] * 7, embed=quant, head=quant) if quant else None
+    d = Dims(hidden=256, intermediate=512, n_layers=3, n_heads=4, n_kv_heads=2, vocab=512, tied=False, quant=q)
+    shape = prof.shape_of(d)
+    r = prof.bench(shape, "cpu", repeats=3, contend=False)
+    k = r["kinds"][0]
+    assert r["device"] == "cpu" and r["torch"] == torch.__version__ and r["shape_key"] == prof.shape_key(shape) and r["contention"] is None
+    assert k["decode_ms"] > 0 and k["prefill_ms"] >= 0 and r["head_ms"] > 0 and r["embed_ms"] > 0 and r["step_ms"] >= 0
+    assert k["raw_ms"]["decode_3"] > k["raw_ms"]["decode_1"] and k["raw_ms"]["prefill_1"] > k["raw_ms"]["decode_1"] * 0.5
+    assert r["engine_sha256"] == hybrid_run.engine_hash_local() and r["kv_len"] == 256 and r["prefill_tokens"] == 64
+    w = prof._weight(64, 512, quant, torch.bfloat16, "cpu")
+    assert bool(torch.isfinite((w.weight(torch.float32) if quant else w.float())).all())            # random blocks give finite weights
+    hp = autoplan.host_profile("h", r, 3)
+    assert hp.decode_ms == (k["decode_ms"],) * 3 and hp.contention == 1.0 and hp.head_ms == r["head_ms"]
+
+
+def test_two_processes_at_once_give_a_contention_factor():
+    r = prof.bench(prof.shape_of(TINY), "cpu", repeats=2, contend=True, contend_s=0.4)
+    assert r["contention"] is not None and 0.2 < r["contention"] < 5.0 and len(r["together_ms"]) == 2 and r["alone_ms"] > 0
+
+
+def test_a_hand_profile_is_read_as_one_number_per_host():
+    hp = autoplan.host_profile("m5", {"decode_ms": 4.8, "prefill_ms": 0.06, "head_ms": 7.0}, 28)
+    assert hp.decode_ms == 4.8 and hp.prefill_ms == 0.06 and hp.head_ms == 7.0 and hp.step_ms == 0.0 and hp.contention == 1.0
+    assert autoplan.links_of({"m5 -> gtx": {"rtt_ms": 7.0, "mb_per_s": 20.0}}) == {("m5", "gtx"): Link(7.0, 20.0)}
+
+
+# ---- the link profile -------------------------------------------------------------------------------------------------------
+def test_the_link_profile_measures_both_directions_over_a_real_socket_and_leaves_no_listener():
+    port = free_ports(1)[0]
+    rc = []
+    t = threading.Thread(target=lambda: rc.append(linkprofile.listen_main("127.0.0.1", port, accept_s=10.0)), daemon=True)
+    t.start()
+    res = linkprofile.probe_main("127.0.0.1", port, mib=1)
+    t.join(10)
+    assert not t.is_alive() and rc == [0]                                  # the listener ends after its one connection
+    d = linkprofile.directed("a", "b", res)
+    assert set(d) == {("a", "b"), ("b", "a")} and d[("a", "b")]["rtt_ms"] == d[("b", "a")]["rtt_ms"] == res["rtt_median_ns"] / 1e6
+    assert d[("a", "b")]["mb_per_s"] == res["out"]["mb_per_s"] and d[("b", "a")]["mb_per_s"] == res["back"]["mb_per_s"]
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+def test_the_listener_refuses_every_address_and_ends_when_nobody_connects():
+    with pytest.raises(ValueError, match="0.0.0.0"):
+        linkprofile.listen_main("0.0.0.0", free_ports(1)[0])
+    t0 = time.time()
+    assert linkprofile.listen_main("127.0.0.1", free_ports(1)[0], accept_s=0.3) == 1 and time.time() - t0 < 5
+    with pytest.raises(ValueError, match="bind address"):
+        linkprofile.measure_pair("m5", "x", {"peers": {"m5": {"bind": "127.0.0.1"}, "x": {"bind": "0.0.0.0"}}})
+
+
+def test_every_pair_is_probed_once_and_gives_two_directed_links():
+    seen = []
+
+    def pair(a, b, peers, port, mib, log):
+        seen.append((a, b))
+        return {"rtt_min_ns": 5_000_000, "rtt_median_ns": 6_000_000 + 1_000_000 * len(seen), "rounds": 16, "out": {"mb_per_s": 20.0}, "back": {"mb_per_s": 30.0}}
+
+    out = linkprofile.measure(["m5", "gtx", "air"], PEERS, log=lambda *a: None, pair=pair)
+    assert seen == [("m5", "gtx"), ("m5", "air"), ("gtx", "air")] and len(out["links"]) == 6 and out["mib"] == linkprofile.MIB == 2
+    assert out["links"]["m5 -> gtx"] == {"rtt_ms": 7.0, "rtt_min_ms": 5.0, "mb_per_s": 20.0} and out["links"]["gtx -> m5"]["mb_per_s"] == 30.0
+    assert autoplan.links_of(out["links"])[("air", "gtx")] == Link(9.0, 30.0)
+
+
+# ---- the run driver and the run card ----------------------------------------------------------------------------------------
+def test_hybrid_run_takes_a_placement_or_auto_and_keeps_the_planner_options_out_of_other_records(capsys):
+    import argparse
+    ap = argparse.ArgumentParser()
+    autoplan.add_arguments(ap)
+    dests = {a.dest for a in ap._actions if a.dest != "help"}
+    assert dests | {"auto"} == set(hybrid_run.PLANNER_ARGS)
+    assert ap.parse_args([]).allow_extra_hosts is False and ap.parse_args([]).reprofile is False and ap.parse_args([]).k == 1
+    for argv, text in ((["--run-id", "x"], "give --placement FILE, or --auto"),
+                       (["--run-id", "x", "--auto", "--placement", "p.yaml", "--hosts", "m5", "--model", "m"], "not both"),
+                       (["--run-id", "x", "--auto", "--hosts", "m5"], "--auto needs --hosts and --model")):
+        with pytest.raises(SystemExit):
+            hybrid_run.main(argv)
+        assert text in capsys.readouterr().err
+
+
+def test_an_auto_run_that_cannot_plan_starts_nothing_and_says_why(tmp_path, monkeypatch, capsys):
+    def boom(a, workload, log):
+        raise RuntimeError("host air does not answer")
+    monkeypatch.setattr(autoplan, "from_args", boom)
+    monkeypatch.setattr(hybrid_run, "Operator", None, raising=False)
+    rc = hybrid_run.main(["--auto", "--hosts", "m5,air", "--model", "m7", "--run-id", "AUTO_fail", "--session-dir", str(tmp_path)])
+    rec = json.loads((tmp_path / "runs" / "AUTO_fail" / "record.json").read_text())
+    assert rc == 3 and rec["outcome"] == "plan_rejected" and "host air does not answer" in rec["error"] and rec["planner"]["auto"] is True
+    assert "commands" not in rec and "host air does not answer" in capsys.readouterr().out
+
+
+def test_the_card_compares_the_prediction_with_what_the_run_measured():
+    rec = {"prediction": {"workload": {"tokens_per_s": 11.0, "ms_per_decode_step": 90.0, "ttft_ms_mean": 300.0}, "bytes_per_token": 14384,
+                          "busy_ms": {"m5": 48.0, "gtx": 36.0}, "form": "PP", "hosts": ["m5", "gtx"], "k": 2, "reason": "r", "rate": {"2": 12.0},
+                          "bottleneck": "b"},
+           "throughput": {"tokens_per_s": 10.0},
+           "requests": [{"rid": "warmup_1", "n_gen": 8, "t0_mono_ns": 0, "first_token_mono_ns": 10 ** 9, "t1_mono_ns": 2 * 10 ** 9},
+                        {"rid": "a", "n_gen": 11, "t0_mono_ns": 0, "first_token_mono_ns": 250 * 10 ** 6, "t1_mono_ns": 1250 * 10 ** 6}],
+           "timeline": {"decode_bytes_per_step": 14400.0,
+                        "per_rank_ms_per_step": {"s0/0": {"host": "m5", "compute": 47.0, "host_copy": 1.0}, "s1/0": {"host": "gtx", "compute": 39.0, "host_copy": 1.0}}}}
+    rows = {r[0]: r[1:] for r in card.prediction_rows(rec)}
+    assert rows["workload tokens per second"] == [11.0, 10.0, pytest.approx(10.0)]
+    assert rows["ms per decode step of a request, pooled"] == [90.0, pytest.approx(100.0), pytest.approx(-10.0)]      # the warm-up is left out
+    assert rows["ms to the first token, mean"][1] == pytest.approx(250.0)
+    assert rows["compute per token on gtx, ms (U_h)"] == [36.0, 40.0, pytest.approx(-10.0)] and rows["compute per token on m5, ms (U_h)"][2] == pytest.approx(0.0)
+    html = card.prediction_html({"prediction": card.prediction_rows(rec), "prediction_info": rec["prediction"]})
+    assert "Predicted against measured" in html and "PP over m5, gtx at K = 2" in html and "--allow-extra-hosts" not in html
+    assert card.prediction_rows({"throughput": {"tokens_per_s": 1.0}}) is None and card.prediction_html({}) == ""
+    bare = card.prediction_rows({"prediction": {"workload": None, "busy_ms": {"m5": 1.0}}})
+    assert all(r[3] is None for r in bare)                                    # nothing measured: no error is made up
+
+
+def test_the_auto_run_recorded_on_the_m5_holds_its_prediction_and_profile():
+    d = S12 / "runs" / "AUTO_m5_15b_k2_r1"
+    if not (d / "record.json").exists():
+        pytest.skip("the run folder is not on this machine")
+    rec = json.loads((d / "record.json").read_text())
+    assert rec["outcome"] == "completed" and rec["planner"]["auto"] and rec["planner"]["n_min"] == 1 and rec["args"]["slots"] == 2
+    assert rec["prediction"]["form"] == "single" and rec["prediction"]["bytes_per_token"] == 0 and rec["profile"]["hosts"]["m5"]["kinds"]
+    assert rec["placement"]["file"].endswith("AUTO_m5_15b_k2_r1/placement_auto.yaml")
+    rows = {r[0]: r for r in card.prediction_rows(rec)}
+    assert abs(rows["workload tokens per second"][3]) < 25

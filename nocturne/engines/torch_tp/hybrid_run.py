@@ -2,6 +2,7 @@
 Usage: python -m nocturne.engines.torch_tp.hybrid_run --placement experiments/session6_hybrid/placements/P1_loopback.yaml
          --run-id P1_loopback_qwen2.5-7b-bf16_r1 [--reduce-dtype bfloat16] [--reference R0_qwen2.5-7b-bf16_mps_r1 ...]
          [--save-reference] [--transformers] [--force] [--mps-fraction-cap] [--session-dir DIR] [--timeline]
+       python -m nocturne.engines.torch_tp.hybrid_run --auto --hosts m5,air,gtx --model qwen2.5-7b-bf16 --k 3 --run-id ...   (docs/PLANNER.md)
 The operator starts the rank processes and the coordinator process on their hosts (operate.py); the coordinator is the
 host named in the placement and may be another machine, on macOS or Linux. It plans there, with its model file.
 Writes <session-dir>/runs/<run_id>/record.json (default session dir experiments/session6_hybrid) and the logs next to it.
@@ -11,7 +12,9 @@ Session 11, all off by default (docs/MEASUREMENT.md sections 9 to 13): --workloa
 place of --subset, --tokens, --long, --fixed), --warmup N (short requests before the counted ones), --link-probe
 [--link-probe-mib 8], --cold-cache (every rank gets an empty slice cache of its own, removed after the run),
 --network LABEL (the operator's name for the network; the probe measures it). Every record gets a `config` block, and
-a --timeline run a `phases` block, the device state partition and run_card.html (card.py)."""
+a --timeline run a `phases` block, the device state partition and run_card.html (card.py).
+Session 12, off by default: --auto plans the placement before the run (autoplan.py), writes it and the candidate table
+into the run folder, runs with --slots K of the plan, and records `prediction`, `profile` and `planner`."""
 import argparse
 import hashlib
 import json
@@ -32,6 +35,9 @@ HASHES = OUT / "model_hashes.json"
 ENGINE = Path(__file__).resolve().parent
 PROMPTS = ROOT / "nocturne" / "bench" / "prompts"
 SHIP_DEFAULT = True
+# the planner's options (autoplan.add_arguments): left out of the record of a run that did not plan, which stays as it was
+PLANNER_ARGS = ("auto", "hosts", "model", "k", "k_max", "requester", "budget", "allow_extra_hosts", "reprofile", "workload_tokens",
+                "profiles", "links", "max_seq_len")
 
 
 def sh(peer: dict, cmd: str, timeout: float = 120) -> subprocess.CompletedProcess:
@@ -290,7 +296,9 @@ def first_div(a: list[int], b: list[int]) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--placement", required=True)
+    ap.add_argument("--placement", default=None)
+    ap.add_argument("--auto", action="store_true", help="plan the placement here (docs/PLANNER.md): needs --hosts and --model in place of "
+                    "--placement; the run uses --slots K of the plan and records `prediction` and `profile`")
     ap.add_argument("--session-dir", default=str(SESSION6), help="where runs/ and model_hashes.json live; references are also "
                     "searched in experiments/session6_hybrid")
     ap.add_argument("--run-id", required=True)
@@ -330,7 +338,13 @@ def main(argv=None) -> int:
                     "(~/.nocturne/cache_cold/<run id>.<8 hex digits of this invocation>), removed after the run")
     ap.add_argument("--network", default=None, help="the operator's label for the network of this run (wifi, wired, loopback)")
     ap.add_argument("--dtype", default=None, help=argparse.SUPPRESS)
+    from .autoplan import add_arguments
+    add_arguments(ap)
     a = ap.parse_args(argv)
+    if bool(a.auto) == bool(a.placement):
+        ap.error("give --placement FILE, or --auto with --hosts and --model (not both)")
+    if a.auto and (not a.hosts or not a.model):
+        ap.error("--auto needs --hosts and --model")
     from .plan import PlanError, check_overlap
     from . import runconfig
     try:
@@ -376,6 +390,29 @@ def main(argv=None) -> int:
         logf.write(f"{time.strftime('%H:%M:%S')} {line}\n")
         logf.flush()
 
+    auto = None
+    if a.auto:                      # plan first: the placement file of this run is the planner's choice
+        from . import autoplan
+        try:
+            auto = autoplan.from_args(a, a.workload, log)
+            files = autoplan.write(auto, run_dir)
+        except Exception as e:      # noqa: BLE001 - a host that is off, a model that cannot be read: say it, start nothing
+            auto, err = None, f"{type(e).__name__}: {e}"
+        else:
+            err = None if auto["result"].chosen is not None else "the planner found no placement: " + auto["summary"]["reason"]
+        if err:
+            log(f"[run] --auto: {err}")
+            (run_dir / "record.json").write_text(json.dumps({"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                                             "args": vars(a), "outcome": "plan_rejected", "error": err,
+                                                             "planner": {"auto": True, "summary": auto["summary"] if auto else None}}, indent=1, default=str))
+            return 3
+        a.placement, a.slots = files["placement"], auto["result"].k
+        try:
+            check_overlap(a.slots, a.prefill_chunk, a.tp_interleave)
+        except PlanError as e:
+            log(f"[run] --auto: {e}")
+            return 2
+        log(f"[run] --auto: {auto['summary']['reason']}; --slots {a.slots}")
     pl_path = Path(a.placement)
     rec = {"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
            "placement": {"file": str(pl_path.resolve().relative_to(ROOT)) if pl_path.resolve().is_relative_to(ROOT) else str(pl_path),
@@ -383,10 +420,17 @@ def main(argv=None) -> int:
            "git": {"sha": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
                    "dirty": bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "nocturne/engines"],
                                                 capture_output=True, text=True).stdout.strip())},
-           "args": vars(a), "outcome": None}
+           "args": {k: v for k, v in vars(a).items() if a.auto or k not in PLANNER_ARGS}, "outcome": None}
 
     def save():
         (run_dir / "record.json").write_text(json.dumps(rec, indent=1, default=str))
+
+    if auto:
+        rec["prediction"] = autoplan.prediction_of(auto)
+        rec["profile"] = auto["profile"]
+        rec["planner"] = {"auto": True, "allow_extra_hosts": bool(a.allow_extra_hosts), "k_asked": a.k, "k": auto["result"].k,
+                          "n_min": auto["result"].n_min, "requester": auto["result"].requester,
+                          "files": ["plan_table.json", "plan_table.csv", "plan_table.md", "placement_auto.yaml"]}
 
     if workload:
         wp = Path(a.workload).resolve()
