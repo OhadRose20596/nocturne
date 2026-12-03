@@ -174,9 +174,10 @@ def busy_ms(stages: list, w: World) -> dict:
     return {h: v * (w.profiles[h].contention if n[h] > 1 else 1.0) for h, v in u.items()}
 
 
-def held_ms(stages: list, w: World, pair: bool = False) -> dict:
+def held_ms(stages: list, w: World, pair: bool = False, shared: bool = True) -> dict:
     """Time per token in which a host can take no other request. A pipeline stage: its compute. A TP stage: the whole
-    stage, because a rank blocks in every all-reduce; with pairs, half of the longer step."""
+    stage, because a rank blocks in every all-reduce; with pairs, half of the longer step. shared=False leaves the
+    contention factor out: with one request in flight two stages of a host never compute at once."""
     f = w.const.pair_step / 2 if pair else 1.0
     out, n = {}, {}
     for st in stages:
@@ -184,7 +185,7 @@ def held_ms(stages: list, w: World, pair: bool = False) -> dict:
         for i, h in enumerate(st.hosts):
             out[h] = out.get(h, 0.0) + (t if st.group else rank_compute_ms(st, i, w))
             n[h] = n.get(h, 0) + 1
-    return {h: v * (w.profiles[h].contention if n[h] > 1 else 1.0) for h, v in out.items()}
+    return {h: v * (w.profiles[h].contention if n[h] > 1 and shared else 1.0) for h, v in out.items()}
 
 
 def link_ms(stages: list, w: World) -> dict:
@@ -226,10 +227,12 @@ class Rate:
 
 
 def rate(stages: list, w: World, k: int = 1, pair: bool = False) -> Rate:
-    """R(K) = min(K / tau1, 1 / max_h held_h, 1 / max link time per token), and which term is the minimum."""
+    """R(K) = min(K / tau1, 1 / max_h held_h, 1 / max link time per token), and which term is the minimum.
+    The host term holds the contention factor from K = 2 on. It is the rate of a host whose stages always overlap, so
+    for a factor above 1 the simulated workload rate can lie above it at a small K."""
     pair = pair and k >= 2 and any(s.group for s in stages)
     tau = tau1_ms(stages, w, pair=pair)
-    held = held_ms(stages, w, pair)
+    held = held_ms(stages, w, pair, shared=k > 1)
     hh = max(held, key=lambda h: (held[h], h))
     lk = link_ms(stages, w)
     terms = [(k * 1e3 / tau, "requests", f"{k} request{'s' if k > 1 else ''} in flight, {tau:.0f} ms per token each")]

@@ -81,12 +81,13 @@ def model_bytes(model: str, d: Dims, opt: Options) -> ModelBytes:
                       head_unit=hu, process_bytes=dict(PROCESS_OVERHEAD), mps_floor=MPS_HEAP)
 
 
-def verifier(d: Dims):
-    """verify(stages, placement, k) for search(): the engine planner with K KV slots has the last word on memory."""
+def verifier(d: Dims, pair: bool = False):
+    """verify(stages, placement, k) for search(): the engine planner with K KV slots has the last word on memory.
+    pair: the run will use --tp-interleave 2, so a rank of a TP group holds the work space of two requests."""
     def verify(stages, placement, k):
         try:
             p = placement_from_dict(placement)
-            specs = plan(d, p, kv_slots=k)
+            specs = plan(d, p, kv_slots=k, pair=pair and k >= 2)
         except PlanError as e:
             return {"ok": False, "error": str(e)}
         tot = host_totals(specs, p.host_budget_gb)
@@ -171,8 +172,8 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
               requester: str | None = None, budgets: dict | None = None, k_max: int = 4, allow_extra_hosts: bool = False,
               reprofile: bool = False, workload: str | None = None, workload_tokens_file: str | None = None,
               profiles_file: str | None = None, links_file: str | None = None, max_seq_len: int = 4096, prefill_max: int = 256,
-              constants: Constants | None = None, dims: Dims | None = None, log=print) -> dict:
-    """Profiles, search, check. Returns {"result": Result, "summary", "rows", "profile", "world", "mb", "dims"}."""
+              constants: Constants | None = None, dims: Dims | None = None, log=print, pair: bool = False) -> dict:
+    """Profiles, search, check. pair: the run will use --tp-interleave 2 (memory check only; the rate is planned without pairs). Returns {"result": Result, "summary", "rows", "profile", "world", "mb", "dims"}."""
     from .launch import load_peers, model_dir_of
     peers = peers or load_peers(peers_path)
     known = peers.get("peers") or {}
@@ -243,7 +244,7 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         wl_info.update(requests=len(wl), prompt_tokens=sum(n for n, _ in wl), generated_tokens=sum(g for _, g in wl))
 
     t0 = time.time()
-    res = search(host_list, requester, mb, w, opt, wl, verifier(dims))
+    res = search(host_list, requester, mb, w, opt, wl, verifier(dims, pair))
     rows = table.rows(res, dims.n_heads)
     summary = {"model": model, "requester": requester, "n_min": res.n_min, "k_asked": res.k_asked, "k": res.k, "k_max": k_max,
                "objective": res.objective, "reason": res.reason, "allow_extra_hosts": allow_extra_hosts,
@@ -338,7 +339,7 @@ def from_args(a, workload: str | None = None, log=print) -> dict:
     return auto_plan([h.strip() for h in a.hosts.split(",") if h.strip()], a.model, a.k, peers_path=a.peers, requester=a.requester,
                      budgets=parse_budgets(a.budget), k_max=a.k_max, allow_extra_hosts=a.allow_extra_hosts, reprofile=a.reprofile,
                      workload=workload, workload_tokens_file=a.workload_tokens, profiles_file=a.profiles, links_file=a.links,
-                     max_seq_len=a.max_seq_len, log=log)
+                     max_seq_len=a.max_seq_len, log=log, pair=getattr(a, "tp_interleave", 1) == 2)
 
 
 def plan_main(a) -> int:

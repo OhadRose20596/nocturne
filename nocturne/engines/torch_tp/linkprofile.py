@@ -56,23 +56,28 @@ def directed(a: str, b: str, res: dict) -> dict:
             (b, a): {"rtt_ms": rtt, "rtt_min_ms": res["rtt_min_ns"] / 1e6, "mb_per_s": res["back"]["mb_per_s"]}}
 
 
-def measure_pair(a: str, b: str, peers: dict, port: int = PORT, mib: int = MIB, log=print) -> dict:
+def measure_pair(a: str, b: str, peers: dict, port: int = PORT, mib: int = MIB, log=print, start_s: float = 60.0) -> dict:
     """Operator side: the listener on b, the probe on a."""
+    import threading
     from .operate import shell_argv, shell_path
+    from .transport import is_wildcard
     pa, pb = peers["peers"][a], peers["peers"][b]
     addr = pb.get("bind")
-    if not addr or str(addr).startswith("0.0.0.0"):
+    if is_wildcard(addr):
         raise ValueError(f"host {b} needs a bind address in peers.yaml that is not 0.0.0.0")
     mod = "-u -m nocturne.engines.torch_tp.linkprofile"
     lst = subprocess.Popen(shell_argv(pb, f"{shell_path(pb.get('python') or 'python3')} {mod} listen --bind {addr} --port {port}"),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    watch = threading.Timer(start_s, lst.kill)        # a listener that prints nothing would block readline for ever
+    watch.daemon = True
+    watch.start()
     try:
-        t0 = time.time()
         line = ""
         while "listening on" not in line:
             line = lst.stdout.readline()
-            if not line or time.time() - t0 > 60:
-                raise RuntimeError(f"the link listener on {b} did not start: {line.strip() or 'no output'}")
+            if not line:
+                raise RuntimeError(f"the link listener on {b} did not start in {start_s:.0f} s")
+        watch.cancel()
         r = subprocess.run(shell_argv(pa, f"{shell_path(pa.get('python') or 'python3')} {mod} probe --host {addr} --port {port} --mib {mib}"),
                            capture_output=True, text=True, timeout=180)
         for ln in r.stdout.splitlines():
@@ -80,6 +85,7 @@ def measure_pair(a: str, b: str, peers: dict, port: int = PORT, mib: int = MIB, 
                 return json.loads(ln[len(MARK):])
         raise RuntimeError(f"the link probe {a} to {b} gave no result: {(r.stderr or r.stdout).strip()[-300:]}")
     finally:
+        watch.cancel()
         try:
             lst.wait(timeout=10)
         except subprocess.TimeoutExpired:

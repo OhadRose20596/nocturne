@@ -162,13 +162,19 @@ def test_the_shape_key_names_what_decides_the_time_of_a_layer():
     p = {"kinds": [{"layers": list(range(14)), "decode_ms": 1.0}, {"layers": list(range(14, 28)), "decode_ms": 2.0}]}
     assert prof.per_layer(p, "decode_ms", 28) == tuple([1.0] * 14 + [2.0] * 14)
     with pytest.raises(ValueError):
-        prof.per_layer({"kinds": [{"layers": [0], "decode_ms": 1.0}]}, "decode_ms", 2)
+        prof.per_layer({"kinds": [{"layers": [0], "decode_ms": 1.0}, {"layers": [1], "decode_ms": 2.0}]}, "decode_ms", 3)
+    assert prof.per_layer({"kinds": [{"layers": list(range(28)), "decode_ms": 1.5}]}, "decode_ms", 40) == (1.5,) * 40      # one kind serves any layer count
+    other = QuantInfo(*[tuple(["Q4_K"] * 4 + ["Q6_K"] * 24)] * 7, embed="Q4_K", head="Q6_K")
+    o = prof.shape_of(Dims(hidden=3584, intermediate=18944, n_layers=28, n_heads=28, n_kv_heads=4, vocab=152064, tied=False, quant=other))
+    assert prof.shape_key(o) != prof.shape_key(m)                           # the same kinds on other layers: another cache file
 
 
 def test_a_cached_profile_is_measured_again_when_old_or_when_the_engine_or_torch_changed():
     now = 1_000_000.0
-    p = {"time": now - 3600, "engine_sha256": "e1", "torch": "2.1"}
-    assert prof.stale(p, "e1", "2.1", now) is None
+    p = {"time": now - 3600, "engine_sha256": "e1", "torch": "2.1", "device": "mps", "kinds": [{"layers": [0], "decode_ms": 1.0}]}
+    assert prof.stale(p, "e1", "2.1", now) is None and prof.stale(p, "e1", "2.1", now, device="mps") is None
+    assert prof.stale(p, "e1", "2.1", now, device="cuda") == "the device changed"
+    assert prof.stale({"time": now, "engine_sha256": "e1", "torch": "2.1"}, "e1", "2.1", now) == "the cached profile is not complete"
     assert prof.stale(None, "e1", "2.1", now) == "no cached profile"
     assert prof.stale(dict(p, time=now - 8 * 86400), "e1", "2.1", now) == "older than 7 days"
     assert prof.stale(dict(p, time=now - 6.9 * 86400), "e1", "2.1", now) is None
@@ -181,7 +187,8 @@ def test_the_cache_is_read_written_and_passed_by_with_reprofile(tmp_path):
 
     def run(peer, python, shp, device):
         calls.append(peer["name"])
-        return {"time": time.time(), "engine_sha256": "e1", "torch": "2.1", "kinds": [{"layers": [0, 1, 2], "decode_ms": float(len(calls)), "prefill_ms": 0.1}]}
+        return {"time": time.time(), "engine_sha256": "e1", "torch": "2.1", "device": device,
+                "kinds": [{"layers": [0, 1, 2], "decode_ms": float(len(calls)), "prefill_ms": 0.1}]}
 
     kw = dict(root=str(tmp_path), run=run, log=lambda *a: None)
     first = prof.cached("air", {"ssh": "x"}, "/py", shape, "mps", "e1", "2.1", **kw)
@@ -196,6 +203,15 @@ def test_the_cache_is_read_written_and_passed_by_with_reprofile(tmp_path):
     assert len(calls) == 3 and changed["cache"]["why"] == "the engine files changed"
     prof.cached("gtx", {"ssh": "y"}, "/py", shape, "cuda", "e1", "2.1", **kw)
     assert calls[-1] == "gtx" and (tmp_path / "gtx").is_dir()               # one folder per host
+    n = len(calls)
+    moved = prof.cached("air", {"ssh": "x"}, "/py", shape, "cuda", "e2", "2.1", **kw)
+    assert len(calls) == n + 1 and moved["cache"]["why"] == "the device changed"
+    path.write_text('{"time": 1, "kinds": [')                                # a file cut short by a crash
+    fixed = prof.cached("air", {"ssh": "x"}, "/py", shape, "cuda", "e2", "2.1", **kw)
+    assert len(calls) == n + 2 and fixed["cache"]["why"] == "the cached file cannot be read" and json.loads(path.read_text())["kinds"]
+    path.write_text("not json")
+    assert prof.cached("air", {"ssh": "x"}, "/py", shape, "cuda", "e2", "2.1", reprofile=True, **kw)["cache"]["why"] == "--reprofile"
+    assert [f.name for f in path.parent.iterdir()] == [path.name]           # written through a temporary file that is gone
 
 
 @pytest.mark.parametrize("quant", [None, "Q8_0", "Q4_K"])
@@ -243,8 +259,13 @@ def test_the_link_profile_measures_both_directions_over_a_real_socket_and_leaves
 
 
 def test_the_listener_refuses_every_address_and_ends_when_nobody_connects():
-    with pytest.raises(ValueError, match="0.0.0.0"):
-        linkprofile.listen_main("0.0.0.0", free_ports(1)[0])
+    for every in ("0.0.0.0", "0", "0x0", "", "::", "0.0.0.0:1"):
+        assert transport.is_wildcard(every)
+        with pytest.raises(ValueError, match="0.0.0.0"):
+            linkprofile.listen_main(every, free_ports(1)[0])
+    assert not transport.is_wildcard("127.0.0.1") and not transport.is_wildcard("10.0.0.7") and not transport.is_wildcard("gtx.local")
+    with pytest.raises(ValueError, match="bind address"):
+        linkprofile.measure_pair("m5", "x", {"peers": {"m5": {"bind": "127.0.0.1"}, "x": {"bind": "0"}}})
     t0 = time.time()
     assert linkprofile.listen_main("127.0.0.1", free_ports(1)[0], accept_s=0.3) == 1 and time.time() - t0 < 5
     with pytest.raises(ValueError, match="bind address"):
@@ -266,6 +287,27 @@ def test_the_listening_socket_is_closed_on_every_way_out(monkeypatch):
 
     monkeypatch.setattr(transport, "listen", lambda bind, port: Srv())
     assert linkprofile.listen_main("127.0.0.1", 1, accept_s=0.1) == 1 and closed == [True]
+
+
+def test_a_listener_that_says_nothing_is_stopped_and_named(monkeypatch):
+    import sys
+    from nocturne.engines.torch_tp import operate
+    monkeypatch.setattr(operate, "shell_argv", lambda peer, cmd: [sys.executable, "-c", "import time; time.sleep(30)"])
+    t0 = time.time()
+    with pytest.raises(RuntimeError, match="did not start in 1 s"):
+        linkprofile.measure_pair("a", "b", {"peers": {"a": {"bind": "127.0.0.1"}, "b": {"bind": "127.0.0.1"}}}, start_s=1.0)
+    assert time.time() - t0 < 10
+
+
+def test_the_memory_check_counts_the_work_space_of_a_pair():
+    from nocturne.placement.cost import Stage
+    from nocturne.placement.search import placement_of
+    opt = Options(k=2)
+    hs = {"m5": Host("m5", "mps", 16.0), "air": Host("air", "mps", 16.0)}
+    y = placement_of([Stage(("m5", "air"), (0, 28), (0.5, 0.5), embed=True, head=True)], hs, autoplan.model_bytes("m7", Q7B, opt), opt)
+    one, two = autoplan.verifier(Q7B)(None, y, 2), autoplan.verifier(Q7B, pair=True)(None, y, 2)
+    assert one["ok"] and two["ok"] and all(two["hosts"][h]["total"] > one["hosts"][h]["total"] for h in ("m5", "air"))
+    assert autoplan.verifier(Q7B, pair=True)(None, y, 1)["hosts"] == autoplan.verifier(Q7B)(None, y, 1)["hosts"]      # one request: no pair
 
 
 def test_every_pair_is_probed_once_and_gives_two_directed_links():
@@ -308,6 +350,24 @@ def test_an_auto_run_that_cannot_plan_starts_nothing_and_says_why(tmp_path, monk
     assert "commands" not in rec and "host air does not answer" in capsys.readouterr().out
 
 
+def test_auto_with_pairs_is_checked_against_k_and_a_k_the_planner_lowered_starts_nothing(tmp_path, monkeypatch, capsys):
+    import types
+    with pytest.raises(SystemExit):                                          # K = 1 can carry no pair: refused before planning
+        hybrid_run.main(["--auto", "--hosts", "m5", "--model", "m7", "--run-id", "x", "--tp-interleave", "2", "--session-dir", str(tmp_path)])
+    assert "--tp-interleave 2 needs --slots 2 or more" in capsys.readouterr().err
+    seen = {}
+
+    def lowered(a, workload, log):                                           # asked K = 2, the KV memory holds one
+        seen["k"] = a.k
+        return {"result": types.SimpleNamespace(k=1, chosen=object()), "summary": {"reason": "K was lowered from 2 to 1"}}
+    monkeypatch.setattr(autoplan, "from_args", lowered)
+    monkeypatch.setattr(autoplan, "write", lambda out, d: {"placement": str(tmp_path / "p.yaml")})
+    rc = hybrid_run.main(["--auto", "--hosts", "m5", "--model", "m7", "--k", "2", "--tp-interleave", "2", "--run-id", "AUTO_pair",
+                          "--session-dir", str(tmp_path)])
+    rec = json.loads((tmp_path / "runs" / "AUTO_pair" / "record.json").read_text())
+    assert seen["k"] == 2 and rc == 3 and rec["outcome"] == "plan_rejected" and "K = 1 after planning" in rec["error"] and "commands" not in rec
+
+
 def test_the_card_compares_the_prediction_with_what_the_run_measured():
     rec = {"prediction": {"workload": {"tokens_per_s": 11.0, "ms_per_decode_step": 90.0, "ttft_ms_mean": 300.0}, "bytes_per_token": 14384,
                           "busy_ms": {"m5": 48.0, "gtx": 36.0}, "form": "PP", "hosts": ["m5", "gtx"], "k": 2, "reason": "r", "rate": {"2": 12.0},
@@ -333,6 +393,9 @@ def test_the_card_compares_the_prediction_with_what_the_run_measured():
     assert "not compared" in card.prediction_html({"prediction": orows, "prediction_info": rec["prediction"]}) and "not compared" not in html
     assert card.same_workload(dict(other, workload={"sha256": "aa"})) and not card.same_workload(dict(other, workload={"sha256": "bb"}))
     assert card.same_workload(dict(rec, prediction=dict(rec["prediction"], workload_basis={"file": "tokens.json"}), workload={"sha256": "bb"}))
+    by_hand = dict(rec["prediction"], workload_basis={"file": "tokens.json", "requests": 11})        # token counts given by hand: no hash
+    assert card.same_workload(dict(rec, prediction=by_hand, workload={"sha256": "bb", "prompts": 11}))
+    assert not card.same_workload(dict(rec, prediction=by_hand, workload={"sha256": "bb", "prompts": 3}))
     bare = card.prediction_rows({"prediction": {"workload": None, "busy_ms": {"m5": 1.0}}})
     assert all(r[3] is None for r in bare)                                    # nothing measured: no error is made up
 

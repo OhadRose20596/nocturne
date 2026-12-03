@@ -348,7 +348,7 @@ def main(argv=None) -> int:
     from .plan import PlanError, check_overlap
     from . import runconfig
     try:
-        check_overlap(a.slots, a.prefill_chunk, a.tp_interleave)
+        check_overlap(a.k if a.auto else a.slots, a.prefill_chunk, a.tp_interleave)       # --auto: the planner sets --slots from --k
     except PlanError as e:
         ap.error(str(e))
     if a.warmup < 0 or not 0 <= a.link_probe_mib <= 1024:
@@ -400,6 +400,11 @@ def main(argv=None) -> int:
             auto, err = None, f"{type(e).__name__}: {e}"
         else:
             err = None if auto["result"].chosen is not None else "the planner found no placement: " + auto["summary"]["reason"]
+        if not err:                 # the planner may have lowered K
+            try:
+                check_overlap(auto["result"].k, a.prefill_chunk, a.tp_interleave)
+            except PlanError as e:
+                err = f"K = {auto['result'].k} after planning: {e}"
         if err:
             log(f"[run] --auto: {err}")
             (run_dir / "record.json").write_text(json.dumps({"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -407,11 +412,6 @@ def main(argv=None) -> int:
                                                              "planner": {"auto": True, "summary": auto["summary"] if auto else None}}, indent=1, default=str))
             return 3
         a.placement, a.slots = files["placement"], auto["result"].k
-        try:
-            check_overlap(a.slots, a.prefill_chunk, a.tp_interleave)
-        except PlanError as e:
-            log(f"[run] --auto: {e}")
-            return 2
         log(f"[run] --auto: {auto['summary']['reason']}; --slots {a.slots}")
     pl_path = Path(a.placement)
     rec = {"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

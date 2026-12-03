@@ -234,8 +234,19 @@ class Link:
         self.sock.close()
 
 
+def is_wildcard(bind) -> bool:
+    """True for every spelling of "all addresses": empty, ::, 0.0.0.0, 0, 0x0."""
+    b = str(bind or "").strip()
+    if b in ("", "::") or b.startswith("0.0.0.0"):
+        return True
+    try:
+        return socket.inet_aton(b) == b"\0\0\0\0"
+    except OSError:
+        return False
+
+
 def listen(bind: str, port: int, backlog: int = 1) -> socket.socket:
-    if bind.startswith("0.0.0.0") or bind in ("", "::"):
+    if is_wildcard(bind):
         raise ValueError("refusing to bind 0.0.0.0: choose the address of the network on purpose (CLAUDE.md rule 7)")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

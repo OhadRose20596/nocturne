@@ -503,6 +503,22 @@ def test_a_planner_that_fails_or_chooses_nothing_starts_no_run(plan_env):
         jobs.build({"plan": d["plan"], "mode": "custom", "prompts": ["x"], "max_tokens": 8}, peers)
 
 
+def test_no_plan_is_made_while_a_run_is_in_flight_and_one_plan_at_a_time(plan_env, monkeypatch):
+    model, peers = plan_env
+    called = []
+    monkeypatch.setattr(jobs, "active_runs", lambda: [{"run_id": "R1", "pid": 7}])
+    with pytest.raises(jobs.JobError, match="run R1 is in flight"):
+        planner.decide({"model": model}, peers, run=lambda argv: called.append(argv) or (0, ""))
+    monkeypatch.setattr(jobs, "active_runs", lambda: [])
+
+    def second(argv):                                                       # a second request arrives while the first one plans
+        with pytest.raises(jobs.JobError, match="another plan"):
+            planner.decide({"model": model}, peers, run=lambda a: called.append(a) or (0, ""))
+        return fake_planner({})(argv)
+    assert planner.decide({"model": model}, peers, run=second)["chosen"] is not None and not called
+    assert planner.decide({"model": model}, peers, run=fake_planner({}))["chosen"] is not None      # the lock is free again
+
+
 def test_old_plan_folders_are_removed_and_other_folders_are_left(plan_env):
     model, peers = plan_env
     d = planner.plans_dir()

@@ -199,7 +199,11 @@ def same_workload(rec: dict) -> bool:
     ran = rec.get("workload") or {}
     if not basis:
         return True                       # a steady state prediction: nothing workload specific to compare
-    return bool(ran.get("sha256")) and basis.get("sha256") in (None, ran["sha256"])
+    if not ran.get("sha256"):
+        return False
+    if basis.get("sha256"):
+        return basis["sha256"] == ran["sha256"]
+    return basis.get("requests") in (None, ran.get("prompts"))        # token counts given by hand: the same number of requests
 
 
 def prediction_html(data: dict) -> str:

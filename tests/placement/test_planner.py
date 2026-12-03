@@ -162,7 +162,11 @@ def test_two_stages_of_one_host_slow_each_other_by_its_contention_factor():
     free = simulate(il, world({"a": 5.0, "b": 5.0}, rtt=0.0, const=ZERO), [(1, 300)] * 4, 4)
     hard = simulate(il, world({"a": 5.0, "b": 5.0}, rtt=0.0, const=ZERO, contention={"a": 2.0, "b": 2.0}), [(1, 300)] * 4, 4)
     assert free["tokens_per_s"] == pytest.approx(1e3 / 30.0, rel=0.03)          # each host computes 30 ms per token
-    assert hard["tokens_per_s"] < 0.75 * free["tokens_per_s"]
+    assert hard["tokens_per_s"] == pytest.approx(free["tokens_per_s"] / 2.0, rel=0.05)      # every step finds its host busy: twice as long
+    w = world({"a": 5.0, "b": 5.0}, rtt=0.0, const=ZERO, contention={"a": 2.5, "b": 2.5})
+    assert rate(il, w, 1).tokens_per_s == pytest.approx(1e3 / tau1_ms(il, w)) and rate(il, w, 1).limit == "requests"      # one request never overlaps itself
+    assert rate(il, w, 2).limit.startswith("host") and rate(il, w, 2).tokens_per_s == pytest.approx(1e3 / (2.5 * 30.0))
+    assert held_ms(il, w, shared=False) == {"a": 30.0, "b": 30.0} and held_ms(il, w) == {"a": 75.0, "b": 75.0}
     alone = simulate(il, world({"a": 5.0, "b": 5.0}, rtt=0.0, const=ZERO, contention={"a": 2.0, "b": 2.0}), [(1, 300)], 1)
     assert alone["tokens_per_s"] == pytest.approx(1e3 / 60.0, rel=0.01)         # one request never meets itself: no contention
 
@@ -319,7 +323,7 @@ def test_k_is_lowered_to_what_the_kv_memory_of_the_group_holds():
     w = world({"a": 5.0, "b": 5.0})
     res = search(hosts(a=8.0, b=8.0), "a", heavy, w, Options(k=4))          # six layers: 6.3 GB and 0.72 GB per slot
     assert res.k_asked == 4 and res.k == 2 and res.chosen.k == 2 and "lowered from 4 to 2" in res.reason
-    assert [r is not None for r in res.chosen.rates] == [True, True, False, False] and res.chosen.recommended_k in (1, 2)
+    assert [r is not None for r in res.chosen.rates] == [True, True, False, False] and res.chosen.recommended_k == 2
     assert search(hosts(a=8.0, b=8.0), "a", MB, w, Options(k=4)).k == 4
 
 
@@ -352,11 +356,24 @@ def test_the_memory_check_has_the_last_word_and_a_margin_is_tried():
     assert never.chosen is None and any("over: " in c.reason for c in never.candidates)
     # a six and six split plans 6.36 GB: the checker allows 97 percent of 6.6 GB, the byte model 100 percent; no margin helps here
     tight = search(hs, "a", MB, w, Options(k=1), verify=strict(0.96))
-    assert tight.chosen is None or tight.chosen.margin > 0.0
+    assert tight.chosen is None and [c.margin for c in tight.candidates if c.form == "PP"] == [0.08]       # every margin was tried
     # a is five times faster, so with the whole budget it takes 7 layers (7.37 GB of 7.5). The checker allows 97 percent:
     # rejected. With 3 percent of every budget left free the split is six and six, and the checker accepts it.
     retry = search(hosts(a=7.5, b=8.0), "a", MB, world({"a": 1.0, "b": 5.0}), Options(k=1), verify=strict(0.97))
     assert retry.chosen.margin == 0.03 and [st.layers for st in retry.chosen.stages] == [(0, 6), (6, 12)]
+
+
+def test_the_chosen_split_is_the_best_of_every_split_by_the_workload_rate():
+    for speeds, budgets, workload in (({"a": 2.0, "b": 5.0}, {"a": 9.0, "b": 9.0}, [(40, 30), (20, 60), (64, 8)]),
+                                      ({"a": 6.0, "b": 3.0}, {"a": 8.0, "b": 10.5}, [(30, 40)] * 5),
+                                      ({"a": 4.0, "b": 4.0}, {"a": 7.5, "b": 9.5}, [(16, 50), (48, 20)])):
+        w = world(speeds, rtt=3.0, prefill_ms=0.05, head_ms=2.0)
+        hs = hosts(**budgets)
+        res = search(hs, "a", MB, w, Options(k=2, interleave=False), workload)
+        room = {h.name: h.budget_gb * GB for h in hs}
+        best = max(simulate(pp(("a", 0, c), ("b", c, 12)), w, workload, 2)["tokens_per_s"] for c in range(1, 12)
+                   if stage_bytes(MB, 0, c, True, False, 2) <= room["a"] and stage_bytes(MB, c, 12, False, True, 2) <= room["b"])
+        assert res.chosen.form == "PP" and res.chosen.objective == pytest.approx(best)
 
 
 def test_a_rank_costs_its_host_the_process_and_at_least_the_mps_heap():

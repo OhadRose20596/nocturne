@@ -43,14 +43,19 @@ def shape_of(dims, cfg=None) -> dict:
 
 def shape_key(shape: dict) -> str:
     """A file name for the shape: readable sizes and a hash of everything that decides the time."""
-    s = dict(shape, n_layers=None, kinds=[k["qtypes"] for k in shape["kinds"]])      # the layer count does not change the time of a layer
+    # one kind: the layer count does not change the time of a layer. Several kinds: which layers hold which kind is part of the key
+    one = len(shape["kinds"]) == 1
+    s = dict(shape, n_layers=None, kinds=[k["qtypes"] if one else [k["qtypes"], k["layers"]] for k in shape["kinds"]])
     h = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()[:12]
     kind = "bf16" if shape["kinds"][0]["qtypes"] is None else shape["kinds"][0]["qtypes"]["gate"].lower()
     return f"{shape['arch']}_h{shape['hidden']}_i{shape['intermediate']}_q{shape['n_heads']}_{kind}_{h}"
 
 
 def per_layer(profile: dict, field: str, n_layers: int) -> tuple:
-    """One value per layer of the model from the per kind values of a profile."""
+    """One value per layer of the model from the per kind values of a profile. A profile of one kind serves a model
+    of any layer count."""
+    if len(profile["kinds"]) == 1:
+        return tuple([profile["kinds"][0][field]] * n_layers)
     out = [None] * n_layers
     for k in profile["kinds"]:
         for i in k["layers"]:
@@ -61,10 +66,14 @@ def per_layer(profile: dict, field: str, n_layers: int) -> tuple:
     return tuple(out)
 
 
-def stale(profile: dict | None, engine_sha256: str, torch_version: str | None, now: float | None = None) -> str | None:
+def stale(profile: dict | None, engine_sha256: str, torch_version: str | None, now: float | None = None, device: str | None = None) -> str | None:
     """Why a cached profile must be measured again, or None."""
     if not profile:
         return "no cached profile"
+    if not isinstance(profile.get("kinds"), list) or not profile["kinds"]:
+        return "the cached profile is not complete"
+    if device and profile.get("device") != device:
+        return "the device changed"
     if (now or time.time()) - float(profile.get("time") or 0) > MAX_AGE_S:
         return "older than 7 days"
     if profile.get("engine_sha256") != engine_sha256:
@@ -280,19 +289,24 @@ def cached(host: str, peer: dict, python: str, shape: dict, device: str, engine_
            reprofile: bool = False, root: str = "~/.nocturne/profile", run=run_remote, log=print) -> dict:
     """The profile of a host for a shape: the cached file when it is still good, else a new measurement, saved."""
     path = cache_path(host, shape, root)
-    old = None
-    if os.path.exists(path):
-        with open(path) as f:
-            old = json.load(f)
-    why = "--reprofile" if reprofile else stale(old, engine_sha256, torch_version)
+    old, broken = None, False
+    if os.path.exists(path) and not reprofile:
+        try:
+            with open(path) as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            broken = True
+    why = "--reprofile" if reprofile else "the cached file cannot be read" if broken else stale(old, engine_sha256, torch_version, device=device)
     if why is None:
         return dict(old, cache={"path": path, "used": True})
     log(f"[profile] {host}: measuring ({why})")
     new = run(dict(peer, name=host), python, shape, device)
     new["peer"] = host
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
         json.dump(new, f, indent=1)
+    os.replace(tmp, path)               # a reader never sees half a file
     return dict(new, cache={"path": path, "used": False, "why": why})
 
 
