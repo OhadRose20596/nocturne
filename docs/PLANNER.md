@@ -36,7 +36,7 @@ The rule came from Ohad on 2026-12-03. An earlier draft of the work prompt had a
 - `contention`: two processes compute on the device at once for 3 s. The factor is their mean step time over twice the time alone. 1.0 means the device shares its time without loss.
 
 A GGUF file may mix quantization types across layers. The profile then holds one entry per kind and the model reads one value per layer.
-A cached profile is measured again when it is older than 7 days, when the engine files changed (the engine hash), when torch changed, when the device changed, when the file cannot be read or is not complete, or with `--reprofile`. The run record keeps the profile under `profile`.
+A cached profile is measured again when it is older than 7 days, when the engine files changed (the engine hash), when torch changed, when the device changed, when the file cannot be read or is not complete, or with `--reprofile`. Complete means: every number the planner reads is there (per kind the layers, the decode and the prefill time; the head, embedding and step times), and the kinds of a mixed model cover every layer. The run record keeps the profile under `profile`.
 The cache key is the shape. For a model of one kind the layer count is not part of it, so one profile serves any depth. For a mixed model the key also holds which layers have which kind. The file is written through a temporary file, so a reader never sees half of it.
 
 **The link profile.** For every pair of hosts, one at a time: a listener on one host, a probe on the other. It measures the round trip (median of the clock rounds) and the rate of 2 MiB in each direction. The listener binds the host's `bind` address of `peers.yaml`, takes one connection, and ends. It refuses every spelling of all addresses (`0.0.0.0`, `0`, `0x0`, `::`, empty). The operator stops a listener that does not answer in 60 s. The port has no authentication: security is deferred by ADR-009, not forgotten.
@@ -67,10 +67,11 @@ A TP stage has two all-reduces per layer, and one more when it holds the embeddi
 **A stage.** `T_s` is the compute of the slowest rank plus the all-reduces: `T_s = max c(rank) + (all-reduces) * A(G)`. For a pipeline stage it is the compute alone.
 
 **A hop** carries a frame from one process to the next: `hop = hop_rtt * round trip + hop_fixed_ms + bytes / rate`. There is a hop from every stage to the next and one back to the coordinator with the head result.
+The head result of a decode step is a header. On the first step of a request it also carries the first logits of the rank's vocabulary rows, because a recorded run asks for them: about 304 kB for Qwen2.5 in bf16. A layout of one rank sends nothing.
 
 **One token of one request.** `tau1 = sum of T_s + sum of hops`.
 
-**Compute per token of a host.** `U_h` is the sum of `c(rank)` over the host's ranks. When the host holds more than one stage it is multiplied by the host's contention factor.
+**Compute per token of a host.** `U_h` is the sum of `c(rank)` over the host's ranks. When the host holds more than one stage and K is 2 or more, it is multiplied by the host's contention factor. With one request in flight the stages of a host never overlap.
 
 **Held time of a host.** The time per token in which the host can take no other request. For a pipeline stage it is the compute. For a TP stage it is the whole `T_s`, because a rank blocks in every all-reduce.
 
@@ -88,6 +89,12 @@ The table names which term is the minimum: the requests, a host, or a link. The 
 
 `R(K)` is a steady rate. A measured tokens per second also holds the prefill of every prompt and the end of the workload, when fewer than K requests are left. `nocturne/placement/sim.py` is an event simulation that follows the engine's scheduler: K slots, first ready first served, each stage serves one frame at a time, a host that holds several stages serves one of them at a time. It returns the wall time, tokens per second, the pooled time per decode step and the time to the first token of every request.
 
+Three details, all added after the Codex review:
+
+- A directed link between two hosts carries one frame at a time. A frame waits for the bytes of the frames sent before it. So the simulated rate never exceeds what a link can carry, which is the link term of `R(K)`.
+- In a layout of one rank the coordinator has the token when the step ends. It does not wait for a head result.
+- With pairs, a pipeline stage takes the two frames in turn and sends each on when it is done. A TP stage waits for both and runs them as one longer step.
+
 When a workload is given, the objective of the search is the simulated workload rate. Without one it is `R(K)`.
 The TTFT column of the table is the mean over the workload and includes queueing behind earlier requests. It is not the first token time of a request alone.
 
@@ -95,14 +102,16 @@ The TTFT column of the table is the mean over the workload and includes queueing
 
 Code: `nocturne/placement/search.py`. Pure. `search(hosts, requester, model bytes, world, options, workload, verify)`.
 
-1. Hosts that cannot hold one layer are dropped. The requester is always kept.
+1. Hosts that cannot hold one layer as a first, a middle or a last stage are dropped. The requester is always kept.
 2. `n_min`: for n = 1, 2, ... the planner builds every candidate of every group of n hosts with the requester, with one KV slot. The first n with a feasible candidate is `n_min`.
-3. K: the candidates of the `n_min` groups are built again at the K asked. If none fits, K goes down by one until something fits.
+3. K: the candidates of the `n_min` groups are built again at the K asked. If none fits, K goes down by one until something fits. With `--allow-extra-hosts` the larger groups count too, because one of them may be chosen.
 4. Candidates of one group of hosts:
-   - Pipelines. Every order of the hosts with the requester first. For one order, a dynamic program over the cut points keeps every split that no other split beats in both the largest held time and the sum of the stage times. The split with the best objective is taken. The tests compare the dynamic program with a brute force over all splits.
-   - TP groups. Every way to cut an order into consecutive stages of one, two or three hosts with a group in it. Inside a group the query heads go to the ranks in proportion to their speed, and no rank gets more than its memory holds.
+   - Pipelines. Every order of the hosts with the requester first. For one order, a dynamic program over the cut points keeps every split that no other split beats in all three of: the largest held time, the sum of the decode times, and the sum of what a further prompt token adds. The split with the best objective is taken. The tests compare the dynamic program with a brute force over all splits.
+   - TP groups. Every way to cut an order into consecutive stages of one, two or three hosts with a group in it. Inside a group the query heads go to the ranks in proportion to their speed, and no rank gets more than its memory holds. The first rank of a group leads it: it sends the hidden state to the next stage. So every member of a group leads once, except in the last stage, which sends nothing on. The requester leads the first stage.
    - Interleaving. Two stages per host in a repeating order, with the layers per host of the best pipeline.
-5. Memory. Every candidate becomes a placement and goes to the engine planner (`plan.plan` with K KV slots). That check is the authority. A candidate it rejects is built again with 3 percent, then 8 percent, of every budget left free. If that fails it is listed as not feasible with the planner's text.
+5. Memory. The search places cuts and heads with the engine planner's own bytes for every rank of a stage (`autoplan.rank_bytes_of`: weights by share, the KV heads the rank's query heads need, its workspace, the MPS heap only where the engine counts it). So it discards no split the engine would accept. When the shares by speed do not fit a TP group, the cap of the rank that is over goes down. When that ends without a fit and the group is not far over, every allocation of the heads is tried.
+   Every candidate then becomes a placement and goes to the engine planner (`plan.plan` with K KV slots). That check is the authority. When it rejects the best split, up to five more splits of the same layout are tried, best first. Then the layout is built again with 3 percent, then 8 percent, of every budget left free. If that fails it is listed as not feasible with the planner's text.
+   Without an engine (the pure tests on synthetic hosts) a simple byte model in `search.py` stands in for both.
 6. The choice is rule 1 to 5 of section 1. Ties go to fewer hosts, then the shorter time per token, then fewer stages.
 7. For the table only: groups larger than `n_min`, with at most 24 orders each.
 
@@ -126,7 +135,8 @@ How the fit works. For each run, the measured compute of every rank goes into th
 What the fit says and does not say.
 
 - The residuals are small: median 0.19 percent, largest 6.5 percent. This only says that the network terms, with four free constants, can reproduce the step time when the compute is given. It is not a test of the model.
-- Only 2 of the 35 runs cross a real link, and only one of them is a TP group. So `alpha` over Wi-Fi rests on one group of two hosts.
+- Only 2 of the 35 runs cross a real link, and only one of them is a TP group. So `alpha` over Wi-Fi rests on one group of two hosts. The other one is an interleaved pipeline of four stages on gtx and pc.
+- `pair_step` is rough. A pair run contributes its mean step time over the whole run, and such a run also has single steps (one had 214 paired and 106 single units). The single runs it is divided by had other prompts and other code revisions. A matched pair of runs would isolate the factor. The planner does not plan pairs, so its choice does not use this constant.
 - The fit never tested the compute term of a TP rank, because the measured compute was an input. The backtest found that term wrong (section 7).
 - The per host overhead `o_h` of the work prompt is not fitted. Too few runs per host exist, and the Air is in none. The profile measures `step_ms` on the host instead.
 - The rate of the Wi-Fi link was not measured in session 10. The fit assumes 30 MB/s. A frame is 3 to 7 kB, so this hardly matters.
@@ -156,15 +166,22 @@ After the gate, `tp_fixed_ms` was added for term 1, fitted on session 10 only. I
 
 Within the 7B model the order pipeline, interleaved pipeline, hybrid, TP at equal K is predicted right by both versions.
 
+After the Codex review the simulation changed (section 4) and the first logits were added to the way back. The same backtest then gives a median error of 32.0 percent for the registered constants and 19.0 percent with `tp_fixed_ms`. The same two pairs are wrong. No prediction moved by more than 3 points. The gate outcome stays failed. The tables are `backtest_gate_review_table.md` and `backtest_review_table.md`.
+
 ## 8. Limits
 
 - **TP predictions are optimistic.** See section 7. The planner's rule does not depend on them when a pipeline fits, because a TP group is then never chosen.
 - **The rule for TP.** The rule change removed the gain threshold, and the work prompt still spoke of one for TP. We read it as: a TP group only when no pipeline fits on the `n_min` hosts. A hybrid that is predicted faster than every pipeline is listed and not chosen. Ohad confirmed this reading on 2026-12-03.
 - **Contention is modeled in two ways.** The simulation scales only a step that finds its host busy. The host term of R(K) holds the factor for every step from K = 2 on, so it is the rate of a host whose stages always overlap. At K = 1 neither applies it. For a factor above 1 the simulated workload rate can lie above R(K) at a small K. A factor below 1 (the M5 measured 0.87) makes a queued step faster than a step alone in the simulation. The planner chooses by the simulation when it has a workload.
-- **The cut search ranks by decode time.** The dynamic program keeps the splits that are best per decode step, and the workload rate then chooses among the survivors. For a workload of long prompts and short answers the best split by prefill time can be pruned. The review measured 1.6 percent on prompts of 600 tokens with answers of 8.
-- **Only the best split of a layout is sent to the memory check.** When the engine planner rejects it, the same search runs again with 3 and then 8 percent of every budget left free. A second best split that would have passed at the full budget is not tried.
+- **The cut search keeps a front, not every split.** The dynamic program keeps the splits that no other split beats in held time, decode time and prefill time per further token. The simulated workload rate chooses among them. The rate also depends on queueing between stages, which these three numbers do not hold, so a split outside the front can still be the best one. The tests compare the choice with every split on a few setups, not on all.
+- **At most six splits of a layout go to the memory check**, best first, before the margins. With the engine's own bytes in the search a rejection is rare.
+- **The byte model of `search.py` is not the engine.** It is used only when no engine is given (the pure tests). It charges a TP rank a whole workspace and the MPS heap for every MPS rank.
+- **The all-reduce traffic of a TP group does not queue on a link with the hop frames** in the simulation. A group serves one step at a time, so its own frames do not overlap each other.
+- **The profile cache does not see a new GPU** under the same host name and backend. It compares the backend string (`mps`, `cuda`), not a hardware or driver id.
+- **A link listener started over ssh can outlive a failed probe** until its own time limit of 60 s. The operator stops the ssh client, not the remote process.
+- **A workload is checked against `prefill_max` and the context only when its token counts are exact** (the tokenizer, or a token file). Estimated counts are too rough to refuse a workload on.
 - **`--tp-interleave 2` with `--auto`.** The memory check counts the work space of a pair. The rate is planned without pairs, so the prediction of such a run is the prediction of the same layout without them.
-- **Data behind the constants.** One Wi-Fi TP run of two ranks. No group of three over a real link. No interleaved run in the fit.
+- **Data behind the constants.** One Wi-Fi TP run of two ranks. No group of three over a real link. One interleaved run (four stages on gtx and pc). `pair_step` mixes paired and single steps (section 6).
 - **No fixed time per stage beyond `step_ms`.** The hand timing has none. A measured profile has `step_ms`, and whether it covers the 5 ms per extra stage seen in session 11 is not tested.
 - **Profiles of the Air and gtx do not exist yet.** Both were off on 2026-12-03. The backtest and the planner's table for the session 11 setup use the session 11 hand timing for all three hosts.
 - **Profile repeatability is not established.** Two profiles of the 1.5B shape on the M5, 20 minutes apart, gave 1.02 and 0.87 ms per layer. The M5 had other apps open.
@@ -190,6 +207,8 @@ Within the 7B model the order pipeline, interleaved pipeline, hybrid, TP at equa
 `plan --auto` writes `plan_table.json`, `plan_table.csv`, `plan_table.md` and `placement_auto.yaml`. Exit code 0 when a layout was chosen, 3 when nothing fits, 2 on an error.
 
 `hybrid_run --auto` writes the same files into the run folder, runs with the placement and `--slots K`, and records `prediction`, `profile` and `planner` in `record.json`. If planning fails, the record has the outcome `plan_rejected` and nothing starts. The same holds when the planner lowered K below what `--tp-interleave 2` needs. The run card then has the section "Predicted against measured". A run that did not run the workload of the prediction is compared per token only.
+
+A plan is refused (exit code 2, or `plan_rejected` in a run) when the workload has a prompt longer than `prefill_max` (256 tokens), when a prompt plus the tokens it asks for exceeds the context, or when K is not 1 to 256. The coordinator would refuse the same run. A plan that chooses nothing removes a `placement_auto.yaml` that an earlier plan left in the same folder.
 
 Options, all off by default: `--k`, `--k-max`, `--requester`, `--budget host=GB,...`, `--allow-extra-hosts`, `--reprofile`, `--profiles FILE` and `--links FILE` (numbers from a file in place of a measurement), `--workload-tokens FILE`, `--max-seq-len`.
 A run without `--auto` is unchanged, and its record has no planner fields.

@@ -6,6 +6,7 @@ Updated: 2026-12-03. This is a handoff note. It is not an ADR and not an experim
 
 1. The planner exists: `plan --auto` and `hybrid_run --auto` profile the hosts and links, build every layout, check memory with the engine planner and choose by the rule "smallest group that holds the model, with the requester, then the highest predicted rate" (`docs/PLANNER.md`). For the session 11 setup it chooses the hand made P3 (10, 12, 6 layers).
 2. The backtest gate failed: median error 32.2 percent against a limit of 25, 2 of 108 pairs in the wrong order. Pipelines of three stages are within 25 percent, TP groups are predicted far too fast (`experiments/session12_planner/BACKTEST.md`). Part 2 (`02_VALIDATE.md`) starts with profiles of the Air and gtx and the idle link fix between hosts.
+3. Two reviews, a subagent and Codex (`experiments/session12_planner/REVIEW_CODEX.md`). Codex found 2 high faults: the search refused placements the engine accepts, and the simulation let a link carry more than its rate. Both are fixed, with 17 more findings handled (`VERIFY.md` section 9). The gate outcome and the session 11 choice did not change. The engine hash changed: every host needs `git pull`.
 
 ## What changed on 2026-12-02, night (session 11, part 2, PP against TP on three machines)
 

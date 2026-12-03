@@ -85,11 +85,11 @@ Added later on 2026-12-03: Ohad confirmed it ("Yes, keep it"). The rule stays as
 
 | file | tests | Python | what |
 |---|---|---|---|
-| `tests/placement/test_planner.py` | 47 | either | cost model, simulation, dynamic program against brute force (12 seeds), the rule, TP shares, interleaving, K, the memory check with margins, the placement, the table |
-| `tests/bench/test_session12_planner.py` | 38 | engine | model bytes against `plan.plan` for one rank, every feasible candidate through `plan.plan` (8 seeds, bf16 and quantized), the session 11 setup gives P3, profile and cache, the benchmark on CPU, the link probe over a real socket, `plan --auto` on files, `hybrid_run --auto` argument checks and a failed plan, the run card |
-| `tests/dashboard/test_dashboard.py`, last section | 6 of 35 | `.venv` | the page's request, a plan and the run built from it, a failed plan, no plan during a run, pruning, the v1 flag |
+| `tests/placement/test_planner.py` | 63 | either | cost model, simulation (link capacity, the local head, pairs in turn, the first logits), dynamic program against brute force (12 seeds on two numbers, 6 on three), the rule, TP shares and group leaders, interleaving, K, K with extra hosts, the memory check with the next best splits and the margins, the placement, the table |
+| `tests/bench/test_session12_planner.py` | 51 | engine | the engine's bytes per rank against `plan.plan` (one rank, TP, K 1 and 3, pairs), every feasible candidate through `plan.plan` (8 seeds, bf16 and quantized), whatever `plan.plan` accepts on two hosts the search finds (10 seeds), the session 11 setup gives P3, profile and cache, the benchmark on CPU, the link probe over a real socket, `plan --auto` on files, a refused workload, `plan --help` without torch, `hybrid_run --auto`, the run card |
+| `tests/dashboard/test_dashboard.py`, last section | 8 of 37 | `.venv` | the page's request, a plan and the run built from it, a failed plan, no plan during a run and no run during a plan, every spelling of all addresses, pruning, the v1 flag |
 
-All suites on 2026-12-03, after the last code change: `tests/` under the engine Python 637 passed and 12 skipped; `tests/` without the engine file under `.venv` 255 passed and 11 skipped. `bash -n scripts/*.sh` is clean.
+All suites on 2026-12-03, after the last code change (commit `1660a1b`, the Codex fixes): `tests/` under the engine Python 668 passed and 12 skipped; `tests/` without the engine file under `.venv` 273 passed and 11 skipped. Before the Codex fixes: 637 and 12, 255 and 11. `bash -n scripts/*.sh` is clean.
 
 Known answers used: two equal hosts get six and six layers; a host with half the memory gets at most what it holds; a faster host gets more layers when memory allows; a model that fits on the requester gives one rank; the group has `n_min` hosts with the requester; a TP group only when no pipeline fits; interleaving loses with a large contention factor; K is lowered to what the KV memory holds.
 Property tests: the dynamic program equals brute force on random costs; every feasible candidate passes `plan.plan` with K slots and every K the table marks as not fitting is rejected by it.
@@ -103,11 +103,14 @@ Property tests: the dynamic program equals brute force on random costs; every fe
 | 1 | 63 | 56 | `mutations_round1.json` |
 | 2, after seven new tests | 63 | 63 | `mutations_round2.json` |
 | 3, after the review fixes | 78 | 78 | `mutations_round3.json` |
+| 4, after the Codex fixes | 105 | 105 | `mutations_round4.json` |
 
 Missed in round 1, each now caught by a new test: the process bytes of a rank, the margins of the memory retry, the pair factor of a TP step, a pipe inside a table cell, the listener's close, the record of `--allow-extra-hosts`, a plan id that is a path.
 The mutations for the rule: a larger group may win on speed; the group need not hold the requester; the requester need not hold the first stage; never one rank; the search does not stop at the smallest group; `--allow-extra-hosts` always on; a TP group may win where a pipeline fits; the lowest objective wins; K is not lowered.
 
 Round 3 adds 15 faults for the review fixes of section 7: contention at K = 1, the five cache checks, bind `0`, the silent listener, the two checks of `--auto` with pairs, the pair work space, token counts by hand on the card, a plan during a run, two plans at once. Four older faults were rewritten because their target lines changed.
+
+Round 4 adds 27 faults for the Codex fixes of section 9, one or more per finding that was fixed. 11 older faults were rewritten because their target lines changed.
 
 The first run of the tool stopped at its baseline: the copy had no `scripts/` folder and a dashboard test needs it. That is the baseline check doing its work.
 
@@ -136,12 +139,14 @@ Not done from its list: the Plan button of the page is not greyed out while a ru
 
 ## 8. Final state
 
-- Tests: 637 passed, 12 skipped under the engine Python. 255 passed, 11 skipped under `.venv`. Both after commit `52250b0`.
-- Mutations: 78 of 78 caught (`mutations_round3.json`).
+This section is the state after the Codex review (section 9).
+
+- Tests: 668 passed, 12 skipped under the engine Python. 273 passed, 11 skipped under `.venv`. Both after commit `1660a1b`.
+- Mutations: 105 of 105 caught (`mutations_round4.json`).
 - The gate: failed, as registered. Nothing was fitted on session 11.
 - No process is left running. The dashboard preview was stopped. No port is open.
 - No torch was installed or upgraded. No old run folder was changed. Nothing binds `0.0.0.0`.
-- Pushed by Ohad from his terminal: `23d95e1..ee973b2` on `origin main`. My own push hung on the macOS keychain.
+- Pushed by Ohad from his terminal: `23d95e1..ee973b2` and `ee973b2..6a11d2b` on `origin main`. My own push hung on the macOS keychain. The commits after `6a11d2b` are not pushed yet.
 - The engine hash changed again with the review fixes. Every host needs `git pull`, and every cached profile is measured again on its next plan.
 
 Commits of this part, oldest first:
@@ -157,10 +162,51 @@ Commits of this part, oldest first:
 | `d2d7704` | mutation rounds 1 and 2, seven new tests |
 | `52250b0` | the fixes after the subagent review, with tests |
 | `f93d7dd` | the limits from the review, the gtx head time declared, the Codex request |
-| the commit of this file | mutation round 3, this record |
+| `ee973b2` | mutation round 3, this record |
+| `6a11d2b` | Ohad confirmed the TP reading of the rule |
+| `1660a1b` | the fixes after the Codex review, with tests |
+| the two commits after it | the backtest and the plan made again; the documents, the review, mutation round 4, section 9 of this record |
 
 Open for Ohad:
 
 1. The reading of the rule for TP (section 3): confirmed by Ohad on 2026-12-03, after this record was written. Nothing to change.
 2. `git pull` on the Air, gtx and pc before part 2.
 3. Paste the Codex review into `REVIEW_CODEX.md` when it comes.
+
+## 9. The Codex review
+
+Codex read the code at `6a11d2b` and wrote `REVIEW_CODEX.md`: 2 high, 11 medium and 6 low findings. It did not write the code. Its report is review input and nothing else. I reproduced every finding before I changed anything.
+
+**Its verdict on the gate.** It reproduced the registered failure on its own: median 32.22 percent, 106 of 108 pairs. It changed the measured times of all 48 scored runs in memory and the 16 predictions stayed the same, so no measured time of a scored run feeds its prediction. It adds two cautions. The 1.5B configs (E1) take their compute from a run of the same placement, so they test the compute model little. The git log gives the order of the commits, not the time of the first local run of the backtest.
+
+| # | finding | rated | reproduced | what I did |
+|---|---|---|---|---|
+| 1 | The search says nothing fits where the engine accepts a placement. Its byte model charged a TP rank more than the engine does. | high | yes: 1.5B on m5 1.32 GB and gtx 2.40 GB, the engine takes a TP split of 4 and 8 heads | Fixed. The search asks the engine planner for the bytes of every rank of a stage (`autoplan.rank_bytes_of`). Tested on that case and on 10 random pairs of hosts: whatever `plan.plan` accepts, the search finds. |
+| 2 | The simulated rate can exceed what a link carries. | high | yes: 330 tokens per second over a link that carries 99.8 | Fixed. A directed link carries one frame at a time. The same case now gives 99.7. |
+| 3 | With `--allow-extra-hosts` K was capped by the smaller group. | medium | yes | Fixed. The larger groups count when K is lowered. On the real planner K = 4 is now kept for 7B on m5 3.6 and gtx 3.0 GB with air. |
+| 4 | The cut search can prune the best split for long prompts. | medium | yes: a cut at 13.70 tokens per second was lost | Fixed for this cause: the front keeps the prefill time per further token as a third number. Still a front, not every split (limit in `docs/PLANNER.md` section 8). |
+| 5 | Distinct leaders of a TP group were dropped. | medium | yes | Fixed. Every member of a middle group leads once. The last stage sends nothing on, so it keeps one order. |
+| 6 | The head result of a one rank layout was credited one step late. | medium | yes | Fixed. In the test the times to the first token of two requests are 10 and 20 ms. |
+| 7 | With pairs a pipeline stage held both frames together. | medium | yes | Fixed. A pipeline stage takes them in turn. A TP stage waits for both. |
+| 8 | The first logits were not in the way back. | medium | yes | Fixed. `Shape.first_logits_bytes`, 2 bytes per vocabulary row, on the first step of a request, by share of the rows for a TP head. |
+| 9 | A plan was called feasible for a workload the coordinator refuses. | medium | yes | Fixed. The plan refuses a prompt over `prefill_max` or a request over the context, and K outside 1 to 256. Only with exact token counts. |
+| 10 | The card compared runs of other workloads with the same request count. | medium | yes | Fixed. A token workload is compared by a hash of its ordered lengths. No hash, no comparison: the rows stay blank. |
+| 11 | A run could start while a plan was being made. | medium | yes | Fixed. One lock for both in the dashboard. Tested in both directions. |
+| 12 | A cache entry that parses but lacks numbers broke the plan or gave zeros. | medium | yes | Fixed. `profile.complete` checks every number the planner reads. |
+| 13 | The pair factor mixes paired and single steps, and other workloads in the denominator. | medium | yes, from `calibration.json` | Not changed: the data for a clean factor does not exist. Stated in `docs/PLANNER.md` sections 6 and 8. The planner does not plan pairs. Part 2 needs one matched pair of runs. |
+| L1 | A failed plan left an older `placement_auto.yaml` in the folder. | low | yes | Fixed, with a test. |
+| L2 | "steady measured" in the backtest tables is a proxy. | low | yes | Not changed. Said in `BACKTEST.md` section 10. It is not a gate column. |
+| L3 | The busy time per host in the table used contention at K = 1. | low | yes | Fixed (`busy_ms(shared=k > 1)`), with a test. |
+| L4 | The docs said the fit had no interleaved run. It has one. | low | yes: `OVc_pair_il_off_r1` | The sentence is corrected in `docs/PLANNER.md` sections 6 and 8. |
+| L5 | `plan --help` imported torch. | low | yes | Fixed. The options moved to `autoargs.py`. Tested in a process where torch cannot be imported. |
+| L6 | The dashboard had its own check of the listen address. | low | yes | Fixed. It uses `transport.is_wildcard`. |
+
+Notes of the review that are now stated limits in `docs/PLANNER.md` section 8: a new GPU under the same host name and backend is not seen by the cache; a listener started over ssh can live up to its own 60 s after a failed probe; the all-reduce traffic does not queue with hop frames in the simulation.
+
+**What the fixes did to the numbers.** `BACKTEST.md` section 10. The gate tables of commit `6a11d2b` are kept. The backtest made again gives 32.0 percent (registered) and 19.0 percent (post hoc), with the same two pairs wrong. No prediction moved by more than 3 points. The session 11 plan is the same choice, P3 with 10, 12 and 6 layers, now at 17.68 predicted tokens per second (17.75 before).
+
+**What I could not check.** The same as before: no CUDA host and no second host were on. The engine's bytes for a CUDA rank come from `plan.plan`, which needs no GPU, so the search fix is tested. A planned run on more than one host is part 2.
+
+**Faults of my own on the way.** The first version of the new simulation tested `busy != 0`, which is true for `False`. A pair in one TP stage came back as two head events and broke up. Both were found by the tests before the commit.
+
+The engine hash changed again (`autoplan.py`, `card.py`, `profile.py`, `runconfig.py`, `__main__.py`, the new `autoargs.py`). Every host needs `git pull`, and every cached profile is measured again on its next plan.
