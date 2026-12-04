@@ -186,6 +186,89 @@ else
   log nvidia 'nvidia-smi'
 fi
 
+# ---- host inventory (session 13): CPU, cores, ISA flags, RAM, display adapters, power. Facts only, nothing is changed
+ISA=""
+if [ "$OS" = macos ]; then
+  CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
+  CORES_PHYS="$(sysctl -n hw.physicalcpu 2>/dev/null)"; CORES_LOG="$(sysctl -n hw.logicalcpu 2>/dev/null)"
+  CORES_PERF="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null)"
+  for f in FEAT_BF16 FEAT_I8MM FEAT_SME FEAT_FP16; do
+    [ "$(sysctl -n "hw.optional.arm.$f" 2>/dev/null)" = 1 ] && ISA="$ISA${ISA:+,}$f"
+  done
+  for f in avx2_0 avx512f; do
+    [ "$(sysctl -n "hw.optional.$f" 2>/dev/null)" = 1 ] && ISA="$ISA${ISA:+,}$f"
+  done
+  RAM_TOTAL="$(sysctl -n hw.memsize | awk '{printf "%.1f", $1/1073741824}')"
+  RAM_FREE="$(vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /Pages free/{f=$3} /Pages inactive/{i=$3} /Pages purgeable/{p=$3} END{printf "%.1f", (f+i+p)*ps/1073741824}')"
+  IGPU="$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model/{print $2; exit}')"
+  case "$(pmset -g batt 2>/dev/null | head -1)" in *"AC Power"*) POWER=ac ;; *"Battery Power"*) POWER=battery ;; *) POWER=unknown ;; esac
+  FREQ=""
+else
+  CPU_MODEL="$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)"
+  CORES_LOG="$(nproc 2>/dev/null)"
+  CORES_PHYS="$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | grep -c .)"
+  [ "${CORES_PHYS:-0}" = 0 ] && CORES_PHYS="$(awk -F': ' '/^cpu cores/{print $2; exit}' /proc/cpuinfo)"
+  CORES_PERF=""
+  FLAGS=" $(awk -F': ' '/^flags/{print $2; exit}' /proc/cpuinfo) "
+  for f in avx2 fma f16c avx512f avx512bw avx512_vnni avx_vnni avx512_bf16 avx512_fp16 amx_tile amx_bf16 amx_int8; do
+    case "$FLAGS" in *" $f "*) ISA="$ISA${ISA:+,}$f" ;; esac
+  done
+  RAM_TOTAL="$(awk '/^MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)"
+  RAM_FREE="$(awk '/^MemAvailable/{printf "%.1f", $2/1048576}' /proc/meminfo)"
+  IGPU="$(lspci -nn 2>/dev/null | grep -iE 'vga|3d controller|display' | sed 's/^[^ ]* //' | tr '\n' ';' | sed 's/;$//')"
+  POWER=unknown
+  for f in /sys/class/power_supply/A*/online; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" = 1 ]; then POWER=ac; else POWER=battery; fi
+  done
+  if [ "$WSL" = 1 ]; then
+    [ -e /dev/dxg ] && fact wsl_dxg 1
+    if [ -n "$EXTRA" ] && [ -f "$EXTRA" ]; then
+      IGPU="$(tr -d '\r' <"$EXTRA" | sed -n 's/^fact win_video=//p' | head -1)"
+      WP="$(tr -d '\r' <"$EXTRA" | sed -n 's/^fact win_power=//p' | head -1)"; [ -n "$WP" ] && POWER="$WP"
+    fi
+  fi
+  FREQ="$(awk -F': ' '/^cpu MHz/{printf "%.0f", $2; exit}' /proc/cpuinfo)"
+  log cpu 'lscpu | head -30; grep -E "^(MemTotal|MemAvailable|SwapTotal)" /proc/meminfo; lspci -nn 2>/dev/null | grep -iE "vga|3d|display"; ls -l /dev/dxg /dev/dri 2>&1 | head'
+fi
+fact cpu_model "$CPU_MODEL"; fact cpu_physical_cores "$CORES_PHYS"; fact cpu_logical "$CORES_LOG"; fact cpu_perf_cores "${CORES_PERF:-}"
+fact cpu_isa "$ISA"; fact cpu_mhz "${FREQ:-}"; fact ram_total_gb "$RAM_TOTAL"; fact ram_free_gb "$RAM_FREE"; fact igpu "$IGPU"; fact power "$POWER"
+check cpu PASS "$CPU_MODEL, $CORES_PHYS physical cores ($CORES_LOG logical), ISA: ${ISA:-none of the listed}, RAM $RAM_FREE of $RAM_TOTAL GiB free"
+if [ -n "$IGPU" ]; then check gpu_adapters PASS "$IGPU"; else check gpu_adapters SKIP "no display adapter listed (lspci missing, or WSL2 without the Windows facts)"; fi
+case "$POWER" in
+  ac) check power PASS "on AC power" ;;
+  battery) check power FAIL "on battery. Plug in the charger: a run on battery is marked invalid" ;;
+  *) check power SKIP "could not tell AC from battery" ;;
+esac
+# torch side of the inventory: threads, memory bandwidth, every device torch sees. Called once torch imports
+host_probe() {
+  HP="$("$PY" - 2>/dev/null <<'PYEOF'
+import time, torch
+n = 256 << 20
+a = torch.ones(n // 4, dtype=torch.float32); b = torch.empty_like(a)
+cp = rd = 0.0
+for _ in range(5):
+    t = time.perf_counter(); b.copy_(a); cp = max(cp, n / (time.perf_counter() - t))
+    t = time.perf_counter(); a.sum(); rd = max(rd, n / (time.perf_counter() - t))
+xpu = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
+name = ""
+if xpu:
+    try: name = torch.xpu.get_device_name(0)
+    except Exception: name = "unknown"
+print("PROBE|%d|%.1f|%.1f|%d|%d|%d|%s" % (torch.get_num_threads(), cp / 1e9, rd / 1e9, torch.cuda.is_available(), xpu,
+      torch.backends.mps.is_available(), name))
+PYEOF
+)"
+  HP="$(echo "$HP" | grep '^PROBE|' | tail -1)"
+  if [ -z "$HP" ]; then check mem_bandwidth SKIP "the torch probe did not run"; return; fi
+  fact torch_threads "$(echo "$HP" | cut -d'|' -f2)"; fact mem_copy_gbs "$(echo "$HP" | cut -d'|' -f3)"; fact mem_read_gbs "$(echo "$HP" | cut -d'|' -f4)"
+  fact torch_cuda "$(echo "$HP" | cut -d'|' -f5)"; fact torch_xpu "$(echo "$HP" | cut -d'|' -f6)"; fact torch_mps "$(echo "$HP" | cut -d'|' -f7)"
+  fact xpu_name "$(echo "$HP" | cut -d'|' -f8)"
+  check mem_bandwidth PASS "copy $(echo "$HP" | cut -d'|' -f3) GB/s, read $(echo "$HP" | cut -d'|' -f4) GB/s, with $(echo "$HP" | cut -d'|' -f2) torch threads (256 MiB of float32)"
+  if [ "$(echo "$HP" | cut -d'|' -f6)" = 1 ]; then check torch_xpu PASS "torch sees an XPU device: $(echo "$HP" | cut -d'|' -f8)"
+  elif [ "$DEVICE" = cpu ]; then check torch_xpu SKIP "this torch build sees no XPU device; the machine joins as cpu (docs/BACKENDS_TORCH.md)"; fi
+}
+
 # ---- python venv and torch
 torch_ok() { [ -x "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; }
 TORCH_PIP=ok
@@ -205,6 +288,7 @@ if [ "$INSTALL" = 1 ] && ! torch_ok; then
     "$PY" -m pip install -q -U pip >>"$LOGS" 2>&1
     SPEC="torch"; [ -n "$TORCH_VERSION" ] && SPEC="torch==$TORCH_VERSION"
     if [ "$OS" = linux ] && have nvidia-smi; then "$PY" -m pip install -q "$SPEC" --index-url "$TORCH_INDEX" >>"$LOGS" 2>&1 || TORCH_PIP=failed
+    elif [ -n "$TORCH_INDEX" ]; then fact torch_index "$TORCH_INDEX"; "$PY" -m pip install -q "$SPEC" --index-url "$TORCH_INDEX" >>"$LOGS" 2>&1 || TORCH_PIP=failed
     else "$PY" -m pip install -q "$SPEC" >>"$LOGS" 2>&1 || TORCH_PIP=failed; fi
   fi
 fi
@@ -218,6 +302,7 @@ EOF
 )"
   T="$(echo "$T" | tail -1)"; TDEV="$(echo "$T" | awk '{print $2}')"
   fact python "$PY"; fact torch "$T"
+  host_probe
   case "$T" in
     *bf16_ok*)
       if [ "$TDEV" = "$DEVICE" ]; then check torch PASS "$T"

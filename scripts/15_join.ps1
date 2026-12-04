@@ -92,12 +92,25 @@ if (-not $Check) {
   Chk win_power FIXED "no sleep, hibernate or display-off on AC power"
 }
 $batt = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
-if ($batt -and $batt.BatteryStatus -eq 1) { Chk win_ac FAIL "running on battery. Plug in the charger" } else { Chk win_ac PASS "on AC power" }
+if ($batt -and $batt.BatteryStatus -eq 1) { Fact win_power battery; Chk win_ac FAIL "running on battery. Plug in the charger" } else { Fact win_power ac; Chk win_ac PASS "on AC power" }
+Fact win_power_plan ((powercfg /getactivescheme) -replace '^.*GUID:\s*', '')
+
+# ---- host inventory (session 13): CPU, memory, display adapters. Facts only
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$os = Get-CimInstance Win32_OperatingSystem
+if ($cpu) { Fact win_cpu $cpu.Name.Trim(); Fact win_cores $cpu.NumberOfCores; Fact win_logical $cpu.NumberOfLogicalProcessors }
+if ($os) { Fact win_ram_gb ([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)); Fact win_ram_free_gb ([math]::Round($os.FreePhysicalMemory / 1MB, 1)) }
+$video = @(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) [$($_.AdapterCompatibility), driver $($_.DriverVersion)]" })
+Fact win_video ($video -join '; ')
+if ($txt -match '(?im)^\s*memory\s*=\s*(\S+)') { Fact wsl_memory_limit $Matches[1] } else { Fact wsl_memory_limit "default (half of the Windows memory)" }
+if ($cpu -and $os) { Chk win_inventory PASS "$($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)) GB RAM; display: $($video -join '; ')" }
 
 # ---- GPU driver
 $gpu = $null
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { $gpu = (& nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null | Select-Object -First 1) }
-if ($gpu) { Fact win_gpu $gpu; Chk win_gpu PASS $gpu } else { Chk win_gpu FAIL "nvidia-smi not found or no GPU. Install the NVIDIA Windows driver" }
+if ($gpu) { Fact win_gpu $gpu; Chk win_gpu PASS $gpu }
+elseif ($video -match 'NVIDIA') { Chk win_gpu FAIL "an NVIDIA adapter is listed but nvidia-smi is not found. Install the NVIDIA Windows driver" }
+else { Chk win_gpu SKIP "no NVIDIA GPU. The machine joins as a CPU worker, or XPU when torch sees one (docs/BACKENDS_TORCH.md)" }
 
 # ---- WSL
 $distros = @()

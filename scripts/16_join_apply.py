@@ -429,9 +429,31 @@ def gguf_commands(target, rels, sizes, hashes):
     return out
 
 
+INVENTORY = (("cpu_model", "CPU"), ("cpu_physical_cores", "physical cores"), ("cpu_isa", "ISA flags"), ("ram_total_gb", "RAM GiB"),
+             ("ram_free_gb", "RAM free GiB"), ("mem_copy_gbs", "memory copy GB/s"), ("igpu", "display adapters"), ("power", "power"),
+             ("torch", "torch"), ("torch_xpu", "torch sees XPU"), ("xpu_name", "XPU device"))
+
+
+def inventory_lines(facts):
+    """The host inventory of a report (session 13), and what it means for the backend of the peer."""
+    out = ["  %s: %s" % (label, facts[k]) for k, label in INVENTORY if facts.get(k)]
+    if not out:
+        return []
+    if facts.get("device") == "cpu":
+        if facts.get("torch_xpu") == "1":
+            out.append("  backend: cpu is written. This torch sees an XPU device: set 'backend: xpu' in peers.yaml to use it (docs/BACKENDS_TORCH.md)")
+        else:
+            out.append("  backend: cpu. This torch build sees no XPU device (docs/BACKENDS_TORCH.md says what an Intel iGPU needs)")
+    if facts.get("power") == "battery":
+        out.append("  the machine was on battery: a run on battery is marked invalid")
+    return ["inventory:"] + out
+
+
 def cmd_apply(args):
     facts, checks = summarize(args.report)
     validate(facts, checks, args.force)
+    for line in inventory_lines(facts):
+        print(line)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.peer):
         sys.exit("--peer must be a simple name")
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
