@@ -26,9 +26,9 @@ from ...placement.cost import Constants, HostProfile, Link, Shape, World
 from ...placement.search import GB, Host, ModelBytes, Options, Result, search
 from . import profile as prof
 from . import runconfig
-from .devices import mode_cost, mode_token, rank_modes, shared_ram, split_token
+from .devices import SHARED_RAM, mode_cost, mode_token, rank_modes, shared_ram, split_token
 from .autoargs import add_arguments  # noqa: F401 - the name callers know
-from .plan import (MAX_SLOTS, MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
+from .plan import (GGUF_READER_BYTES, MAX_SLOTS, MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
                    placement_from_dict, plan, workspace_bytes)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -138,7 +138,15 @@ def model_bytes(model: str, d: Dims, opt: Options, pair: bool = False) -> ModelB
     return ModelBytes(model=model, layer_bytes=tuple(layer), kv_layer_bytes=d.n_kv_heads * d.kv_cache_per_head(opt.max_seq_len),
                       embed_bytes=d.vocab * u.embed_row, head_bytes=d.vocab * u.head_row, workspace_bytes=ws,
                       head_extra_bytes=ws_head - ws + 2 * d.hidden, tied=d.tied, n_heads=d.n_heads, n_kv_heads=d.n_kv_heads,
-                      head_unit=hu, process_bytes=dict(PROCESS_OVERHEAD), mps_floor=MPS_HEAP, rank_bytes=rank_bytes_of(d, opt, pair))
+                      head_unit=hu, process_bytes=process_bytes_of(d), mps_floor=MPS_HEAP, rank_bytes=rank_bytes_of(d, opt, pair))
+
+
+def process_bytes_of(d: Dims, device: str | None = None):
+    """What a rank process costs its host beyond its tensors, per device kind, as plan.host_totals counts it: the
+    process, and for a cpu or xpu rank of a GGUF model what the reader keeps. With `device`: the number of that one."""
+    extra = GGUF_READER_BYTES if d.quant is not None else 0
+    table = {k: v + (extra if k in SHARED_RAM else 0) for k, v in PROCESS_OVERHEAD.items()}
+    return table if device is None else table.get(device.split(":")[0], 0)
 
 
 def verifier(d: Dims, pair: bool = False):
@@ -208,10 +216,10 @@ def measure_profiles(hosts: list, peers: dict, shape: dict, devices: dict, repro
         if tv is None:
             raise RuntimeError(f"host {h} does not answer (ssh, or its engine python): no profile. Use --profiles FILE for hosts that are off")
         py = peer.get("python") or sys.executable
-        if not (modes or {}).get(h):
-            out[h] = prof.cached(h, peer, py, shape, devices[h], eh, tv, reprofile, root, log=log)
-            continue
         threads = peer.get("threads") if devices[h].split(":")[0] == "cpu" else None
+        if not (modes or {}).get(h):        # the thread count of a cpu peer is part of its profile in every mode, as in its runs
+            out[h] = prof.cached(h, peer, py, prof.mode_shape(shape, None, None, threads), devices[h], eh, tv, reprofile, root, log=log)
+            continue
         out[h] = {m: prof.cached(h, peer, py, prof.mode_shape(shape, m[0] if m[0] != shape["dtype"] else None, m[1], threads),
                                  devices[h], eh, tv, reprofile, root, log=log) for m in modes[h]}
     return out
@@ -381,7 +389,7 @@ def search_modes(by_mode: dict, host_list: list, devices: dict, raw_profiles: di
                  run, mb: ModelBytes) -> tuple:
     """The search with a compute mode for every cpu and xpu host. Two tries at most: every such host in the first mode
     of devices.rank_modes (the least memory among the modes within 10 percent of its fastest), and every such host in
-    the mode that holds the least memory. The try whose chosen layout has the higher objective wins; a try without a
+    the mode that holds the least memory. The try that needs fewer hosts wins, then the higher objective; a try without a
     feasible layout loses. `run(host_list, model bytes, world)` is the search. Returns (result, world, the profiles
     of the modes used, {host: {"chosen", "why", "ms_per_layer"}})."""
     ms = {h: {m: sum(prof.per_layer(p, "decode_ms", dims.n_layers)) / dims.n_layers for m, p in pm.items()} for h, pm in by_mode.items()}
@@ -393,12 +401,14 @@ def search_modes(by_mode: dict, host_list: list, devices: dict, raw_profiles: di
         tok = {h: mode_token(devices[h], m[0] if m[0] != wire else None, m[1]) for h, m in pick.items()}
         hl = [Host(h.name, tok.get(h.name, h.device), h.budget_gb) for h in host_list]
         profs = {h: (by_mode[h][pick[h]] if h in pick else p) for h, p in raw_profiles.items()}
-        mbx = dataclasses.replace(mb, process_bytes={**mb.process_bytes, **{t: PROCESS_OVERHEAD.get(devices[h].split(":")[0], 0) for h, t in tok.items()}})
+        mbx = dataclasses.replace(mb, process_bytes={**mb.process_bytes, **{t: process_bytes_of(dims, devices[h]) for h, t in tok.items()}})
         wx = World({h: host_profile(h, profs[h], dims.n_layers) for h in profs}, links, Shape(dims.n_layers, dims.hidden, first_logits_bytes=dims.vocab * 2), const)
         res = run(hl, mbx, wx)
         score = res.chosen.objective if res.chosen is not None and res.chosen.objective is not None else -1.0
-        if best is None or score > best[0]:
-            best = (score, res, wx, profs, pick)
+        # the rule of the planner first: a try that needs fewer hosts wins before any rate is compared
+        key = (0 if res.chosen is not None else 1, getattr(res, "n_min", None) or 0, -score)
+        if best is None or key < best[0]:
+            best = (key, res, wx, profs, pick)
     _, res, wx, profs, pick = best
     why = {h: ("the least memory among the modes within 10 percent of its fastest" if pick is first else
                "the mode that holds the least memory: the faster mode gave no better layout") for h in pick}

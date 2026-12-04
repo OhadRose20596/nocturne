@@ -23,15 +23,27 @@ ISA_ARM = ("FEAT_BF16", "FEAT_I8MM", "FEAT_SME", "FEAT_FP16")
 BANDWIDTH_BYTES = 256 << 20
 PREFILL_TOKENS = 64
 DEFAULT_SHAPE = {"hidden": 3584, "intermediate": 18944}      # Qwen2.5 7B, when the caller names no model
-POWERSHELL = "powershell.exe"
+POWERSHELL = ("powershell.exe", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+ON_BATTERY = (1, 4, 5)        # Win32_Battery.BatteryStatus: discharging, low, critical
+CALL_BUDGET_S = 20.0          # one dtype and token count of matmul_ms: no more repeats once this much time is spent
 
 
 def _out(argv: list, timeout: float = 8.0) -> str:
+    """stdout of a command, whatever its exit code (a query whose last line failed still printed the others), in any
+    code page (a localized Windows prints names the default decoder refuses). Empty when it did not run."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return ""
-    return r.stdout if r.returncode == 0 else ""
+    return (r.stdout or b"").decode("utf-8", errors="replace")
+
+
+def powershell() -> str | None:
+    """powershell.exe from inside WSL2: on the PATH, or at its fixed place (an ssh session often has no Windows PATH)."""
+    for p in POWERSHELL:
+        if shutil.which(p) or os.path.exists(p):
+            return p
+    return None
 
 
 def _read(path: str) -> str:
@@ -72,6 +84,22 @@ def pmset_therm(text: str) -> dict:
     return {"cpu_speed_limit": lim, "throttled": (lim < 100) if lim is not None else None}      # no line: pmset recorded no limit, not known
 
 
+def linux_power(supplies: dict) -> str:
+    """ac, battery or unknown from the entries of /sys/class/power_supply ({name: {"type", "online", "status"}}).
+    A battery that discharges decides; else any supply that is online (Mains, or USB for a USB-C charger); else a
+    battery that charges or is full; else a mains entry that is offline."""
+    bat = [v.get("status", "") for v in supplies.values() if v.get("type") == "Battery"]
+    if "Discharging" in bat:
+        return "battery"
+    if any(v.get("online") == "1" for v in supplies.values() if v.get("type") != "Battery"):
+        return "ac"
+    if any(b in ("Charging", "Full", "Not charging") for b in bat):
+        return "ac"
+    if any(v.get("type") == "Mains" and v.get("online") == "0" for v in supplies.values()):
+        return "battery"
+    return "unknown"
+
+
 def cpu_mhz(cpuinfo: str) -> dict:
     v = [float(x) for x in re.findall(r"^cpu MHz\s*:\s*([\d.]+)", cpuinfo, re.M)]
     return {"mean_mhz": sum(v) / len(v) if v else None, "max_mhz": max(v) if v else None}
@@ -89,19 +117,21 @@ def windows_state(text: str) -> dict:
 
     status = num("battery_status")
     perf, nominal = num("perf_percent"), num("max_mhz")
-    return {"power": "unknown" if "battery_status" not in kv else "ac" if status is None or status != 1 else "battery",
+    return {"power": "unknown" if "battery_status" not in kv else "battery" if status in ON_BATTERY else "ac",
             "plan": kv.get("plan") or None, "perf_percent": perf, "max_mhz": nominal,
             "mhz": nominal * perf / 100 if perf is not None and nominal is not None else None}
 
 
-# battery_status is empty on a machine without a battery, 1 while it discharges. perf_percent is the share of the
-# nominal frequency the cores run at now (above 100 with turbo, below it when the OS or the firmware holds them back).
+# battery_status is empty on a machine without a battery; 1, 4 and 5 mean it discharges (4 low, 5 critical).
+# perf_percent is the share of the nominal frequency the cores run at now (above 100 with turbo, below it when the OS
+# or the firmware holds them back, and also on an idle CPU). The counter has a localized name on some systems: a
+# failure there leaves perf_percent empty and keeps the other lines.
 WINDOWS_QUERY = ("$b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; "
                  "'battery_status=' + $b.BatteryStatus; "
                  "'plan=' + ((powercfg /getactivescheme) -replace '^.*GUID:\\s*', ''); "
                  "'max_mhz=' + (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed; "
-                 "'perf_percent=' + [math]::Round((Get-Counter '\\Processor Information(_Total)\\% Processor Performance' "
-                 "-ErrorAction SilentlyContinue).CounterSamples[0].CookedValue, 1)")
+                 "try { 'perf_percent=' + [math]::Round((Get-Counter '\\Processor Information(_Total)\\% Processor Performance' "
+                 "-ErrorAction Stop).CounterSamples[0].CookedValue, 1) } catch { 'perf_percent=' }")
 
 
 # ---- the light part: no torch --------------------------------------------------------------------------------------------
@@ -144,20 +174,23 @@ def power_and_frequency(notes: list) -> dict:
                      "of pmset, and None when pmset has recorded no CPU power status")
         return out
     if is_wsl():
-        w = windows_state(_out([POWERSHELL, "-NoProfile", "-Command", WINDOWS_QUERY], 20.0)) if shutil.which(POWERSHELL) else None
+        ps = powershell()
+        w = windows_state(_out([ps, "-NoProfile", "-Command", WINDOWS_QUERY], 20.0)) if ps else None
         if w and (w["power"] != "unknown" or w["perf_percent"] is not None):
             out.update(w, source="Windows, asked from WSL2 through powershell.exe")
-            if w["perf_percent"] is not None:
-                out["throttled"] = w["perf_percent"] < 100
-                notes.append("WSL2: throttled means the Windows counter '% Processor Performance' is below 100 at this moment, "
-                             "which is also true of an idle CPU on a power saving plan; compare the start and the end of the run")
-            return out
-        notes.append("WSL2 without Windows interop (powershell.exe): no power state, no frequency")
+            notes.append("WSL2: perf_percent is the Windows counter '% Processor Performance' at this moment. It is below 100 on an "
+                         "idle CPU too, so it is reported and throttled stays unknown")
+            if out["power"] != "unknown":
+                return out
+        else:
+            notes.append("WSL2: powershell.exe gave no answer (no Windows interop in this session?): no Windows power plan, no frequency")
+    base = "/sys/class/power_supply"
+    sup = {n: {k: _read(f"{base}/{n}/{k}").strip() for k in ("type", "online", "status")}
+           for n in (sorted(os.listdir(base)) if os.path.isdir(base) else [])}
+    if out["power"] == "unknown":
+        out["power"] = linux_power(sup)
+    if out["source"]:                       # WSL2 with an answer from Windows: the frequency of /proc/cpuinfo there is the nominal one
         return out
-    for base in ("/sys/class/power_supply",):
-        for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
-            if _read(f"{base}/{name}/type").strip() == "Mains":
-                out["power"] = "ac" if _read(f"{base}/{name}/online").strip() == "1" else "battery"
     out["plan"] = _read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").strip() or None
     cur = [int(_read(p)) for p in _glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq") if _read(p).strip().isdigit()]
     mx = [int(_read(p)) for p in _glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq") if _read(p).strip().isdigit()]
@@ -184,10 +217,19 @@ def _glob(pattern: str) -> list:
 
 
 def light() -> dict:
+    """Each part by itself: a part that fails is None with a note, so the free RAM is reported even when the power
+    query of this OS breaks."""
     notes: list = []
+
+    def part(name, fn):
+        try:
+            return fn()
+        except Exception as e:      # noqa: BLE001
+            notes.append(f"{name} could not be read: {type(e).__name__}: {str(e)[:120]}")
+            return None
     return {"time": time.time(), "host": platform.node().split(".")[0], "os": platform.system(), "release": platform.release(),
-            "machine": platform.machine(), "wsl": is_wsl(), "ram": ram(), "cpu": cpu(), "state": power_and_frequency(notes),
-            "notes": notes}
+            "machine": platform.machine(), "wsl": part("wsl", is_wsl), "ram": part("ram", ram), "cpu": part("cpu", cpu),
+            "state": part("state", lambda: power_and_frequency(notes)), "notes": notes}
 
 
 def throttled_during(start: dict | None, end: dict | None) -> bool | None:
@@ -201,14 +243,20 @@ def throttled_during(start: dict | None, end: dict | None) -> bool | None:
 
 
 def validity(probes: dict, allow_battery: bool = False) -> dict:
-    """{"valid", "reasons"} of a run from the light probes of its hosts ({host: {"start": probe, "end": probe}}).
-    A host on battery at either end makes the run invalid for measurement, unless the operator forced it."""
-    reasons, forced = [], []
+    """{"valid", "reasons", "forced", "unknown"} of a run from the light probes of its hosts
+    ({host: {"start": probe, "end": probe}}). A host on battery at either end makes the run invalid for measurement,
+    unless the operator forced it. A host whose power state was not read (a probe that failed, an OS that does not
+    say) is listed in `unknown`: the run stays valid and is not proven to be."""
+    reasons, forced, unknown = [], [], []
     for host, p in sorted(probes.items()):
-        on_battery = [w for w in ("start", "end") if ((p.get(w) or {}).get("state") or {}).get("power") == "battery"]
+        power = {w: ((p.get(w) or {}).get("state") or {}).get("power") for w in ("start", "end")}
+        on_battery = [w for w in ("start", "end") if power[w] == "battery"]
         if on_battery:
             (forced if allow_battery else reasons).append(f"{host} ran on battery (seen at the {' and the '.join(on_battery)} of the run)")
-    return {"valid": not reasons, "reasons": reasons, "forced": forced}
+        blind = [w for w in ("start", "end") if power[w] not in ("ac", "battery")]
+        if blind and not on_battery:
+            unknown.append(f"{host}: power state not read at the {' and the '.join(blind)} of the run")
+    return {"valid": not reasons, "reasons": reasons, "forced": forced, "unknown": unknown}
 
 
 # ---- the torch part ------------------------------------------------------------------------------------------------------
@@ -223,26 +271,33 @@ def bandwidth(torch, nbytes: int = BANDWIDTH_BYTES, repeats: int = 5) -> dict:
     return {"copy_gb_per_s": cp / 1e9, "read_gb_per_s": rd / 1e9, "bytes": nbytes, "threads": torch.get_num_threads()}
 
 
-def matmul_ms(torch, device: str, hidden: int, intermediate: int, dtypes, repeats: int = 7) -> dict:
+def matmul_ms(torch, device: str, hidden: int, intermediate: int, dtypes, repeats: int = 7, budget_s: float = CALL_BUDGET_S) -> dict:
     """Median ms of the largest product of a layer (the MLP up projection, [intermediate, hidden]) per dtype: for one
-    token and for PREFILL_TOKENS tokens. A dtype the device cannot multiply is None with its error."""
+    token and for PREFILL_TOKENS tokens. A dtype the device cannot multiply is None with its error. A dtype and token
+    count that used up `budget_s` stops there and is listed in `cut_short`, so a CPU without a kernel for a dtype does
+    not hold the preflight of a run for minutes."""
     import statistics
     from . import devices
     from torch.nn import functional as F
-    out = {"decode": {}, "prefill": {}, "errors": {}, "shape": [intermediate, hidden], "prefill_tokens": PREFILL_TOKENS}
+    out = {"decode": {}, "prefill": {}, "errors": {}, "cut_short": [], "shape": [intermediate, hidden], "prefill_tokens": PREFILL_TOKENS}
     for name in dtypes:
         dt = getattr(torch, name)
         try:
             w = (torch.randn(intermediate, hidden) * 0.02).to(dt).to(device)
             for key, T in (("decode", 1), ("prefill", PREFILL_TOKENS)):
                 x = torch.randn(T, hidden).to(dt).to(device)
-                times = []
+                times, t0 = [], time.perf_counter()
                 for i in range(repeats + 2):
                     t = time.perf_counter()
                     F.linear(x, w)
                     devices.synchronize(device, torch)
-                    if i >= 2:
-                        times.append(time.perf_counter() - t)
+                    dt_s = time.perf_counter() - t
+                    spent = time.perf_counter() - t0
+                    if i >= 2 or spent > budget_s:         # a dtype without a fast kernel: the calls so far are the answer
+                        times.append(dt_s)
+                    if spent > budget_s:
+                        out["cut_short"].append(f"{name} {key}: {len(times)} timed call(s), {spent:.1f} s")
+                        break
                 out[key][name] = statistics.median(times) * 1e3
             del w
         except Exception as e:              # noqa: BLE001 - a dtype without a kernel on this device is a result, not a failure

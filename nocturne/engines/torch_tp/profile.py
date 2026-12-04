@@ -274,8 +274,9 @@ def bench(shape: dict, device: str, repeats: int = REPEATS, contend: bool = True
                 del model
         out = {"host": socket.gethostname().split(".")[0], "device": device, "torch": torch.__version__, "engine_sha256": engine_hash_local(),
                "time": time.time(), "shape_key": shape_key(shape), "kinds": kinds, "step_ms": statistics.median(fixed),
-               "kv_len": KV_LEN, "prefill_tokens": PREFILL_TOKENS, "repeats": repeats,
-               "compute_dtype": shape["dtype"], "resident": "dense" if dn else "chunked", "torch_threads": torch.get_num_threads()}
+               "kv_len": KV_LEN, "prefill_tokens": PREFILL_TOKENS, "repeats": repeats}
+        if shape.get("compute_dtype") or shape.get("resident") or shape.get("threads"):       # a mode (session 13) names what it ran in
+            out.update(compute_dtype=shape["dtype"], resident="dense" if dn else "chunked", torch_threads=torch.get_num_threads())
         out.update(_contention(first[0], shape, first[1], device, contend_s) if contend else {"contention": None})
         model = first[0]
         V = shape["vocab"]

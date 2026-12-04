@@ -712,6 +712,10 @@ class RankRuntime:
         if self.rec is not None and run_dir:
             self.rec.write(run_dir)
 
+    def wire_logits(self, lg):
+        """Logits as they leave the rank: in the dtype of the run, also when the rank is the coordinator's own."""
+        return lg.to(self.wire) if self.cast else lg
+
     def metrics(self) -> dict:
         self.flush()
         m = {"name": self.spec.name, "gid": self.spec.gid, "host": self.spec.host, "device": self.device,
@@ -750,7 +754,7 @@ class RankRuntime:
         dec = (len(unit[0]) if unit[0] is not None else unit[1].shape[0]) == 1
         if isinstance(res, AsyncHead):
             pair = self.sender.copy(res.pair)
-            lg = self.sender.copy(res.logits.to(self.wire) if self.cast else res.logits) if flags & FLAG_LOGITS else None
+            lg = self.sender.copy(self.wire_logits(res.logits)) if flags & FLAG_LOGITS else None
             self.sender.head(pair, lg, self.ctl, flags >> SLOT_SHIFT, self.spec.head_rows, dec, self.specs[0].name)
             self.sender.free(pair)
             if lg is not None:
@@ -761,7 +765,7 @@ class RankRuntime:
             raise ValueError(f"token index {idx} does not fit the head frame ({IDX_MASK} at most)")
         aux0 = idx | (flags >> SLOT_SHIFT) << SLOT_SHIFT
         if flags & FLAG_LOGITS:
-            lc = (lg.to(self.wire) if self.cast else lg).contiguous().cpu()
+            lc = self.wire_logits(lg).contiguous().cpu()
             wire, dt = _host_bytes(lc)
             self.ctl.send(transport.KIND_HEAD, wire, dt, tuple(lc.shape), aux0=aux0, aux1=f32_bits(val), decode=dec)
         else:
@@ -1187,7 +1191,7 @@ class Coordinator:
         if res is not None:
             cands.append((res[0], res[1]))
             if want_logits:
-                parts.append((self.specs[0].head_rows[0], res[2].float().cpu()))
+                parts.append((self.specs[0].head_rows[0], self.rank.wire_logits(res[2]).float().cpu()))
         for s in self.head_remote:
             kind, payload, dtype, shape, aux0, aux1 = self.ctl[s.gid].recv()
             if kind == transport.KIND_ERROR:
@@ -1333,7 +1337,7 @@ class Coordinator:
             if res is not None:
                 st["cands"].append((res[0], res[1]))
                 if st["want_logits"]:
-                    st["parts"].append((self.specs[0].head_rows[0], res[2].float().cpu()))
+                    st["parts"].append((self.specs[0].head_rows[0], self.rank.wire_logits(res[2]).float().cpu()))
             if len(st["cands"]) == n_heads:
                 complete(s)
 

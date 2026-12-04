@@ -33,8 +33,32 @@ OLD_SPEC_KEYS = {"name", "gid", "stage", "stage_name", "group_rank", "group_size
 def fake_torch(calls):
     ns = types.SimpleNamespace
     return ns(mps=ns(synchronize=lambda: calls.append(("mps", None)), current_allocated_memory=lambda: 11, driver_allocated_memory=lambda: 22),
-              cuda=ns(synchronize=lambda d=None: calls.append(("cuda", d)), memory_allocated=lambda: 33, memory_reserved=lambda: 44),
+              cuda=ns(synchronize=lambda d=None: calls.append(("cuda", d)), memory_allocated=lambda d: {"cuda:0": 33, "cuda:1": 34}[d],
+                      memory_reserved=lambda d: {"cuda:0": 44, "cuda:1": 45}[d]),
               xpu=ns(synchronize=lambda d=None: calls.append(("xpu", d)), memory_allocated=lambda d=None: 55, memory_reserved=lambda d=None: 66))
+
+
+@pytest.fixture(autouse=True)
+def torch_threads_as_before():
+    """A rank with `threads` sets the thread count of this process: put it back, so later tests run as they would alone."""
+    before = torch.get_num_threads()
+    yield
+    torch.set_num_threads(before)
+
+
+@pytest.fixture
+def frame_dtypes(monkeypatch):
+    """The dtype label of every tensor frame any rank of this process sends: [(kind name, dtype)]."""
+    from nocturne.engines.torch_tp import transport
+    seen = []
+    real = transport.Link.send
+
+    def send(self, kind, payload=b"", dtype=None, *a, **kw):
+        if kind in (transport.KIND_HIDDEN, transport.KIND_HEAD, transport.KIND_ALLREDUCE) and dtype is not None:
+            seen.append((transport.KIND_NAMES.get(kind, kind), dtype))
+        return real(self, kind, payload, dtype, *a, **kw)
+    monkeypatch.setattr(transport.Link, "send", send)
+    return seen
 
 
 # ---- the device helper ---------------------------------------------------------------------------------------------------
@@ -61,6 +85,7 @@ def test_memory_keeps_the_keys_of_mps_and_cuda_and_gives_real_numbers_for_cpu_an
     t = fake_torch([])
     assert devices.memory("mps", t) == {"current_allocated_bytes": 11, "driver_allocated_bytes": 22}
     assert devices.memory("cuda:0", t) == {"current_allocated_bytes": 33, "driver_allocated_bytes": 44}
+    assert devices.memory("cuda:1", t) == {"current_allocated_bytes": 34, "driver_allocated_bytes": 45}      # the rank's own card
     assert devices.memory("xpu", t) == {"current_allocated_bytes": 55, "driver_allocated_bytes": 66, "memory_source": "torch.xpu allocator"}
     cpu = devices.memory("cpu", object(), rss=lambda: 777)
     assert cpu == {"current_allocated_bytes": 777, "driver_allocated_bytes": None, "memory_source": "process RSS (psutil)"}
@@ -245,7 +270,7 @@ def run_pp(model_dir, placement, dtype="bfloat16", n_tokens=6, ids=(5, 17, 99, 3
     return specs, res, m, decode_frames(m)
 
 
-def test_a_float32_cpu_rank_keeps_the_wire_dtype_and_loads_what_was_planned(tmp_path):
+def test_a_float32_cpu_rank_keeps_the_wire_dtype_and_loads_what_was_planned(tmp_path, frame_dtypes):
     d = write_tiny_model(tmp_path / "t")
     pts = free_ports(4)
     two = lambda a, b, **mode: P(st("s0", (0, 1), [dict(host="h", device="cpu", port=a)], embed=True),
@@ -253,8 +278,11 @@ def test_a_float32_cpu_rank_keeps_the_wire_dtype_and_loads_what_was_planned(tmp_
     _, ref, m0, f0 = run_pp(d, two(pts[0], pts[1]))
     specs, res, m1, f1 = run_pp(d, two(pts[2], pts[3], compute_dtype="float32", threads=1))
     assert f1["sent_bytes"] == f0["sent_bytes"] and f1["sent_frames"] == f0["sent_frames"]      # the frames of before, byte for byte in size
-    assert res["first_logits"].dtype == ref["first_logits"].dtype
-    assert (res["first_logits"].float() - ref["first_logits"].float()).abs().max().item() < 0.25
+    kinds = {k for k, _ in frame_dtypes}
+    assert {"hidden", "head"} <= kinds and {dt for _, dt in frame_dtypes} == {"bfloat16"}      # hops and the head frame with the logits: the wire dtype
+    lg = res["first_logits"].float()
+    assert torch.equal(lg, lg.to(torch.bfloat16).float())           # the logits left the float32 rank rounded to the wire dtype
+    assert (lg - ref["first_logits"].float()).abs().max().item() < 0.25
     r0, r1 = m1["ranks"]["s0/0"], m1["ranks"]["s1/0"]
     assert (r1["compute_dtype"], r1["resident"], r1["torch_threads"]) == ("float32", "chunked", 1)
     assert r1["loaded_tensor_bytes"] == r1["planned"]["weights"] == 2 * m0["ranks"]["s1/0"]["loaded_tensor_bytes"]
@@ -267,8 +295,12 @@ def test_a_float32_cpu_rank_keeps_the_wire_dtype_and_loads_what_was_planned(tmp_
     assert f2["sent_bytes"] == f0["sent_bytes"] and f2["sent_frames"] == f0["sent_frames"]
     assert (res2["first_logits"].float() - ref["first_logits"].float()).abs().max().item() < 0.25
     assert m2["ranks"]["s0/0"]["compute_dtype"] == "float32" and m2["ranks"]["s1/0"]["compute_dtype"] == "bfloat16"
+    assert {dt for _, dt in frame_dtypes} == {"bfloat16"}
+    one = P(st("s0", (0, 2), [dict(host="h", device="cpu", port=free_ports(1)[0], compute_dtype="float32")], embed=True, lm_head=True), max_seq_len=64)
+    _, res3, m3, _ = run_pp(d, one)                                  # the coordinator's own rank: its logits are rounded as a remote rank's are
+    lg3 = res3["first_logits"].float()
+    assert torch.equal(lg3, lg3.to(torch.bfloat16).float()) and not torch.equal(lg3, torch.zeros_like(lg3))
     assert r0["memory_source"] == "process RSS (psutil)" and r0["current_allocated_bytes"] > 0      # a cpu rank reports real memory
-    torch.set_num_threads(max(1, torch.get_num_threads()))
 
 
 def test_group_ranks_that_compute_in_float32_hold_the_same_sum_rounded_to_the_wire():
@@ -320,6 +352,30 @@ def test_dense_residency_loads_dense_tensors_and_computes_what_chunked_computes(
             planned = plan(dims, y(resident=res, **cd))[0].planned["weights"]
             assert planned == out[res, dt][1], (res, dt)                     # the planner counts what the loader holds
     assert out["dense", torch.bfloat16][1] > out["chunked", torch.bfloat16][1]
+
+
+@needs_gguf
+def test_dense_equals_chunked_when_the_chunk_loop_really_runs(monkeypatch):
+    from nocturne.engines.torch_tp import quant
+    from nocturne.engines.torch_tp.shard import SliceSpec
+    path = gguf_tiny.build("qwen2")["q8_0"]
+    cfg = load_config(path)
+    sl = SliceSpec(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, 0, cfg.num_attention_heads,
+                   0, cfg.intermediate_size)
+    ls = LoadSpec((0, 2), sl, (0, cfg.vocab_size), (0, cfg.vocab_size), True)
+    calls = []
+    real = quant.F.linear
+    monkeypatch.setattr(quant, "CHUNK_ELEMS", 4 * cfg.hidden_size)             # four output rows per chunk: every matrix is over it
+    monkeypatch.setattr(quant.F, "linear", lambda x, w, b=None: (calls.append(tuple(w.shape)), real(x, w, b))[1])
+    got = {}
+    for res in ("chunked", "dense"):
+        calls.clear()
+        w, _ = load_slices(path, cfg, ls, "cpu", dtype=torch.float32, resident=res)
+        m = Qwen2TP(cfg, w, sl, "cpu", 32, dtype=torch.float32)
+        h = m.layers_forward(m.embed_tokens([3, 9, 27, 81]), 0, Comm())
+        got[res] = (m.logits_last(h).float(), len(calls))
+    assert got["chunked"][1] > 4 * got["dense"][1]                              # the loop ran: many small products against one per matrix
+    assert torch.allclose(got["chunked"][0], got["dense"][0], rtol=0, atol=1e-4)
 
 
 @needs_gguf
@@ -396,6 +452,14 @@ def test_host_probe_parsers():
     w = hostprobe.windows_state("battery_status=1\r\nplan=381b4222  (Balanced)\r\nmax_mhz=2800\r\nperf_percent=65.5\r\n")
     assert w["power"] == "battery" and w["plan"] == "381b4222  (Balanced)" and w["mhz"] == pytest.approx(1834.0) and w["perf_percent"] == 65.5
     assert hostprobe.windows_state("battery_status=2\nmax_mhz=2800\nperf_percent=\n")["power"] == "ac"
+    assert [hostprobe.windows_state(f"battery_status={n}\n")["power"] for n in (1, 4, 5, 2, 3, 6)] == ["battery"] * 3 + ["ac"] * 3
+    assert "catch" in hostprobe.WINDOWS_QUERY                        # a counter with a localized name does not lose the battery line
+    sup = lambda **kw: {k: dict(zip(("type", "online", "status"), v)) for k, v in kw.items()}
+    assert hostprobe.linux_power(sup(AC=("Mains", "1", ""), BAT0=("Battery", "", "Charging"))) == "ac"
+    assert hostprobe.linux_power(sup(AC=("Mains", "0", ""), BAT0=("Battery", "", "Discharging"))) == "battery"
+    assert hostprobe.linux_power(sup(ucsi=("USB", "1", ""), BAT0=("Battery", "", "Full"))) == "ac"           # a USB-C charger, no Mains entry
+    assert hostprobe.linux_power(sup(ucsi=("USB", "0", ""), BAT1=("Battery", "", "Discharging"))) == "battery"
+    assert hostprobe.linux_power(sup(AC=("Mains", "0", ""))) == "battery" and hostprobe.linux_power({}) == "unknown"
     assert hostprobe.windows_state("battery_status=\nmax_mhz=3600\n")["power"] == "ac"          # a desktop: no battery
     assert hostprobe.windows_state("")["power"] == "unknown"
     assert hostprobe.is_wsl("5.15.167.4-microsoft-standard-WSL2") and not hostprobe.is_wsl("6.8.0-45-generic")
@@ -415,7 +479,9 @@ def test_host_probe_light_and_full_on_this_machine():
 def test_validity_and_throttling_of_a_run():
     on = lambda power, **st: {"state": dict({"power": power}, **st)}
     ok = hostprobe.validity({"pc": {"start": on("ac"), "end": on("ac")}})
-    assert ok == {"valid": True, "reasons": [], "forced": []}
+    assert ok == {"valid": True, "reasons": [], "forced": [], "unknown": []}
+    blind = hostprobe.validity({"pc": {"start": on("ac"), "end": on("unknown")}, "x": {"start": None, "end": None}})
+    assert blind["valid"] and len(blind["unknown"]) == 2 and "pc: power state not read at the end" in blind["unknown"][0]
     bad = hostprobe.validity({"pc": {"start": on("ac"), "end": on("battery")}, "m5": {"start": on("ac"), "end": on("ac")}})
     assert not bad["valid"] and "pc ran on battery" in bad["reasons"][0] and "end" in bad["reasons"][0]
     forced = hostprobe.validity({"pc": {"start": on("battery"), "end": on("battery")}}, allow_battery=True)
@@ -573,7 +639,7 @@ def test_planner_expands_mode_tokens_and_tries_the_fast_and_the_small_mode():
     hosts = [Host("m5", "mps", 10.0), Host("pc", "cpu", 8.0)]
     res, w, profs, note = autoplan.search_modes(by_mode, hosts, {"m5": "mps", "pc": "cpu"}, {"m5": prof_of(0.5), "pc": prof_of(9.0)}, {},
                                                 autoplan.Constants(), Q15B_Q8, "bfloat16", run, mb)
-    assert seen == [("cpu+float32+dense", 200 << 20, 1.0), ("cpu", 200 << 20, 9.0)]
+    assert seen == [("cpu+float32+dense", (200 << 20) + (512 << 20), 1.0), ("cpu", (200 << 20) + (512 << 20), 9.0)]      # a GGUF model: the reader
     assert note["pc"]["chosen"] == ("bfloat16", None) and "least memory" in note["pc"]["why"] and res.chosen.objective == 2.0
     assert note["pc"]["ms_per_layer"] == {"bfloat16, chunked": 9.0, "float32, chunked": 3.0, "float32, dense": 1.0}
 
@@ -666,3 +732,101 @@ def test_operator_apply_keeps_the_budget_and_the_dtype_the_placement_names():
     assert dict(op.placement.host_budget_gb) == {"a": 3.0, "b": 4.5}
     r = [x for stg in op.yaml["stages"] for x in stg["ranks"]]
     assert [x.get("compute_dtype") for x in r] == ["float16", "float32", None]      # a rank's own dtype stays; an mps rank gets none
+
+
+def test_the_run_card_says_when_a_run_is_not_valid():
+    from nocturne.engines.torch_tp import card
+    src = (ROOT / "nocturne/engines/torch_tp/card.py").read_text()
+    assert 'data["validity"] = rec["validity"]' in src              # only a run that was probed carries the key
+    base = {"run_id": "r", "config": {"split": "pp", "options": {}}, "partition": None, "warmup": None}
+    warn_of = lambda v: card.validity_warning(dict(base, **({"validity": v} if v is not None else {})))
+    assert warn_of(None) == "" and warn_of({"valid": True, "reasons": [], "forced": []}) == ""
+    w = warn_of({"valid": False, "reasons": ["pc ran on battery (seen at the start of the run)"], "forced": []})
+    assert "Not valid as a measurement" in w and "pc ran on battery" in w
+    f = warn_of({"valid": True, "reasons": [], "forced": ["pc ran on battery (seen at the end of the run)"]})
+    assert "--allow-battery" in f and "Not valid" not in f
+
+
+def test_review_fixes_of_the_host_probe(monkeypatch):
+    # a part of the light probe that breaks does not take the free RAM with it
+    monkeypatch.setattr(hostprobe, "power_and_frequency", lambda notes: (_ for _ in ()).throw(UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")))
+    lp = hostprobe.light()
+    assert lp["state"] is None and lp["ram"]["available_bytes"] > 0 and any("state could not be read" in n for n in lp["notes"])
+    # a dtype without a fast kernel stops at the time budget and says so
+    mm = hostprobe.matmul_ms(torch, "cpu", 64, 128, ("float32",), repeats=7, budget_s=0.0)
+    assert mm["decode"]["float32"] > 0 and len(mm["cut_short"]) == 2 and "1 timed call" in mm["cut_short"][0]
+    assert hostprobe.matmul_ms(torch, "cpu", 64, 128, ("float32",), repeats=3)["cut_short"] == []
+
+
+def test_a_failed_probe_keeps_a_named_dtype_and_falls_back_to_the_peer_budget(monkeypatch):
+    from nocturne.engines.torch_tp import hybrid_run
+    y = {"stages": [{"ranks": [{"host": "pc", "device": "cpu"}, {"host": "old", "device": "cpu"}]}]}
+    op = FakeOp(y)
+    op.peer = lambda h: {"name": h, "backend": "cpu", **({"mem_gb": 16} if h == "pc" else {})}
+    monkeypatch.setattr(hostprobe, "run_remote", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("no answer")))
+    logs = []
+    out = hybrid_run.host_preflight(op, args(compute_dtype="float32"), logs.append)
+    budgets, dtypes = op.applied
+    assert dtypes == {"pc": "float32", "old": "float32"} and out["compute_dtype"]["pc"]["dtype"] == "float32"
+    assert budgets == {"pc": 8.0} and out["budget"]["pc"]["fallback"] is True
+    assert any("old has no measured budget and no mem_gb" in l and "NOT checked" in l for l in logs)
+    op2 = FakeOp(y)
+    op2.peer = op.peer
+    hybrid_run.host_preflight(op2, args(compute_dtype="auto"), logs.append)
+    assert op2.applied[1] == {} and any("--compute-dtype auto needs the probe" in l for l in logs)
+
+
+def test_the_measured_budget_is_not_applied_to_a_host_with_a_cuda_rank(monkeypatch):
+    from nocturne.engines.torch_tp import hybrid_run
+    y = {"stages": [{"ranks": [{"host": "gtx", "device": "cuda"}, {"host": "gtx", "device": "cpu"}, {"host": "pc", "device": "cpu"}]}]}
+    op = FakeOp(y)
+    monkeypatch.setattr(hostprobe, "run_remote", lambda *a, **k: probe(free=6e9))
+    logs = []
+    out = hybrid_run.host_preflight(op, args(), logs.append)
+    assert set(op.applied[0]) == {"pc"} and out["budget"]["gtx"]["applied"] is False and out["budget"]["pc"]["applied"] is True
+    assert any("gtx" in l and "NOT applied" in l and "cuda" in l for l in logs)
+
+
+def test_record_args_and_the_numerics_of_the_residency_flag():
+    from nocturne.engines.torch_tp import hybrid_run
+    from nocturne.engines.torch_tp.hybrid_run import PLANNER_ARGS, S13_ARGS
+    plain = types.SimpleNamespace(placement="p.yaml", auto=False, dtype="bfloat16", **{k: None for k in PLANNER_ARGS if k != "auto"}, **S13_ARGS)
+    got = hybrid_run.record_args(plain)
+    assert not set(got) & set(S13_ARGS) and got["placement"] == "p.yaml"        # a run without the new flags: the args of before
+    with_flags = types.SimpleNamespace(**{**vars(plain), "resident": "dense", "allow_battery": True})
+    assert {k: v for k, v in hybrid_run.record_args(with_flags).items() if k in S13_ARGS} == {"resident": "dense", "allow_battery": True}
+    base = {"placement": {"sha256": "abc"}, "args": {"dtype": "bfloat16", "prefill_chunk": 0}, "reduce_dtype": "bfloat16"}
+    dense = dict(base, args=dict(base["args"], resident="dense"))
+    assert hybrid_run.numerics_of(dense) == hybrid_run.numerics_of(base) + [{"resident": "dense"}]
+    assert not hybrid_run.scheduling_only(dense, {"numerics": hybrid_run.numerics_of(base)})
+
+
+def test_the_search_counts_the_gguf_reader_and_keeps_the_smallest_group():
+    from nocturne.engines.torch_tp import autoplan
+    from nocturne.engines.torch_tp.plan import GGUF_READER_BYTES
+    from nocturne.placement.search import Host, ModelBytes
+    pb = autoplan.process_bytes_of(Q15B_Q8)
+    assert pb["cpu"] == pb["xpu"] == (200 << 20) + GGUF_READER_BYTES and pb["mps"] == 200 << 20 and pb["cuda"] == 150 << 20
+    assert autoplan.process_bytes_of(Q15B) == dict(PROCESS_OVERHEAD)             # safetensors: nothing is added
+    assert autoplan.process_bytes_of(Q15B_Q8, "xpu:0") == pb["xpu"]
+    one = P(st("s0", (0, 28), [dict(host="a", device="cpu")], embed=True, lm_head=True))
+    sp = plan(Q15B_Q8, one)
+    assert host_totals(sp, ())["a"]["total"] == sp[0].planned["footprint"] + pb["cpu"]      # the search and the verifier agree
+    prof_of = lambda ms: {"kinds": [{"layers": list(range(28)), "decode_ms": ms, "prefill_ms": 0.1}], "head_ms": 1, "embed_ms": 1, "step_ms": 1}
+    by_mode = {"pc": {("bfloat16", None): prof_of(9.0), ("float32", "dense"): prof_of(1.0)}}
+
+    def run(hl, mb, w):                     # the fast mode needs three hosts and predicts more; the small mode needs two
+        fast = next(h.device for h in hl if h.name == "pc") != "cpu"
+        return types.SimpleNamespace(chosen=types.SimpleNamespace(objective=9.0 if fast else 2.0), n_min=3 if fast else 2, candidates=[])
+    mb = ModelBytes("m", (1.0,) * 28, 1.0, 1.0, 1.0, 1.0, process_bytes=pb)
+    res, _, _, note = autoplan.search_modes(by_mode, [Host("m5", "mps", 10.0), Host("pc", "cpu", 8.0)], {"m5": "mps", "pc": "cpu"},
+                                            {"m5": prof_of(0.5), "pc": prof_of(9.0)}, {}, autoplan.Constants(), Q15B_Q8, "bfloat16", run, mb)
+    assert res.n_min == 2 and res.chosen.objective == 2.0 and note["pc"]["chosen"] == ("bfloat16", None)
+
+
+def test_a_profile_of_the_default_mode_keeps_the_keys_of_before():
+    from nocturne.engines.torch_tp import profile as prof
+    d = Dims(hidden=64, intermediate=128, n_layers=2, n_heads=4, n_kv_heads=2, vocab=512, tied=True)
+    out = prof.bench(prof.shape_of(d), "cpu", repeats=2, contend=False)
+    assert not {"compute_dtype", "resident", "torch_threads"} & set(out)
+    assert prof.bench(prof.mode_shape(prof.shape_of(d), None, None, 1), "cpu", repeats=2, contend=False)["torch_threads"] == 1

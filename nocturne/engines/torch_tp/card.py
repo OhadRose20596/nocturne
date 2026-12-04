@@ -132,6 +132,8 @@ def collect(run_dir: str | Path) -> dict:
             "stored_busy_share": {k: v.get("busy_share") for k, v in ((((rec.get("timeline") or {}) if isinstance(rec.get("timeline"), dict) else {})
                                                                       .get("overlap") or {}).get("per_device") or {}).items()},
             "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
+    if rec.get("validity"):             # a run whose hosts were probed (session 13)
+        data["validity"] = rec["validity"]
     if rec.get("prediction"):           # a run the planner planned (session 12)
         data["prediction"], data["prediction_info"] = prediction_rows(rec), rec["prediction"]
     run = timeline.load(d, clocks)
@@ -669,6 +671,16 @@ def phases_html(data: dict) -> str:
     return spans + (table(["request", "", "slot", "prompt tokens", "tokens out", "prefill ms", "decode ms"], rq) if rq else "")
 
 
+def validity_warning(data: dict) -> str:
+    """The warning of a run whose hosts were probed and that is not valid as a measurement (session 13); else nothing."""
+    val, warn = data.get("validity") or {}, ""
+    if val and not val.get("valid", True):
+        warn += f'<p class="warn">Not valid as a measurement: {esc("; ".join(val.get("reasons") or []))}.</p>'
+    if val.get("forced"):
+        warn += f'<p class="warn">Counted as valid by --allow-battery: {esc("; ".join(val["forced"]))}.</p>'
+    return warn
+
+
 def page(data: dict, figs: dict) -> str:
     warn = ""
     if data.get("not_aligned"):
@@ -678,6 +690,7 @@ def page(data: dict, figs: dict) -> str:
         warn += '<p class="warn">The parts of a partition do not add up to its window. Do not use these numbers.</p>'
     for gap in (data.get("warmup") or {}).get("not_exercised") or []:
         warn += f'<p class="warn">Warm-up: {esc(gap)}.</p>'
+    warn += validity_warning(data)
     body = [f"<h1>Run card: {esc(data['run_id'])}</h1>", f'<p class="sub">{esc(title_of(data))}</p>', warn, header_html(data),
             prediction_html(data),
             "<h2>The whole run</h2>", img(figs["run"], "phases of the whole run on one time axis"), phases_html(data),

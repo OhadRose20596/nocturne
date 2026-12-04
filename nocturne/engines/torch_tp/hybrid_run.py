@@ -169,6 +169,12 @@ def model_shape(op, auto, log) -> dict | None:
         return None
 
 
+def record_args(a) -> dict:
+    """The arguments of a run as its record holds them: the planner's only with --auto, the ones of session 13 only
+    when they differ from their default. A run that uses neither has the args of before."""
+    return {k: v for k, v in vars(a).items() if (getattr(a, "auto", False) or k not in PLANNER_ARGS) and (k not in S13_ARGS or v != S13_ARGS[k])}
+
+
 def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
     """Session 13, before the plan. Every host with a cpu or xpu rank is probed on the host itself (hostprobe.py): its
     free RAM gives the host budget of the placement (free x fraction - OS reserve) when the placement names none, and
@@ -176,9 +182,11 @@ def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
     a compute dtype: a dtype, or auto for what the probe chose. With --host-probe every other host gets the light
     probe (power, frequency). A probe that fails is logged and fails nothing. Returns {"hosts": {host: {"start": probe}},
     "budget": {host: arithmetic}, "compute_dtype": {host: choice}}."""
-    from ...placement.budget import OS_RESERVE_GIB, RAM_FRACTION, shared_ram_budget
+    from ...placement.budget import OS_RESERVE_GIB, RAM_FRACTION, machine_budget, shared_ram_budget
     from . import hostprobe
     shared = op.shared_ram_hosts()
+    # a host that also has a cuda rank: the card has its own memory, and one host budget would count it against the RAM
+    mixed = {s.host for s in op.slots if s.host in shared and s.device.split(":")[0] == "cuda"}
     hosts = sorted(set(shared) | ({s.host for s in op.slots} if a.host_probe else set()))
     out = {"hosts": {}, "budget": {}, "compute_dtype": {}}
     if not hosts:
@@ -197,6 +205,20 @@ def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
         except Exception as e:      # noqa: BLE001
             out["hosts"][h] = {"start": None, "error": f"{type(e).__name__}: {e}"}
             log(f"[run] host probe of {h} failed ({type(e).__name__}: {e}): no measured RAM budget and no power state for it")
+            if h in shared:
+                if a.compute_dtype and a.compute_dtype != "auto":          # a dtype the flag names needs no probe
+                    dtypes[h] = a.compute_dtype
+                    out["compute_dtype"][h] = {"asked": a.compute_dtype, "dtype": a.compute_dtype, "why": "given"}
+                elif a.compute_dtype:
+                    log(f"[run] {h}: --compute-dtype auto needs the probe; its cpu and xpu ranks compute in the dtype of the run")
+                gb, src = machine_budget(op.peer(h)) if op.peer(h).get("mem_gb") else (None, "")
+                given = (op.yaml.get("host_budget_gb") or {}).get(h)
+                if given is None and h not in mixed and gb:
+                    budgets[h] = gb
+                    out["budget"][h] = {"applied": True, "budget_gb": gb, "fallback": True, "text": f"{gb:g} GB: {src} (peers.yaml; the probe failed)"}
+                    log(f"[run] shared RAM budget of {h}: {gb:g} GB, {src}, from peers.yaml because the probe failed")
+                elif given is None and h not in mixed:
+                    log(f"[run] {h} has no measured budget and no mem_gb in peers.yaml: the sum of its ranks is NOT checked against its RAM")
             continue
         out["hosts"][h] = {"start": p}
         st = p.get("state") or {}
@@ -208,8 +230,11 @@ def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
         if free is not None:
             b = shared_ram_budget(free, fraction, reserve)
             given = (op.yaml.get("host_budget_gb") or {}).get(h)
-            b["applied"] = given is None
-            if given is None:
+            b["applied"] = given is None and h not in mixed
+            if given is None and h in mixed:
+                log(f"[run] shared RAM budget of {h}: {b['text']}; NOT applied: the host also has a cuda rank, whose memory is not RAM. "
+                    f"Give host_budget_gb or a budget_gb per rank in the placement")
+            elif given is None:
                 budgets[h] = b["budget_gb"]
                 log(f"[run] shared RAM budget of {h}: {b['text']} (host_budget_gb of this run)")
             else:
@@ -246,6 +271,8 @@ def host_postflight(op, pre: dict, a, log, run=None) -> dict:
         log(f"[run] NOT VALID as a measurement: {r} (--allow-battery accepts it)")
     for r in val["forced"]:
         log(f"[run] note: {r}; accepted with --allow-battery")
+    for r in val["unknown"]:
+        log(f"[run] note: {r}; the run counts as valid and that is not proven")
     return val
 
 
@@ -372,8 +399,8 @@ def load_reference(run_id: str) -> tuple[dict, dict]:
 def numerics_of(rec: dict) -> list | None:
     """What decides the numbers of a run: the content hash of the placement file (not its path), the dtype, the reduce
     dtype, the prefill chunk. Two runs that agree on all of it differ in scheduling only (slots, pairs, where the sends
-    run), and must give the same tokens. A compute dtype given by the flag (session 13) is not in the placement file,
-    so it is added, and only then: the numerics of every run without the flag are what they were."""
+    run), and must give the same tokens. A compute dtype or a residency given by a flag (session 13) is not in the
+    placement file, so it is added, and only then: the numerics of every run without the flags are what they were."""
     pl, args = rec.get("placement") or {}, rec.get("args") or {}
     if not pl.get("sha256"):
         return None
@@ -381,6 +408,8 @@ def numerics_of(rec: dict) -> list | None:
     cd = {h: (c or {}).get("dtype") for h, c in (rec.get("compute_dtype") or {}).items()}
     if cd:
         out.append({"compute_dtype": dict(sorted(cd.items()))})
+    if args.get("resident"):                # one product against a product per chunk: equal in every run so far, not proven for every kernel
+        out.append({"resident": args["resident"]})
     return out
 
 
@@ -464,6 +493,8 @@ def main(argv=None) -> int:
         ap.error(str(e))
     if a.warmup < 0 or not 0 <= a.link_probe_mib <= 1024:
         ap.error("--warmup must be 0 or more, --link-probe-mib 0 to 1024")
+    if (a.ram_fraction is not None and not 0 < a.ram_fraction <= 1) or (a.os_reserve_gib is not None and a.os_reserve_gib < 0):
+        ap.error("--ram-fraction must be above 0 and at most 1, --os-reserve-gib 0 or more")
     if a.cold_cache and (a.cache_dir or not a.ship_weights):
         ap.error("--cold-cache makes its own cache folder and needs shipped weights: leave out --cache-dir and --no-ship-weights")
     workload = None
@@ -519,7 +550,8 @@ def main(argv=None) -> int:
         if err:
             log(f"[run] --auto: {err}")
             (run_dir / "record.json").write_text(json.dumps({"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                                                             "args": vars(a), "outcome": "plan_rejected", "error": err,
+                                                             "args": record_args(a),
+                                                             "outcome": "plan_rejected", "error": err,
                                                              "planner": {"auto": True, "summary": auto["summary"] if auto else None}}, indent=1, default=str))
             return 3
         a.placement, a.slots = files["placement"], auto["result"].k
@@ -531,7 +563,7 @@ def main(argv=None) -> int:
            "git": {"sha": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
                    "dirty": bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "nocturne/engines"],
                                                 capture_output=True, text=True).stdout.strip())},
-           "args": {k: v for k, v in vars(a).items() if (a.auto or k not in PLANNER_ARGS) and (k not in S13_ARGS or v != S13_ARGS[k])},
+           "args": record_args(a),
            "outcome": None}
 
     def save():

@@ -92,7 +92,7 @@ if (-not $Check) {
   Chk win_power FIXED "no sleep, hibernate or display-off on AC power"
 }
 $batt = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
-if ($batt -and $batt.BatteryStatus -eq 1) { Fact win_power battery; Chk win_ac FAIL "running on battery. Plug in the charger" } else { Fact win_power ac; Chk win_ac PASS "on AC power" }
+if ($batt -and (@(1, 4, 5) -contains $batt.BatteryStatus)) { Fact win_power battery; Chk win_ac FAIL "running on battery. Plug in the charger" } else { Fact win_power ac; Chk win_ac PASS "on AC power" }
 Fact win_power_plan ((powercfg /getactivescheme) -replace '^.*GUID:\s*', '')
 
 # ---- host inventory (session 13): CPU, memory, display adapters. Facts only

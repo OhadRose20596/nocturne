@@ -385,8 +385,8 @@ def validate(d: Dims, p: Placement) -> None:
             raise PlanError(f"stage {s.name}: mixed device types in one group; activations would drift apart "
                             f"(set allow_mixed_devices: true to accept this)")
         if len({mode_of(r, p)[0] for r in s.ranks}) > 1 and not p.allow_mixed_devices:
-            raise PlanError(f"stage {s.name}: mixed compute dtypes in one group; activations would drift apart "
-                            f"(set allow_mixed_devices: true to accept this)")
+            raise PlanError(f"stage {s.name}: mixed compute dtypes in one group; activations would drift apart. Name the same "
+                            f"compute_dtype on every rank of the group, or on none (set allow_mixed_devices: true to accept this)")
         for i_, r in enumerate(s.ranks):
             try:
                 kind(r.device)

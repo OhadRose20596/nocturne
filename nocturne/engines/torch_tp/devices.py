@@ -75,7 +75,7 @@ def memory(device: str, torch=None, rss=process_rss) -> dict:
     if k == "mps":
         return {"current_allocated_bytes": t.mps.current_allocated_memory(), "driver_allocated_bytes": t.mps.driver_allocated_memory()}
     if k == "cuda":
-        return {"current_allocated_bytes": t.cuda.memory_allocated(), "driver_allocated_bytes": t.cuda.memory_reserved()}
+        return {"current_allocated_bytes": t.cuda.memory_allocated(device), "driver_allocated_bytes": t.cuda.memory_reserved(device)}
     return {"current_allocated_bytes": int(t.xpu.memory_allocated(device)), "driver_allocated_bytes": int(t.xpu.memory_reserved(device)),
             "memory_source": "torch.xpu allocator"}
 
