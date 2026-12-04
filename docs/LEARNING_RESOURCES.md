@@ -97,6 +97,9 @@ Format: `- [tag] Title — why it matters for us. URL`
 - [must] **psutil**: CPU time per host and per process, and bytes per network interface, read as cumulative counters by the session 10 sampler. https://psutil.readthedocs.io/en/latest/
 - [must] **Trace Event Format (Chrome JSON), opened by Perfetto**: the format of `trace.json` written by the session 10 recorder. Open it at ui.perfetto.dev. https://perfetto.dev/docs/getting-started/other-formats
 - [must] **TCP keepalive (Linux `tcp(7)`: `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`; macOS names the first one `TCP_KEEPALIVE`)**: the kernel probes an idle connection and fails the socket when the peer stops answering. Every engine link sets it (`transport.keepalive`), after idle links died on the home Wi-Fi in session 11. https://man7.org/linux/man-pages/man7/tcp.7.html
+- [must] **PyTorch, Getting Started on Intel GPU (`torch.xpu`)**: which Intel GPUs and operating systems the XPU device supports, the wheel index (`whl/xpu`) and the availability check. Session 13 adds `xpu` as a device of our engine for a worker with an Intel integrated GPU. https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html
+- [should] **PyTorch, CPU threading (`torch.set_num_threads`, intra-op threads)**: how many threads one matrix product uses. Session 13 measures a CPU rank at several thread counts. https://docs.pytorch.org/docs/stable/notes/cpu_threading_torchscript_inference.html
+- [should] **Linux `/proc/meminfo` (`MemAvailable`) and psutil `virtual_memory().available`**: the free RAM a new process can take without swapping. The shared RAM budget of a cpu or xpu host starts from it (session 13). https://man7.org/linux/man-pages/man5/proc_meminfo.5.html
 
 ---
 
