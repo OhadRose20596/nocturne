@@ -726,6 +726,9 @@ class RankRuntime:
         m.update(xpu_metrics(self.device))
         if devices.shared_ram(self.device) or self.spec.compute_dtype or self.spec.resident or self.spec.threads:
             m.update(compute_dtype=str(self.dtype).replace("torch.", ""), resident=self.resident, torch_threads=torch.get_num_threads())
+            if os.path.exists("/proc/self/status"):
+                with open("/proc/self/status") as f:
+                    m.update(devices.rss_parts(f.read()))
         m.update(footprint())
         return m
 

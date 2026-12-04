@@ -167,14 +167,14 @@ def load_slices(model_dir: str | Path, cfg: Qwen2Config, spec: LoadSpec, device:
         with safe_open(str(f), framework="pt", device="cpu") as sf:
             for out_name in sorted(names):
                 src, sl = want[out_name]
-                t = _take(sf, src, sl)
-                t = t.to(dtype) if t.is_floating_point() else t
+                t0 = _take(sf, src, sl)
+                t = t0.to(dtype) if t0.is_floating_point() else t0
                 n = t.numel() * t.element_size()
                 if budget is not None and nbytes + n > budget:
                     raise BudgetExceeded(f"load: {out_name} ({n / 1e6:.1f} MB) would bring tensor bytes to "
                                          f"{(nbytes + n) / 1e9:.3f} GB, over the budget of {budget / 1e9:.3f} GB")
                 try:
-                    out[out_name] = t.to(device)
+                    out[out_name] = devices.place(t, device, borrowed=t is t0)      # a cpu rank takes its own copy of a mapped slice
                 except torch.cuda.OutOfMemoryError as e:
                     e.tensor_name = out_name
                     raise

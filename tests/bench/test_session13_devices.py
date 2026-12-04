@@ -601,3 +601,46 @@ def test_numerics_include_a_compute_dtype_given_by_the_flag():
     assert not hybrid_run.scheduling_only(flag, {"numerics": hybrid_run.numerics_of(base)})
     assert hybrid_run.scheduling_only(flag, {"numerics": hybrid_run.numerics_of(dict(flag))})
     assert hybrid_run.numerics_of(dict(base, compute_dtype={})) == hybrid_run.numerics_of(base)
+
+
+def test_a_gguf_reader_is_counted_for_a_rank_whose_budget_is_ram():
+    from nocturne.engines.torch_tp.plan import GGUF_READER_BYTES
+    one = lambda dev: P(st("s0", (0, 28), [dict(host="a", device=dev)], embed=True, lm_head=True))
+    cpu, mps = plan(Q15B_Q8, one("cpu"))[0], plan(Q15B_Q8, one("mps"))[0]
+    assert cpu.planned["process_extra"] == GGUF_READER_BYTES == 512 << 20
+    assert "process_extra" not in mps.planned and "process_extra" not in plan(Q15B, one("cpu"))[0].planned
+    assert plan(Q15B_Q8, one("xpu"))[0].planned["process_extra"] == GGUF_READER_BYTES
+    assert cpu.planned["total"] == mps.planned["total"]              # process memory, not tensors: the loader's budget is unchanged
+    tc, tm = host_totals([cpu], ())["a"], host_totals([mps], ())["a"]
+    assert tc["process_overhead"] == (200 << 20) + GGUF_READER_BYTES and tm["process_overhead"] == 200 << 20
+    need = (cpu.planned["total"] + tc["process_overhead"]) / 1e9
+    with pytest.raises(PlanError, match="host a"):
+        plan(Q15B_Q8, P(st("s0", (0, 28), [dict(host="a", device="cpu")], embed=True, lm_head=True), host_budget_gb=(("a", need - 0.3),)))
+    assert plan(Q15B_Q8, P(st("s0", (0, 28), [dict(host="a", device="cpu")], embed=True, lm_head=True), host_budget_gb=(("a", need + 0.01),)))
+
+
+def test_a_cpu_rank_owns_its_safetensors_weights(tmp_path, monkeypatch):
+    import torch
+    from nocturne.engines.torch_tp import loader
+    from nocturne.engines.torch_tp.shard import SliceSpec
+    d = write_tiny_model(tmp_path / "t")
+    cfg = load_config(d)
+    sl = SliceSpec(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, 0, cfg.num_attention_heads,
+                   0, cfg.intermediate_size)
+    ls = LoadSpec((0, cfg.num_hidden_layers), sl, (0, cfg.vocab_size), (0, cfg.vocab_size), True)
+    seen = []
+    real = devices.place
+    monkeypatch.setattr(loader.devices, "place", lambda t, device, borrowed=False: (seen.append((t.dtype, borrowed)), real(t, device, borrowed))[1])
+    w, n = load_slices(d, cfg, ls, "cpu", dtype=torch.bfloat16)
+    floats = [b for dt, b in seen if dt.is_floating_point]
+    assert floats and all(floats)                                    # a slice in the file's dtype is a view of the map: the rank copies it
+    seen.clear()
+    w32, n32 = load_slices(d, cfg, ls, "cpu", dtype=torch.float32)
+    assert not any(b for dt, b in seen if dt.is_floating_point)      # a conversion is a new tensor already: no second copy
+    assert n32 == 2 * n and all(torch.equal(w[k].float(), w32[k]) for k in w)
+
+
+def test_rss_parts_of_a_linux_process():
+    text = "Name:\tpython\nVmRSS:\t 4099000 kB\nRssAnon:\t 2500000 kB\nRssFile:\t 1599000 kB\nRssShmem:\t 0 kB\n"
+    assert devices.rss_parts(text) == {"rss_anon_bytes": 2500000 * 1024, "rss_file_bytes": 1599000 * 1024}
+    assert devices.rss_parts("Name:\tpython\n") == {} and devices.rss_parts("") == {}

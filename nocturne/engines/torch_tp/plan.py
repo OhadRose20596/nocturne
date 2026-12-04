@@ -19,7 +19,7 @@ dtype, dense counts every weight element in it. With neither named, every number
 import math
 from dataclasses import asdict, dataclass, field
 
-from .devices import DTYPE_BYTES, check_mode, kind
+from .devices import DTYPE_BYTES, check_mode, kind, shared_ram
 from .quant import BLOCK, CHUNK_ELEMS, CHUNK_WORKING_BYTES_PER_ELEM, DENSE
 from .shard import SliceSpec, kv_range
 
@@ -31,6 +31,10 @@ MPS_BIG_TENSOR = 10 << 20
 # cpu, session 13: 194 MiB resident with torch imported, 204 MiB after a first multiply (M5, macOS, 2026-12-04). xpu is
 # not measured yet and takes the cpu number; hostprobe reports the number of the host it runs on.
 PROCESS_OVERHEAD = {"cuda": 150 << 20, "mps": 200 << 20, "cpu": 200 << 20, "xpu": 200 << 20}
+# A rank that reads a GGUF file keeps what the reader parsed (the vocabulary): 508 MB of process memory on the M5 with
+# the 1.5B Q8_0 file (2026-12-04), the same after the reader is dropped. It is RAM, so it is counted for a rank whose
+# budget is RAM (cpu, xpu) and left out for mps and cuda, whose plans are unchanged.
+GGUF_READER_BYTES = 512 << 20
 
 
 class PlanError(ValueError):
@@ -438,7 +442,7 @@ def host_totals(specs: list, host_budget_gb=()) -> dict:
         h["ranks"].append(s.name)
         h["planned"] += s.planned.get("footprint", s.planned["total"])
         h["processes"] += 1
-        h["process_overhead"] += PROCESS_OVERHEAD.get(s.device.split(":")[0], 0)
+        h["process_overhead"] += PROCESS_OVERHEAD.get(s.device.split(":")[0], 0) + s.planned.get("process_extra", 0)
     for name, h in out.items():
         h["total"] = h["planned"] + h["process_overhead"]
         h["budget"] = int(budgets[name] * 1e9) if name in budgets else None
@@ -536,6 +540,8 @@ def plan(cfg, p: Placement, check_budget: bool = True, kv_slots: int = 1, pair: 
                        "layer_bytes": lb, "vocab_bytes": vbytes, "kv_heads_replicated": 0}
             planned["mps_floor"] = MPS_HEAP if r.device.startswith("mps") and big else 0     # informational, not in total
             planned["footprint"] = max(planned["total"], planned["mps_floor"])
+            if d.quant is not None and shared_ram(r.device):
+                planned["process_extra"] = GGUF_READER_BYTES        # process memory, not tensors: in the host sum, not in total
             spec = RankSpec(gid=gid, name=f"{s.name}/{i}", stage=si, stage_name=s.name, group_rank=i, group_size=n,
                             host=r.host, device=r.device, port=r.port, layers=(l0, l1), q0=q0, q1=q1, m0=m0, m1=m1,
                             kv0=kv0, kv1=kv1, embed_rows=(v0, v1) if emb else None, head_rows=(v0, v1) if hd_ else None,

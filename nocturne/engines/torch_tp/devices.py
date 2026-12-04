@@ -52,6 +52,17 @@ def process_rss() -> int | None:
     return int(psutil.Process().memory_info().rss)
 
 
+def rss_parts(status: str) -> dict:
+    """rss_anon_bytes (the process's own memory) and rss_file_bytes (pages of mapped files, the weight file among them,
+    which the OS may drop) from the text of /proc/<pid>/status. {} when the lines are missing (macOS has no such file)."""
+    out = {}
+    for line in status.splitlines():
+        k, _, v = line.partition(":")
+        if k in ("RssAnon", "RssFile") and v.split():
+            out["rss_anon_bytes" if k == "RssAnon" else "rss_file_bytes"] = int(v.split()[0]) * 1024
+    return out
+
+
 def memory(device: str, torch=None, rss=process_rss) -> dict:
     """current_allocated_bytes and driver_allocated_bytes of this process on its device. mps and cuda: the allocator
     of the device, the keys of every record so far. xpu: the allocator of torch.xpu. cpu: there is no device
