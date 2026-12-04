@@ -268,3 +268,22 @@ Record: `experiments/session12_planner/PHASE_A.md`, `PHASE_B.md`, `PREDICTIONS.m
 - **TP.** Chosen only in the case where no pipeline fits, as a group of two. Measured 2.2 tokens per second against 12.4 for the pipeline that the memory limit forbids.
 - **32B.** Step 16.58 s measured, 15.38 s predicted. The profile times the quantized block and is within 10 percent of the measured compute per host.
 - **The rule stays.** Ohad decided on 2026-12-04 to keep "smallest group first" at every K, knowing that it costs 35 percent at K = 3 in the case above. The planner's table still lists the larger group with its predicted rate, so the cost is visible before a run.
+
+## 12. Modes of a cpu or xpu host (session 13)
+
+A cpu or xpu host can run a rank in more than one way: in the run's dtype or in float32, and with quantized weights chunked or dense (`docs/BACKENDS_TORCH.md` sections 5 and 6). Each way is a mode. A mode changes the time per layer and the bytes per layer, so the planner treats it as part of the host.
+
+- **Profile.** `profile.bench` takes a mode: the weights are built in the compute dtype, dense or as blocks, with the thread count of the peer. Each mode has its own cache file (`profile.shape_key` holds the mode).
+- **Which modes.** `autoplan.host_modes`: the run's dtype and float32, and for a quantized model chunked and dense. That is two modes for a safetensors model and four for a GGUF model. float16 is never planned.
+- **Order.** `devices.rank_modes`: first the mode that holds the least memory among those within 10 percent of the fastest decode time, then the rest by time.
+- **Search.** The search of `nocturne/placement` knows a host by one device string. A mode is passed to it as a token, `cpu+float32+dense`, and split again when the placement is written (`devices.mode_token`, `split_token`). The search code itself is unchanged.
+- **Two tries.** `autoplan.search_modes` runs the search with the first mode of every such host, and once more with the mode that holds the least memory. The rule of section 1 comes first: the try that needs fewer hosts wins. Between tries with the same group size the higher predicted rate wins. The summary records the choice under `modes`.
+- **Process memory.** The search counts for each rank process what the engine planner counts (`autoplan.process_bytes_of`): the process, and 512 MiB more for a cpu or xpu rank of a GGUF model.
+- **Budget.** With `--auto` the budget of a cpu or xpu host is the measured one (`autoplan.measured_budget`, the arithmetic of `docs/BACKENDS_TORCH.md` section 4), unless `--budget` names the host.
+- `--no-modes` plans such a host in the run's dtype with chunked weights only, as a host was planned before this session.
+
+Limits.
+
+- The mode is chosen per host before the layouts are searched. A layout where the fast mode fits only with fewer layers than the small mode would hold is found only if one of the two tries finds it.
+- The profile of a mode on the new host does not exist yet. The numbers of the M5 CPU are in `docs/BACKENDS_TORCH.md`; they say that dense is nine times faster than chunked there and that float32 is slower than bfloat16 for one token.
+- The fit of section 6 (`fit.json`) was made on mps and cuda hosts. No run with a cpu host has been predicted and then measured.

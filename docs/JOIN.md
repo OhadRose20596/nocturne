@@ -60,6 +60,8 @@ On Linux and WSL2 the coordinator address (`lan_ip()`) is read from `ip route` a
 | models | none. Lists `~/models/hf/*` and the GGUF files `~/models/*.gguf` and `~/models/gguf/*.gguf` with their sizes. Nothing found is SKIP, not FAIL: a worker of the torch engine gets its slices from the coordinator of the run. llama.cpp cells and a coordinator host still need the file | |
 | firewall | macOS: allows the venv python. Linux: opens the ports in ufw or firewalld | other firewalls |
 | coordinator | none, opens a TCP connection to the receiver on port 50079 | receiver not running |
+| cpu, gpu_adapters, power (session 13) | none. The host inventory: CPU model, physical and logical cores, ISA flags (AVX2, AVX-512, VNNI, BF16, FP16, AMX; on Arm BF16, I8MM, SME), RAM total and free, the display adapters, AC or battery | on battery: FAIL, plug in the charger. A run on battery is marked invalid |
+| mem_bandwidth, torch_xpu (session 13) | none. Once torch imports: the torch threads, a copy and a read of 256 MiB (GB/s), and whether this torch sees an XPU device | |
 
 Windows adds: network profile set to Private, `networkingMode=mirrored` in `.wslconfig`, the two firewall rules, no sleep on AC power, the NVIDIA driver, and a hidden `sleep infinity` that keeps WSL up without an Ubuntu window.
 
@@ -68,6 +70,8 @@ On Linux with an NVIDIA card the wheel index is `cu130`, or `cu126` for cards ol
 With `--install`, pip uses a temporary folder under `~/.cache`, because `/tmp` is a small RAM disk on Ubuntu 26.04.
 The torch version is not pinned by default. Set `NOCTURNE_TORCH_VERSION` and `NOCTURNE_TORCH_INDEX` to pin it.
 A venv where torch already imports is never changed. `--install` repairs a venv where it does not.
+On a host without an NVIDIA card `NOCTURNE_TORCH_INDEX` chooses the wheel: `https://download.pytorch.org/whl/cpu` for a CPU worker, `https://download.pytorch.org/whl/xpu` for an Intel GPU that PyTorch lists. Which one a host gets is decided from its `--check` report, `docs/BACKENDS_TORCH.md` section 3. Without the variable pip takes the default wheel of the platform.
+`16_join_apply.py apply` prints the inventory of the report and one line on the backend. It writes `backend: cpu` for a host without NVIDIA; `xpu` is set by hand when the report says `torch_xpu=1`.
 
 ## Report format
 

@@ -278,6 +278,8 @@ The code path is the same. Three things depend on the device:
 
 A TP group may mix Metal and CUDA only with `allow_mixed_devices: true`, because the kernels round differently.
 
+A rank on a cpu or on an Intel GPU (`xpu`) follows the same flow. What differs is in one file, `devices.py`: how the rank waits for the device, what its memory number is, and that it may compute in another dtype than the wire and hold quantized weights dense. `docs/BACKENDS_TORCH.md` (session 13).
+
 ## 10. Known limits
 
 - The placement structure is written by hand. The planner splits inside it.

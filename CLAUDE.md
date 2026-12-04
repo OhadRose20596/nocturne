@@ -35,11 +35,13 @@ nocturne/     Python package (O5): tracker/, worker_agent/, requester/ (stubs)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
                          timeline (phases, device states), probe, runconfig, card (run card), report (across runs), palette
                          Planner (docs/PLANNER.md): profile (compute benchmark, cached), linkprofile, autoplan (plan --auto, hybrid_run --auto)
+                         Hosts with no discrete GPU (docs/BACKENDS_TORCH.md): devices (sync, memory, dtype and residency per device kind), hostprobe (RAM, power, frequency)
 experiments/  RESULTS.md (append-only), R0_PROTOCOL.md, r0/, r3/, inventory/. Raw run folders are evidence; never edit them
 docs/         CURRENT_CONTEXT, GOAL_AND_OBJECTIVES (v4), FLOW, PLATFORM, BACKGROUND_AND_DESIGN, ARCHITECTURE,
               DECISIONS, SETUP_GUIDE, LEARNING_RESOURCES, BACKENDS (background), archive/ (superseded versions)
               ENGINE_DESIGN (how a run of our torch engine works, step by step), MEASUREMENT (where every number comes from), JOIN,
-              DASHBOARD (the operator console), PLANNER (the partition planner: the model, the fit, the limits)
+              DASHBOARD (the operator console), PLANNER (the partition planner: the model, the fit, the limits),
+              BACKENDS_TORCH (cpu and xpu ranks of our engine: what each backend needs, the RAM budget, compute dtype, residency)
 docs/he/      Hebrew: MEETING_CHEN_2026-10-11, NEXT_STEPS_2026-10-17, CONNECTIVITY, RUNBOOK_R0, GUIDE_R0_TO_R3,
               STATUS/ONE_PAGER (11.10 snapshots), PARTITIONING_DEEP_DIVE, SHARED_RESEARCH_AND_DECISIONS (private, gitignored)
 third_party/  llama.cpp checkout (gitignored)

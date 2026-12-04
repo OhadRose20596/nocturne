@@ -417,3 +417,43 @@ python -m nocturne.engines.torch_tp.hybrid_run --placement <placement.yaml> --se
 ```
 
 The checks behind these sections are in `experiments/session11_measure/VERIFY.md`.
+
+## 16. A cpu or xpu rank: what is measured and what is inferred (session 13)
+
+A host without a discrete GPU gives fewer direct readings than a CUDA host. This section says, per backend, which numbers are read from the device and which are derived. The code is `devices.py`, `hostprobe.py`, `recorder.py` and `timeline.py`; the backends are in `docs/BACKENDS_TORCH.md`.
+
+| number | cuda | mps | cpu | xpu |
+|---|---|---|---|---|
+| end of a compute span | measured: `torch.cuda.synchronize(device)` | measured: `torch.mps.synchronize()` | measured: every operation has returned | measured by `torch.xpu.synchronize(device)`; not run on a device yet |
+| memory of the rank | measured: CUDA allocator | measured: MPS allocator | measured: resident memory of the process (psutil). Holds mapped file pages; see below | measured: `torch.xpu` allocator; not run on a device yet |
+| device utilization over time | measured: `nvidia-smi` sampler | not available without root: `n/a` | measured: CPU use of the rank process, in cores (psutil, every 20 ms) | not available without root: `n/a`. The CPU use of the process is recorded, and it is not the GPU |
+| free memory of the device over time | measured: `nvidia-smi` | not sampled | measured: free RAM of the host (`ma` in the sampler rows) | the same as cpu: the GPU shares the RAM |
+| device states (section 10) | from the spans | from the spans | from the spans | from the spans |
+
+The device states of section 10 come from the recorder's spans on every backend, so they do not depend on a sampler. What differs is how sharp the end of a compute span is. On cpu it is exact. On mps, cuda and xpu it is as good as the synchronize call.
+
+**Memory of a cpu rank.** `current_allocated_bytes` is the resident memory of the process and `memory_source` says so. Three things make it differ from the planned bytes.
+
+- It holds the process itself (about 0.2 GB with torch) and, with a GGUF source, what the reader keeps (about 0.5 GB). The plan counts both in the host sum.
+- It holds mapped file pages the process touched. After a GGUF load that is up to the size of the file. On Linux read `rss_anon_bytes` for the rank's own memory; `rss_file_bytes` is the mapped part.
+- On macOS it misses pages the OS compressed. `phys_footprint_bytes` counts them and leaves out the mapped pages, so on a Mac the footprint is the number to hold against the plan.
+
+The timeline summary adds `rss_peak_bytes` and `rss_last_bytes` per cpu or xpu rank, and `ram_available_first_bytes` and `ram_available_min_bytes` per host. The Perfetto trace gets an "rss GB" counter.
+
+**The host probe** (`python -m nocturne.engines.torch_tp.hostprobe`, run on the host over ssh by the operator). A full probe runs at preflight on every host with a cpu or xpu rank; a light probe runs at the end.
+
+| field | source | measured or not |
+|---|---|---|
+| `ram.available_bytes` | psutil, or `MemAvailable` of `/proc/meminfo` | measured. On Linux it is the kernel's estimate of what can be used without swapping |
+| `cpu.model`, cores, `isa` | `sysctl` (macOS), `/proc/cpuinfo` and `lscpu` (Linux) | read from the OS |
+| `state.power` | `pmset -g batt` (macOS), `/sys/class/power_supply` (Linux: a battery that discharges, else a supply that is online, a USB-C charger included), `Win32_Battery` through `powershell.exe` (WSL2; status 1, 4 and 5 are battery), then `/sys` as the fallback | read from the OS. `unknown` when none answers |
+| `state.mhz`, `max_mhz`, `perf_percent` | `/proc/cpuinfo` and `cpufreq` (Linux), the Windows performance counter (WSL2) | measured where the OS gives it. None on Apple silicon without root. Inside WSL2 `/proc/cpuinfo` shows the nominal frequency, so the Windows counter is used |
+| `state.throttled` | `pmset -g therm` CPU speed limit below 100 (macOS), the thermal throttle counters of `/sys` (Linux) | inferred. None when the OS records nothing, and always None on WSL2: the Windows counter is below 100 on an idle CPU too, so `perf_percent` is reported and no flag is derived from it |
+| `bandwidth` | a copy and a read of 256 MiB of float32 with the torch threads, best of five | measured |
+| `matmul.decode`, `matmul.prefill` | one product of the model's largest matrix shape, one token and 64 tokens, per dtype | measured: the median of 7 calls. A dtype and token count that takes more than 20 s in all stops there and is listed in `matmul.cut_short` |
+| `matmul.bandwidth_bound_ms` | bytes of the matrix over the read bandwidth | derived: the time one pass over the weights takes at that bandwidth. A measured time under it means the weights were in cache |
+| `idle_rss_bytes` | resident memory with torch imported | measured |
+
+**Validity.** `record.json` gets `validity: {valid, reasons, forced, unknown}` when a host was probed. `unknown` lists the hosts whose power state was not read at the start or the end; such a run stays valid and is not proven to be. A host on battery at the start or the end makes `valid` false, unless `--allow-battery` moved the reason to `forced`. `host_probe.<host>.throttled_during_run` is true when the throttle counter rose or the end probe says throttled; it is reported and does not change `valid`. A run that is not valid is still recorded, and its run card carries a warning. The report across runs does not read the mark yet. Leave such a run out of tables of measurements, or mark it.
+
+**What a run on a laptop cannot tell.** Without root there is no package power, no core temperature on macOS, and no per core frequency on Apple silicon. A frequency read at the start and the end can miss a dip in the middle; the per step compute times in the timeline show such a dip as a slower stretch.
