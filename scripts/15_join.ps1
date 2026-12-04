@@ -1,11 +1,12 @@
 # Join a Windows + WSL2 machine to a nocturne run: Windows checks and fixes, then scripts/15_join.sh inside WSL.
-# Usage: powershell -ExecutionPolicy Bypass -File 15_join.ps1 [-Key "<pubkey>"] [-Coordinator <ip>] [-Install] [-Check] [-Distro Ubuntu]   (docs/JOIN.md)
+# Usage: powershell -ExecutionPolicy Bypass -File 15_join.ps1 [-Key "<pubkey>"] [-Coordinator <ip>] [-Install] [-Check] [-TorchIndex <url>] [-Distro Ubuntu]   (docs/JOIN.md)
 
 param(
   [string]$Key = "",
   [string]$Coordinator = "",
   [switch]$Install,
   [switch]$Check,
+  [string]$TorchIndex = $env:NOCTURNE_TORCH_INDEX,
   [string]$Distro = "Ubuntu",
   [string]$RawBase = "https://raw.githubusercontent.com/OhadRose20596/nocturne/main/scripts"
 )
@@ -14,6 +15,7 @@ $ErrorActionPreference = "Continue"
 $VmId = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
 $Ports = @('2222', '50070-50079')
 
+if ($TorchIndex -and $TorchIndex -notmatch '^https://[A-Za-z0-9._/:-]+$') { Write-Host "-TorchIndex must be an https URL of a wheel index (got: $TorchIndex)"; exit 1 }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin -and -not $Check) {
   Write-Host "Restarting as administrator (firewall and network profile need it)..."
@@ -21,6 +23,7 @@ if (-not $isAdmin -and -not $Check) {
   if ($Key) { $a += @('-Key', "`"$Key`"") }
   if ($Coordinator) { $a += @('-Coordinator', $Coordinator) }
   if ($Install) { $a += '-Install' }
+  if ($TorchIndex) { $a += @('-TorchIndex', $TorchIndex) }
   Start-Process powershell -Verb RunAs -ArgumentList $a
   exit
 }
@@ -147,7 +150,9 @@ if ($Key) { $kf = Join-Path $work "key.pub"; Set-Content -Path $kf -Value $Key -
 if ($Coordinator) { $args2 += " --coordinator $Coordinator" }
 if ($Install) { $args2 += " --install" }
 if ($Check) { $args2 += " --check" }
-wsl -d $Distro -- bash -lc "tr -d '\r' < '$shW' > ~/.nocturne_join.sh && NOCTURNE_WIN_IP=$winIp bash ~/.nocturne_join.sh $args2; test -s ~/nocturne_join_`$(hostname -s).txt"
+$envW = "NOCTURNE_WIN_IP=$winIp"
+if ($TorchIndex) { $envW += " NOCTURNE_TORCH_INDEX='$TorchIndex'" }
+wsl -d $Distro -- bash -lc "tr -d '\r' < '$shW' > ~/.nocturne_join.sh && $envW bash ~/.nocturne_join.sh $args2; test -s ~/nocturne_join_`$(hostname -s).txt"
 if ($LASTEXITCODE -ne 0) {
   Write-Host "The Linux part did not write a report (exit $LASTEXITCODE). Copy the text of this window and send it instead."
   Copy-Item $extra (Join-Path ([Environment]::GetFolderPath('Desktop')) "nocturne_join_$env:COMPUTERNAME.txt")

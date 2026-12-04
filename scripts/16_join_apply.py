@@ -101,6 +101,7 @@ def cmd_invite(_):
     print("  curl -fsSL %s/15_join.sh -o /tmp/15_join.sh && bash /tmp/15_join.sh --install --coordinator %s --key '%s'\n" % (RAW, ip, key))
     print("Windows with WSL2, in PowerShell on the new machine:\n")
     print("  iwr -UseBasicParsing %s/15_join.ps1 -OutFile $env:TEMP\\15_join.ps1; powershell -ExecutionPolicy Bypass -File $env:TEMP\\15_join.ps1 -Install -Coordinator %s -Key '%s'\n" % (RAW, ip, key))
+    print("A host without an NVIDIA card: name the torch wheel index. Put NOCTURNE_TORCH_INDEX=<url> before 'bash', or add -TorchIndex <url> on Windows (docs/JOIN.md).")
     print("Drop --install / -Install on a machine that is already set up. The receiver listens on %s:%d (LAN only, no auth, ADR-009)." % (ip, PORT))
 
 

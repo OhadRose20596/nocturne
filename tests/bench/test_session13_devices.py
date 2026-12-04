@@ -662,6 +662,8 @@ def test_join_apply_prints_the_inventory_and_what_it_means():
     ps = (ROOT / "scripts" / "15_join.ps1").read_text()
     for fact in ("win_power", "win_cpu", "win_ram_gb", "win_video"):
         assert f"Fact {fact} " in ps, fact
+    # the wheel index reaches WSL, and survives the restart as administrator
+    assert "$a += @('-TorchIndex', $TorchIndex)" in ps and "NOCTURNE_TORCH_INDEX='$TorchIndex'" in ps and "&& $envW bash ~/.nocturne_join.sh" in ps
 
 
 def test_numerics_include_a_compute_dtype_given_by_the_flag():

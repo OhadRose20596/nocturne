@@ -41,7 +41,7 @@ The join report decides. Nobody guesses the vendor.
 1. Ohad runs `bash scripts/15_join.sh --check ...` on the host (`docs/JOIN.md`). The report now carries the host inventory: CPU model, physical and logical cores, ISA flags, RAM total and free, display adapters, power state, and, once torch imports, the torch threads, the memory bandwidth and every device torch sees.
 2. `python scripts/16_join_apply.py apply ...` prints the inventory and one line that says what it means.
 3. The rule: an NVIDIA GPU gives `cuda`. Else, `torch_xpu=1` in the report gives `xpu` (set `backend: xpu` in `peers.yaml` by hand; the tool writes `cpu`). Else `cpu`.
-4. To get `torch_xpu=1` the host needs the XPU wheel. The join script takes the wheel index from `NOCTURNE_TORCH_INDEX` on a host without NVIDIA. The install command is given to Ohad as a message; it is never run by an assistant.
+4. To get `torch_xpu=1` the host needs the XPU wheel. The join script takes the wheel index from `NOCTURNE_TORCH_INDEX` on a host without NVIDIA. On Windows it is the parameter `-TorchIndex` of `15_join.ps1`, which passes it into WSL. The install command is given to Ohad as a message; it is never run by an assistant.
 
 The ISA flags say which dtype can be fast on the CPU: `avx512_bf16` or `amx_bf16` (x86) and `FEAT_BF16` (Arm) are native bfloat16; `avx512_fp16` is native float16. Without them a bfloat16 or float16 product is converted on the way and is slow. The flags are a hint. The dtype is chosen from a measurement (section 5).
 

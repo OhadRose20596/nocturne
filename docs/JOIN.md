@@ -70,7 +70,8 @@ On Linux with an NVIDIA card the wheel index is `cu130`, or `cu126` for cards ol
 With `--install`, pip uses a temporary folder under `~/.cache`, because `/tmp` is a small RAM disk on Ubuntu 26.04.
 The torch version is not pinned by default. Set `NOCTURNE_TORCH_VERSION` and `NOCTURNE_TORCH_INDEX` to pin it.
 A venv where torch already imports is never changed. `--install` repairs a venv where it does not.
-On a host without an NVIDIA card `NOCTURNE_TORCH_INDEX` chooses the wheel: `https://download.pytorch.org/whl/cpu` for a CPU worker, `https://download.pytorch.org/whl/xpu` for an Intel GPU that PyTorch lists. Which one a host gets is decided from its `--check` report, `docs/BACKENDS_TORCH.md` section 3. Without the variable pip takes the default wheel of the platform.
+On a host without an NVIDIA card `NOCTURNE_TORCH_INDEX` chooses the wheel: `https://download.pytorch.org/whl/cpu` for a CPU worker, `https://download.pytorch.org/whl/xpu` for an Intel GPU that PyTorch lists. Which one a host gets is decided from its `--check` report, `docs/BACKENDS_TORCH.md` section 3. Without the variable pip takes the default wheel of the platform, which on Linux and WSL2 is the large CUDA build.
+On Windows give the index as `-TorchIndex <url>`; `15_join.ps1` passes it into WSL. The variable alone is not enough there: the script restarts as administrator and a variable of the first window does not reach the second. Added on 2026-12-04, not yet run on a Windows machine.
 `16_join_apply.py apply` prints the inventory of the report and one line on the backend. It writes `backend: cpu` for a host without NVIDIA; `xpu` is set by hand when the report says `torch_xpu=1`.
 
 ## Report format
