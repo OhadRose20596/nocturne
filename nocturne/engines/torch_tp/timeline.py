@@ -568,6 +568,13 @@ def write_host_samples(run: dict, d: Path) -> dict:
             dt = (rows[-1]["t"] - rows[0]["t"]) / 1e9
             h["ranks"][m["rank"]] = {"process_cpu_cores": (rows[-1]["pc"] - rows[0]["pc"]) / dt if dt else None, "samples": len(rows),
                                      "interval_ms_mean": dt / (len(rows) - 1) * 1000}
+            rss = [r["rss"] for r in rows if "rss" in r]
+            if rss:                 # a cpu or xpu rank (session 13): its memory is the resident memory of the process
+                h["ranks"][m["rank"]].update(rss_peak_bytes=max(rss), rss_last_bytes=rss[-1])
+            avail = [r["ma"] for r in rows if "ma" in r]
+            if avail:
+                h["ram_available_min_bytes"] = min(avail)
+                h["ram_available_first_bytes"] = avail[0]
             if m.get("host_level") and "hb" in rows[0]:
                 h["host_cpu_busy_fraction"] = (rows[-1]["hb"] - rows[0]["hb"]) / dt / (m.get("ncpu") or 1) if dt else None
                 net = {}
@@ -618,6 +625,8 @@ def trace(run: dict) -> dict:
             elif prev is not None and r["t"] > prev["t"]:
                 dt = (r["t"] - prev["t"]) / 1e9
                 ev.append({"ph": "C", "name": f"cpu cores {m['rank']}", "pid": pid, "ts": r["t"] / 1000, "args": {"process": (r["pc"] - prev["pc"]) / dt}})
+                if "rss" in r:
+                    ev.append({"ph": "C", "name": f"rss GB {m['rank']}", "pid": pid, "ts": r["t"] / 1000, "args": {"rss": r["rss"] / 1e9}})
             if "pc" in r:
                 prev = r
     return {"traceEvents": ev, "displayTimeUnit": "ms"}

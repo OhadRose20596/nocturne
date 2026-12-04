@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from .clock import now_ns
+from .devices import SHARED_RAM
 
 COLS = ("kind", "t0_ns", "t1_ns", "step", "req", "peer", "bytes", "tokens", "slot", "ch")
 CH_GROUP, CH_PIPE, CH_CTL = "g", "p", "c"      # which socket to that peer: the group link, the pipeline link, the control link
@@ -176,6 +177,12 @@ class Sampler:
         self._threads: list[threading.Thread] = []
         self._smi = None
         self.gpu = host_level and (device.split(":")[0] == "cuda" if gpu is None else gpu)      # gpu: the host has a CUDA rank
+        # session 13: a cpu or xpu rank lives in the system RAM, so its samples carry the resident memory of the process
+        # (rss) and, on the host level sampler, the free RAM of the host (ma). Other ranks: the rows of before
+        self.ram = device.split(":")[0] in SHARED_RAM
+        if device.split(":")[0] == "xpu":
+            self.meta["notes"].append("xpu: no utilization samples (no source without root that is safe from a second thread); "
+                                      "the device's compute comes from the engine's own stamps")
         self._stopped = False
 
     def start(self) -> "Sampler":
@@ -203,6 +210,10 @@ class Sampler:
         ps = self._ps
         c = self._proc.cpu_times()
         row = {"t": now_ns(), "pc": c.user + c.system}
+        if self.ram:
+            row["rss"] = self._proc.memory_info().rss
+            if self.host_level:
+                row["ma"] = ps.virtual_memory().available
         if self.host_level:
             h = ps.cpu_times()
             row["hb"] = sum(h) - h.idle - getattr(h, "iowait", 0.0)

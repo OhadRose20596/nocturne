@@ -19,3 +19,5 @@ def add_arguments(ap) -> None:
     ap.add_argument("--profiles", default=None, help="--auto: a JSON file of host profiles in place of the benchmark")
     ap.add_argument("--links", default=None, help="--auto: a JSON file of link profiles in place of the measurement")
     ap.add_argument("--max-seq-len", type=int, default=4096, help="--auto: context length of the placement")
+    ap.add_argument("--no-modes", action="store_true", help="--auto: a cpu or xpu host is planned in the run's dtype with chunked "
+                    "weights only; without it the planner also profiles float32 and dense weights and takes the best (docs/PLANNER.md)")

@@ -37,7 +37,7 @@ PROMPTS = ROOT / "nocturne" / "bench" / "prompts"
 SHIP_DEFAULT = True
 # the planner's options (autoplan.add_arguments): left out of the record of a run that did not plan, which stays as it was
 PLANNER_ARGS = ("auto", "hosts", "model", "k", "k_max", "requester", "budget", "allow_extra_hosts", "reprofile", "workload_tokens",
-                "profiles", "links", "max_seq_len")
+                "profiles", "links", "max_seq_len", "no_modes")
 
 
 def sh(peer: dict, cmd: str, timeout: float = 120) -> subprocess.CompletedProcess:
@@ -149,6 +149,104 @@ def host_state(peer: dict, local: bool, osname: str, has_cuda: bool, run=None, l
 
 
 TIMESYNC = "-m nocturne.bench.probes.timesync --json --samples 4"
+# session 13: named in a record only when they are set, so the record of a run without them is the record of before
+S13_ARGS = {"resident": None, "compute_dtype": None, "ram_fraction": None, "os_reserve_gib": None, "allow_battery": False,
+            "host_probe": False}
+
+
+def model_shape(op, auto, log) -> dict | None:
+    """hidden and intermediate size of the run's model, for the matrix product of the host probe. None: its default."""
+    try:
+        if auto:
+            d = auto["dims"]
+        else:
+            from . import autoplan
+            peer = op.peer(op.coord)
+            d = autoplan.remote_dims(peer, op.model_dir) if peer.get("ssh") else autoplan.dims_of(op.model_dir)
+        return {"hidden": d.hidden, "intermediate": d.intermediate}
+    except Exception as e:      # noqa: BLE001 - the probe then uses its default shape and says so
+        log(f"[run] host probe: the model shape could not be read ({type(e).__name__}: {e}); the probe uses its default shape")
+        return None
+
+
+def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
+    """Session 13, before the plan. Every host with a cpu or xpu rank is probed on the host itself (hostprobe.py): its
+    free RAM gives the host budget of the placement (free x fraction - OS reserve) when the placement names none, and
+    the time of one matrix product per dtype is recorded. --compute-dtype gives the cpu and xpu ranks that name none
+    a compute dtype: a dtype, or auto for what the probe chose. With --host-probe every other host gets the light
+    probe (power, frequency). A probe that fails is logged and fails nothing. Returns {"hosts": {host: {"start": probe}},
+    "budget": {host: arithmetic}, "compute_dtype": {host: choice}}."""
+    from ...placement.budget import OS_RESERVE_GIB, RAM_FRACTION, shared_ram_budget
+    from . import hostprobe
+    shared = op.shared_ram_hosts()
+    hosts = sorted(set(shared) | ({s.host for s in op.slots} if a.host_probe else set()))
+    out = {"hosts": {}, "budget": {}, "compute_dtype": {}}
+    if not hosts:
+        return out
+    fraction = a.ram_fraction if a.ram_fraction is not None else RAM_FRACTION
+    reserve = a.os_reserve_gib if a.os_reserve_gib is not None else OS_RESERVE_GIB
+    budgets, dtypes = {}, {}
+    for h in hosts:
+        args = ["--light"]
+        if h in shared:
+            threads = next((r.get("threads") for st in op.yaml.get("stages") or [] for r in st.get("ranks") or []
+                            if r.get("host") == h and r.get("threads")), None)
+            args = ["--device", shared[h]] + (["--shape", json.dumps(shape)] if shape else []) + (["--threads", str(threads)] if threads else [])
+        try:
+            p = hostprobe.run_remote(op.peer(h), op.python(h), args, run)
+        except Exception as e:      # noqa: BLE001
+            out["hosts"][h] = {"start": None, "error": f"{type(e).__name__}: {e}"}
+            log(f"[run] host probe of {h} failed ({type(e).__name__}: {e}): no measured RAM budget and no power state for it")
+            continue
+        out["hosts"][h] = {"start": p}
+        st = p.get("state") or {}
+        log(f"[run] {h}: power {st.get('power')}, plan {st.get('plan') or 'n/a'}, CPU {('%.0f MHz' % st['mhz']) if st.get('mhz') else 'frequency n/a'}"
+            + (f", {st['perf_percent']:.0f}% of nominal" if st.get("perf_percent") is not None else ""))
+        if h not in shared:
+            continue
+        free = (p.get("ram") or {}).get("available_bytes")
+        if free is not None:
+            b = shared_ram_budget(free, fraction, reserve)
+            given = (op.yaml.get("host_budget_gb") or {}).get(h)
+            b["applied"] = given is None
+            if given is None:
+                budgets[h] = b["budget_gb"]
+                log(f"[run] shared RAM budget of {h}: {b['text']} (host_budget_gb of this run)")
+            else:
+                b["placement_gb"] = float(given)
+                log(f"[run] shared RAM budget of {h}: {b['text']}; the placement gives {float(given):g} GB and keeps it"
+                    + ("" if float(given) <= b["budget_gb"] else ": MORE than the measured budget"))
+            out["budget"][h] = b
+        mm = p.get("matmul") or {}
+        pick = p.get("compute_dtype") or {}
+        if mm.get("decode"):
+            ms = ", ".join(f"{k} {v:.2f} ms" if v is not None else f"{k} n/a" for k, v in mm["decode"].items())
+            log(f"[run] {h}: one product {mm['shape'][0]} x {mm['shape'][1]} on {shared[h]}, one token: {ms}; the probe would compute in "
+                f"{pick.get('dtype')} ({pick.get('why')})")
+        if a.compute_dtype:
+            dtypes[h] = pick.get("dtype") if a.compute_dtype == "auto" else a.compute_dtype
+            out["compute_dtype"][h] = {"asked": a.compute_dtype, "dtype": dtypes[h], "why": pick.get("why") if a.compute_dtype == "auto" else "given"}
+    op.apply(budgets, {h: d for h, d in dtypes.items() if d})
+    return out
+
+
+def host_postflight(op, pre: dict, a, log, run=None) -> dict:
+    """The light probe again after the run, on every host probed before it; then whether the run counts as a
+    measurement (hostprobe.validity: no host on battery, unless --allow-battery)."""
+    from . import hostprobe
+    for h, v in pre["hosts"].items():
+        try:
+            v["end"] = hostprobe.run_remote(op.peer(h), op.python(h), ["--light"], run, 60.0)
+        except Exception as e:      # noqa: BLE001
+            v["end"] = None
+            v["end_error"] = f"{type(e).__name__}: {e}"
+        v["throttled_during_run"] = hostprobe.throttled_during(v.get("start"), v.get("end"))
+    val = hostprobe.validity(pre["hosts"], a.allow_battery)
+    for r in val["reasons"]:
+        log(f"[run] NOT VALID as a measurement: {r} (--allow-battery accepts it)")
+    for r in val["forced"]:
+        log(f"[run] note: {r}; accepted with --allow-battery")
+    return val
 
 
 def _json_line(text: str) -> dict | None:
@@ -338,6 +436,14 @@ def main(argv=None) -> int:
                     "(~/.nocturne/cache_cold/<run id>.<8 hex digits of this invocation>), removed after the run")
     ap.add_argument("--network", default=None, help="the operator's label for the network of this run (wifi, wired, loopback)")
     ap.add_argument("--dtype", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--resident", choices=["chunked", "dense"], default=None, help="how every rank that names none holds quantized "
+                    "weights: chunked (as before: blocks, expanded at every use) or dense (expanded once at load, more memory)")
+    ap.add_argument("--compute-dtype", choices=["auto", "bfloat16", "float32", "float16"], default=None, help="the dtype cpu and xpu "
+                    "ranks that name none compute in; auto takes what the host probe measured. The wire dtype does not change")
+    ap.add_argument("--ram-fraction", type=float, default=None, help="share of the free RAM a cpu or xpu host may plan (default 0.8)")
+    ap.add_argument("--os-reserve-gib", type=float, default=None, help="RAM kept for the OS on a cpu or xpu host (default 2 GiB)")
+    ap.add_argument("--allow-battery", action="store_true", help="a probed host on battery does not make the run invalid")
+    ap.add_argument("--host-probe", action="store_true", help="probe power and CPU frequency on every host, not only cpu and xpu hosts")
     from .autoplan import add_arguments
     add_arguments(ap)
     a = ap.parse_args(argv)
@@ -420,7 +526,8 @@ def main(argv=None) -> int:
            "git": {"sha": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
                    "dirty": bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "nocturne/engines"],
                                                 capture_output=True, text=True).stdout.strip())},
-           "args": {k: v for k, v in vars(a).items() if a.auto or k not in PLANNER_ARGS}, "outcome": None}
+           "args": {k: v for k, v in vars(a).items() if (a.auto or k not in PLANNER_ARGS) and (k not in S13_ARGS or v != S13_ARGS[k])},
+           "outcome": None}
 
     def save():
         (run_dir / "record.json").write_text(json.dumps(rec, indent=1, default=str))
@@ -453,7 +560,16 @@ def main(argv=None) -> int:
     rec["model"] = {"key": op.placement.model, "dir": op.model_dir}
     rec["coordinator"] = {"host": op.coord, "hostname": op.peer(op.coord).get("host"), "operator_hostname": socket.gethostname().split(".")[0],
                           "remote": bool(op.peer(op.coord).get("ssh")), "run_dir": op.host_dir(op.coord)}
+    hostpre = host_preflight(op, a, log, shape=model_shape(op, auto, log) if op.shared_ram_hosts() else None)
+    if hostpre["hosts"]:
+        rec["host_probe"] = hostpre["hosts"]
+        if hostpre["budget"]:
+            rec["shared_ram_budget"] = hostpre["budget"]
+        if hostpre["compute_dtype"]:
+            rec["compute_dtype"] = hostpre["compute_dtype"]
     extra = {}                  # named only when asked for: without the new flags the job file is the job file of before
+    if a.resident:
+        extra["resident"] = a.resident
     if a.warmup:
         extra["warmup"] = runconfig.warmup_requests(a.warmup, workload["warmup"] if workload else None)
     if a.link_probe:
@@ -542,6 +658,8 @@ def main(argv=None) -> int:
             rec[k] = crec[k]
     rec["frames"].update({k: v for k, v in (crec.get("frames") or {}).items() if k != "predicted"})
     rec["outcome"] = crec.get("outcome") or "error"
+    if hostpre["hosts"]:
+        rec["validity"] = host_postflight(op, hostpre, a, log)
     if rec.get("shipping"):       # two hashes of the model: the coordinator's own, and the operator's shell command on that host
         rec["shipping"]["agrees_with_preflight"] = rec["shipping"].get("model_files") == rec["preflight"]["hosts"][op.coord].get("model_sha256")
         by_name = {r["name"]: r for r in rec.get("ranks") or []}

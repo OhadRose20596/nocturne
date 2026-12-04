@@ -22,7 +22,8 @@ JOIN_SCRIPT = ROOT / "scripts" / "16_join_apply.py"
 
 CHECK_CODE = ("import hashlib, json, pathlib, platform, nocturne.engines.torch_tp as m; d = pathlib.Path(m.__file__).parent; "
               "h = hashlib.sha256(); [h.update(f.name.encode() + f.read_bytes()) for f in sorted(d.glob('*.py'))]; import torch; "
-              "dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu'); "
+              "dev = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else "
+              "('xpu' if getattr(torch, 'xpu', None) is not None and torch.xpu.is_available() else 'cpu')); "
               "print('NOCTURNE_CHECK ' + json.dumps({'engine': h.hexdigest(), 'torch': torch.__version__, 'device': dev, "
               "'host': platform.node()}))")
 

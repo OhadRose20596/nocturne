@@ -11,7 +11,7 @@ import time
 
 import torch
 
-from . import transport
+from . import devices, transport
 from .config import Qwen2Config, load_config
 from .loader import load_rank
 from .model import Comm, Qwen2TP
@@ -45,6 +45,8 @@ def pick_device(name: str | None = None) -> str:
         return "mps"
     if torch.cuda.is_available():
         return "cuda"
+    if getattr(torch, "xpu", None) is not None and torch.xpu.is_available():
+        return "xpu"
     return "cpu"
 
 
@@ -136,10 +138,7 @@ class LinkComm(Comm):
         pending = self._send(wire, tuple(xc.shape)); t2 = ns()
         yc = self._recv(len(wire), pending); t3 = ns()
         out = self._sum(x, xc, yc); t4 = ns()
-        if self.device == "mps":
-            torch.mps.synchronize()
-        elif self.device == "cuda":
-            torch.cuda.synchronize()
+        devices.synchronize(self.device, torch)
         t5 = ns()
         if self._cur is None:
             self.begin_step()
@@ -165,11 +164,7 @@ class LinkComm(Comm):
 
 
 def mem_metrics(device: str) -> dict:
-    if device == "mps":
-        return {"current_allocated_bytes": torch.mps.current_allocated_memory(), "driver_allocated_bytes": torch.mps.driver_allocated_memory()}
-    if device == "cuda":
-        return {"current_allocated_bytes": torch.cuda.memory_allocated(), "driver_allocated_bytes": torch.cuda.memory_reserved()}
-    return {"current_allocated_bytes": None, "driver_allocated_bytes": None}
+    return devices.memory(device, torch)
 
 
 def _flush_print(*a, **kw):

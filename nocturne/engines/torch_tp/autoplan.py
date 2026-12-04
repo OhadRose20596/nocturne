@@ -7,6 +7,7 @@ them: the model numbers, the compute profile of every host (profile.py, cached),
 measured every time), the fitted constants (nocturne/placement/fit.json), the engine planner as the memory check
 (plan.plan with kv_slots = K), and the files plan_table.json, plan_table.csv, plan_table.md and the chosen placement.
 --profiles and --links take a file in place of a measurement (hosts that are off, a backtest on recorded timing)."""
+import copy
 import dataclasses
 import hashlib
 import json
@@ -25,6 +26,7 @@ from ...placement.cost import Constants, HostProfile, Link, Shape, World
 from ...placement.search import GB, Host, ModelBytes, Options, Result, search
 from . import profile as prof
 from . import runconfig
+from .devices import mode_cost, mode_token, rank_modes, shared_ram, split_token
 from .autoargs import add_arguments  # noqa: F401 - the name callers know
 from .plan import (MAX_SLOTS, MPS_HEAP, PROCESS_OVERHEAD, Dims, PlanError, QuantInfo, bytes_per_step, frames_per_step, host_totals,
                    placement_from_dict, plan, workspace_bytes)
@@ -66,6 +68,34 @@ def remote_dims(peer: dict, model_path: str, timeout: float = 120.0) -> Dims:
     raise RuntimeError(f"{peer.get('name')} could not read {model_path}: {(r.stderr or r.stdout).strip()[-300:]}")
 
 
+def expand_modes(y: dict) -> dict:
+    """In place: a rank whose device is a mode token ("cpu+float32+dense", devices.mode_token) gets its device, its
+    compute dtype and its residency as the placement spells them. The search knows a host only by its device string."""
+    for st in y.get("stages") or []:
+        for r in st.get("ranks") or []:
+            dev, cd, res = split_token(r.get("device") or "mps")
+            if cd or res:
+                r["device"] = dev
+                if cd:
+                    r["compute_dtype"] = cd
+                if res:
+                    r["resident"] = res
+    return y
+
+
+def host_modes(d: Dims, wire: str = "bfloat16") -> list:
+    """The modes a cpu or xpu host is profiled in: the run's dtype and float32, and for a quantized model each of
+    them with dense weights too. The first is the default mode."""
+    out = [(wire, None), ("float32", None)]
+    if d.quant is not None:
+        out += [(wire, "dense"), ("float32", "dense")]
+    return out
+
+
+def mode_name(mode: tuple) -> str:
+    return f"{mode[0]}, {mode[1] or 'chunked'}"
+
+
 def rank_bytes_of(d: Dims, opt: Options, pair: bool = False):
     """ModelBytes.rank_bytes for search(): the footprint of every rank of one stage exactly as plan.plan counts it
     (weights by share, the KV heads its query heads need, its workspace, the MPS heap only for a large tensor). The
@@ -86,7 +116,7 @@ def rank_bytes_of(d: Dims, opt: Options, pair: bool = False):
             y = {"model": "m", "coordinator": {"host": stages[0]["ranks"][0]["host"]}, "reduce_dtype": opt.reduce_dtype,
                  "max_seq_len": opt.max_seq_len, "prefill_max": opt.prefill_max, "granule": opt.granule, "allow_mixed_devices": True,
                  "stages": stages}
-            specs = plan(d, placement_from_dict(y), check_budget=False, kv_slots=k, pair=pair and k >= 2)
+            specs = plan(d, placement_from_dict(expand_modes(y)), check_budget=False, kv_slots=k, pair=pair and k >= 2)
             cache[key] = tuple(sp.planned["footprint"] for sp in specs if sp.stage_name == "t")
         return cache[key]
 
@@ -116,7 +146,7 @@ def verifier(d: Dims, pair: bool = False):
     pair: the run will use --tp-interleave 2, so a rank of a TP group holds the work space of two requests."""
     def verify(stages, placement, k):
         try:
-            p = placement_from_dict(placement)
+            p = placement_from_dict(expand_modes(copy.deepcopy(placement)))
             specs = plan(d, p, kv_slots=k, pair=pair and k >= 2)
         except PlanError as e:
             return {"ok": False, "error": str(e)}
@@ -166,7 +196,9 @@ def torch_version(peer: dict) -> str | None:
 
 
 def measure_profiles(hosts: list, peers: dict, shape: dict, devices: dict, reprofile: bool = False, log=print,
-                     root: str = "~/.nocturne/profile") -> dict:
+                     root: str = "~/.nocturne/profile", modes: dict | None = None) -> dict:
+    """{host: profile} in the default mode. `modes` ({host: [(compute dtype, resident), ...]}, session 13): the host
+    is profiled in each of them and the answer for it is {mode: profile}; the first mode is the default one."""
     from .hybrid_run import engine_hash_local
     eh = engine_hash_local()
     out = {}
@@ -175,8 +207,30 @@ def measure_profiles(hosts: list, peers: dict, shape: dict, devices: dict, repro
         tv = torch_version(peer)
         if tv is None:
             raise RuntimeError(f"host {h} does not answer (ssh, or its engine python): no profile. Use --profiles FILE for hosts that are off")
-        out[h] = prof.cached(h, peer, peer.get("python") or sys.executable, shape, devices[h], eh, tv, reprofile, root, log=log)
+        py = peer.get("python") or sys.executable
+        if not (modes or {}).get(h):
+            out[h] = prof.cached(h, peer, py, shape, devices[h], eh, tv, reprofile, root, log=log)
+            continue
+        threads = peer.get("threads") if devices[h].split(":")[0] == "cpu" else None
+        out[h] = {m: prof.cached(h, peer, py, prof.mode_shape(shape, m[0] if m[0] != shape["dtype"] else None, m[1], threads),
+                                 devices[h], eh, tv, reprofile, root, log=log) for m in modes[h]}
     return out
+
+
+def measured_budget(h: str, peer: dict, fraction: float | None, reserve_gib: float | None, log=print) -> tuple | None:
+    """(GB, why) of a cpu or xpu host from its free RAM now (hostprobe, light), or None when the host does not answer."""
+    from ...placement.budget import OS_RESERVE_GIB, RAM_FRACTION, shared_ram_budget
+    from . import hostprobe
+    try:
+        p = hostprobe.run_remote(dict(peer, name=h), peer.get("python") or sys.executable, ["--light"], timeout=60.0)
+        free = p["ram"]["available_bytes"]
+        if free is None:
+            return None
+    except Exception as e:      # noqa: BLE001 - the entry's default budget stays
+        log(f"[plan] {h}: the free RAM could not be measured ({type(e).__name__}: {e}); the budget of its peers.yaml entry stays")
+        return None
+    b = shared_ram_budget(free, fraction if fraction is not None else RAM_FRACTION, reserve_gib if reserve_gib is not None else OS_RESERVE_GIB)
+    return b["budget_gb"], "measured now: " + b["text"]
 
 
 # ---- the workload ------------------------------------------------------------------------------------------------------
@@ -215,7 +269,8 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
               requester: str | None = None, budgets: dict | None = None, k_max: int = 4, allow_extra_hosts: bool = False,
               reprofile: bool = False, workload: str | None = None, workload_tokens_file: str | None = None,
               profiles_file: str | None = None, links_file: str | None = None, max_seq_len: int = 4096, prefill_max: int = 256,
-              constants: Constants | None = None, dims: Dims | None = None, log=print, pair: bool = False) -> dict:
+              constants: Constants | None = None, dims: Dims | None = None, log=print, pair: bool = False, modes: bool = True,
+              ram_fraction: float | None = None, os_reserve_gib: float | None = None) -> dict:
     """Profiles, search, check. pair: the run will use --tp-interleave 2 (memory check only; the rate is planned without pairs). Returns {"result": Result, "summary", "rows", "profile", "world", "mb", "dims"}."""
     from .launch import load_peers, model_dir_of
     peers = peers or load_peers(peers_path)
@@ -242,17 +297,23 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         gb, why = machine_budget(known[h])
         if budgets and h in budgets:
             gb, why = float(budgets[h]), "given on the command line"
+        elif shared_ram(devices[h]) and not profiles_file:         # a cpu or xpu host: its free RAM now (session 13)
+            gb, why = measured_budget(h, known[h], ram_fraction, os_reserve_gib, log) or (gb, why)
         budget_note[h] = why
         host_list.append(Host(h, devices[h], gb))
     shape = prof.shape_of(dims)
 
     notes = []
+    by_mode: dict = {}                  # host -> {mode: profile}, for the cpu and xpu hosts that were profiled in several modes
     if profiles_file:
         pj = json.loads(Path(profiles_file).read_text())
         raw_profiles = {h: pj["hosts"][h] for h in hosts}
         notes.append(f"Compute profiles from the file {profiles_file}: {pj.get('source', 'no source given')}.")
     else:
-        raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log)
+        want = {h: host_modes(dims, shape["dtype"]) for h in hosts if shared_ram(devices[h])} if modes else {}
+        raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log, modes=want)
+        by_mode = {h: raw_profiles[h] for h in want}
+        raw_profiles = {h: (p[want[h][0]] if h in want else p) for h, p in raw_profiles.items()}
     if links_file:
         lj = json.loads(Path(links_file).read_text())
         raw_links = {"links": lj["links"], "file": links_file, "source": lj.get("source")}
@@ -292,22 +353,63 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         wl_info.update(requests=len(wl), prompt_tokens=sum(n for n, _ in wl), generated_tokens=sum(g for _, g in wl))
 
     t0 = time.time()
-    res = search(host_list, requester, mb, w, opt, wl, verifier(dims, pair))
+    mode_note = None
+    if by_mode:
+        res, w, raw_profiles, mode_note = search_modes(by_mode, host_list, devices, raw_profiles, links_of(raw_links["links"]), const, dims,
+                                                       shape["dtype"], lambda hl, mbx, wx: search(hl, requester, mbx, wx, opt, wl, verifier(dims, pair)), mb)
+        for c in res.candidates:
+            if c.placement:
+                expand_modes(c.placement)
+        notes.append("Compute mode of the cpu and xpu hosts (session 13): " + "; ".join(
+            f"{h} computes in {mode_name(v['chosen'])} ({v['why']})" for h, v in mode_note.items()) + ".")
+    else:
+        res = search(host_list, requester, mb, w, opt, wl, verifier(dims, pair))
     rows = table.rows(res, dims.n_heads)
     summary = {"model": model, "requester": requester, "n_min": res.n_min, "k_asked": res.k_asked, "k": res.k, "k_max": k_max,
                "objective": res.objective, "reason": res.reason, "allow_extra_hosts": allow_extra_hosts,
                "hosts": {h.name: h.budget_gb for h in host_list}, "budget_notes": budget_note, "notes": notes,
                "workload": wl_info, "constants": fit, "search_s": time.time() - t0,
                "candidates": len(rows), "feasible": sum(r["feasible"] for r in rows)}
+    if mode_note:
+        summary["modes"] = {h: {"chosen": list(v["chosen"]), "why": v["why"], "ms_per_layer": v["ms_per_layer"]} for h, v in mode_note.items()}
     profile = {"hosts": {h: _profile_record(raw_profiles[h]) for h in hosts}, "links": raw_links.get("links"),
                "link_probe": {k_: v for k_, v in raw_links.items() if k_ not in ("links", "probes")}, "shape_key": prof.shape_key(shape)}
     return {"result": res, "summary": summary, "rows": rows, "profile": profile, "world": w, "mb": mb, "dims": dims}
 
 
+def search_modes(by_mode: dict, host_list: list, devices: dict, raw_profiles: dict, links: dict, const, dims: Dims, wire: str,
+                 run, mb: ModelBytes) -> tuple:
+    """The search with a compute mode for every cpu and xpu host. Two tries at most: every such host in the first mode
+    of devices.rank_modes (the least memory among the modes within 10 percent of its fastest), and every such host in
+    the mode that holds the least memory. The try whose chosen layout has the higher objective wins; a try without a
+    feasible layout loses. `run(host_list, model bytes, world)` is the search. Returns (result, world, the profiles
+    of the modes used, {host: {"chosen", "why", "ms_per_layer"}})."""
+    ms = {h: {m: sum(prof.per_layer(p, "decode_ms", dims.n_layers)) / dims.n_layers for m, p in pm.items()} for h, pm in by_mode.items()}
+    first = {h: rank_modes(ms[h], wire)[0] for h in by_mode}
+    low = {h: min(by_mode[h], key=lambda m: mode_cost(m, wire)) for h in by_mode}
+    tries = [first] + ([low] if low != first else [])
+    best = None
+    for pick in tries:
+        tok = {h: mode_token(devices[h], m[0] if m[0] != wire else None, m[1]) for h, m in pick.items()}
+        hl = [Host(h.name, tok.get(h.name, h.device), h.budget_gb) for h in host_list]
+        profs = {h: (by_mode[h][pick[h]] if h in pick else p) for h, p in raw_profiles.items()}
+        mbx = dataclasses.replace(mb, process_bytes={**mb.process_bytes, **{t: PROCESS_OVERHEAD.get(devices[h].split(":")[0], 0) for h, t in tok.items()}})
+        wx = World({h: host_profile(h, profs[h], dims.n_layers) for h in profs}, links, Shape(dims.n_layers, dims.hidden, first_logits_bytes=dims.vocab * 2), const)
+        res = run(hl, mbx, wx)
+        score = res.chosen.objective if res.chosen is not None and res.chosen.objective is not None else -1.0
+        if best is None or score > best[0]:
+            best = (score, res, wx, profs, pick)
+    _, res, wx, profs, pick = best
+    why = {h: ("the least memory among the modes within 10 percent of its fastest" if pick is first else
+               "the mode that holds the least memory: the faster mode gave no better layout") for h in pick}
+    note = {h: {"chosen": pick[h], "why": why[h], "ms_per_layer": {mode_name(m): round(v, 4) for m, v in ms[h].items()}} for h in pick}
+    return res, wx, profs, note
+
+
 def _profile_record(p: dict) -> dict:
     """What a record keeps of a host profile: the numbers and where they come from, not the raw timing."""
     out = {k: p[k] for k in ("decode_ms", "prefill_ms", "head_ms", "embed_ms", "step_ms", "contention", "device", "torch",
-                             "engine_sha256", "time", "host", "cache", "source") if k in p}
+                             "engine_sha256", "time", "host", "cache", "source", "compute_dtype", "resident", "torch_threads") if k in p}
     if "kinds" in p:
         out["kinds"] = [{"layers": [k["layers"][0], k["layers"][-1] + 1], "n": len(k["layers"]), "decode_ms": k["decode_ms"],
                          "prefill_ms": k["prefill_ms"]} for k in p["kinds"]]
@@ -370,7 +472,8 @@ def from_args(a, workload: str | None = None, log=print) -> dict:
     return auto_plan([h.strip() for h in a.hosts.split(",") if h.strip()], a.model, a.k, peers_path=a.peers, requester=a.requester,
                      budgets=parse_budgets(a.budget), k_max=a.k_max, allow_extra_hosts=a.allow_extra_hosts, reprofile=a.reprofile,
                      workload=workload, workload_tokens_file=a.workload_tokens, profiles_file=a.profiles, links_file=a.links,
-                     max_seq_len=a.max_seq_len, log=log, pair=getattr(a, "tp_interleave", 1) == 2)
+                     max_seq_len=a.max_seq_len, log=log, pair=getattr(a, "tp_interleave", 1) == 2, modes=not getattr(a, "no_modes", False),
+                     ram_fraction=getattr(a, "ram_fraction", None), os_reserve_gib=getattr(a, "os_reserve_gib", None))
 
 
 def plan_main(a) -> int:

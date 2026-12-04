@@ -656,7 +656,7 @@ def test_a_recorded_run_with_slots_matches_every_send_with_a_receive(tiny4, tmp_
 
 def test_default_copy_mode_per_device_and_the_override(monkeypatch):
     monkeypatch.delenv("NOCTURNE_ASYNC_COPY", raising=False)
-    assert hybrid.ASYNC_COPY == {"cuda": "pinned", "mps": "inline", "cpu": "inline"}      # MPS: two threads may not use the device at once
+    assert hybrid.ASYNC_COPY == {"cuda": "pinned", "mps": "inline", "cpu": "inline", "xpu": "inline"}      # MPS: two threads may not use the device at once
     s = hybrid.Sender("cpu", None)
     assert s.mode == "inline"
     s.stop()

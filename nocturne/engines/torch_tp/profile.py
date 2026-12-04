@@ -41,6 +41,20 @@ def shape_of(dims, cfg=None) -> dict:
             "dtype": "bfloat16", "kinds": kinds, "embed_qtype": q.embed if q else None, "head_qtype": q.head if q else None}
 
 
+def mode_shape(shape: dict, compute_dtype: str | None = None, resident: str | None = None, threads: int | None = None) -> dict:
+    """The shape for one compute mode of a host (session 13): the dtype the layer computes in, dense residency of a
+    quantized weight, a thread count. Each is part of the shape only when it differs from the default, so the default
+    mode keeps the shape, and the cache file, of before."""
+    out = dict(shape)
+    if compute_dtype:
+        out["dtype"] = compute_dtype
+    if resident == "dense":
+        out["resident"] = "dense"
+    if threads:
+        out["threads"] = int(threads)
+    return out
+
+
 def shape_key(shape: dict) -> str:
     """A file name for the shape: readable sizes and a hash of everything that decides the time."""
     # one kind: the layer count does not change the time of a layer. Several kinds: which layers hold which kind is part of the key
@@ -113,17 +127,20 @@ def _rand(shape, dtype, device):
     return (torch.randn(*shape, device=device) * 0.02).to(dtype)
 
 
-def _weight(out_f: int, in_f: int, qtype: str | None, dtype, device):
+def _weight(out_f: int, in_f: int, qtype: str | None, dtype, device, dense: bool = False):
     """A weight matrix as the engine holds it: a plain tensor (safetensors), or GGUF blocks of random bytes. Two bits of
-    every byte are cleared, so a half float scale of a block is small and finite wherever it sits in the block."""
+    every byte are cleared, so a half float scale of a block is small and finite wherever it sits in the block.
+    dense: the blocks are expanded once, as the loader does with resident = dense."""
     import torch
     from .quant import BLOCK, DENSE, QuantLinear
     if qtype is None:
         return _rand((out_f, in_f), dtype, device)
     if qtype in DENSE:
-        return QuantLinear(_rand((out_f, in_f), DENSE[qtype], device), qtype)
-    bs, ts = BLOCK[qtype]
-    return QuantLinear(torch.randint(0, 256, (out_f, in_f // bs, ts), dtype=torch.uint8, device=device) & 0x9F, qtype)
+        w = QuantLinear(_rand((out_f, in_f), DENSE[qtype], device), qtype)
+    else:
+        bs, ts = BLOCK[qtype]
+        w = QuantLinear(torch.randint(0, 256, (out_f, in_f // bs, ts), dtype=torch.uint8, device=device) & 0x9F, qtype)
+    return w.weight(dtype) if dense else w
 
 
 def build(shape: dict, kind: dict, device: str, max_seq: int):
@@ -138,15 +155,16 @@ def build(shape: dict, kind: dict, device: str, max_seq: int):
                       vocab_size=shape["vocab"], rms_norm_eps=1e-6, rope_theta=1e6, tie_word_embeddings=shape["tied"],
                       max_position_embeddings=max_seq, eos_token_ids=(), arch_name=shape["arch"], head_dim=hd)
     qt = kind["qtypes"] or {}
+    dn = shape.get("resident") == "dense"
     p = "model.layers.0."
     w = {p + "input_layernorm.weight": _rand((H,), dt, device) + 1, p + "post_attention_layernorm.weight": _rand((H,), dt, device) + 1,
-         p + "self_attn.q_proj.weight": _weight(nh * hd, H, qt.get("q"), dt, device),
-         p + "self_attn.k_proj.weight": _weight(nkv * hd, H, qt.get("k"), dt, device),
-         p + "self_attn.v_proj.weight": _weight(nkv * hd, H, qt.get("v"), dt, device),
-         p + "self_attn.o_proj.weight": _weight(H, nh * hd, qt.get("o"), dt, device),
-         p + "mlp.gate_proj.weight": _weight(I, H, qt.get("gate"), dt, device),
-         p + "mlp.up_proj.weight": _weight(I, H, qt.get("up"), dt, device),
-         p + "mlp.down_proj.weight": _weight(H, I, qt.get("down"), dt, device)}
+         p + "self_attn.q_proj.weight": _weight(nh * hd, H, qt.get("q"), dt, device, dn),
+         p + "self_attn.k_proj.weight": _weight(nkv * hd, H, qt.get("k"), dt, device, dn),
+         p + "self_attn.v_proj.weight": _weight(nkv * hd, H, qt.get("v"), dt, device, dn),
+         p + "self_attn.o_proj.weight": _weight(H, nh * hd, qt.get("o"), dt, device, dn),
+         p + "mlp.gate_proj.weight": _weight(I, H, qt.get("gate"), dt, device, dn),
+         p + "mlp.up_proj.weight": _weight(I, H, qt.get("up"), dt, device, dn),
+         p + "mlp.down_proj.weight": _weight(H, I, qt.get("down"), dt, device, dn)}
     if shape["qkv_bias"]:
         w.update({p + "self_attn.q_proj.bias": _rand((nh * hd,), dt, device), p + "self_attn.k_proj.bias": _rand((nkv * hd,), dt, device),
                   p + "self_attn.v_proj.bias": _rand((nkv * hd,), dt, device)})
@@ -217,6 +235,8 @@ def _contention(model, shape: dict, kind: dict, device: str, seconds: float) -> 
 
 def contend_child(shape: dict, device: str, seconds: float) -> None:
     import torch
+    if shape.get("threads"):
+        torch.set_num_threads(int(shape["threads"]))
     model = build(shape, shape["kinds"][0], device, KV_LEN + PREFILL_TOKENS + 8)
     h = _rand((1, shape["hidden"]), getattr(torch, shape["dtype"]), device)
     _median_ms(model, h, KV_LEN, device, 3)
@@ -234,6 +254,9 @@ def bench(shape: dict, device: str, repeats: int = REPEATS, contend: bool = True
     from .quant import QuantLinear
     dt = getattr(torch, shape["dtype"])
     H = shape["hidden"]
+    dn = shape.get("resident") == "dense"
+    if shape.get("threads"):
+        torch.set_num_threads(int(shape["threads"]))
     max_seq = KV_LEN + PREFILL_TOKENS + 8
     kinds, first, fixed = [], None, []
     with torch.inference_mode():
@@ -251,13 +274,14 @@ def bench(shape: dict, device: str, repeats: int = REPEATS, contend: bool = True
                 del model
         out = {"host": socket.gethostname().split(".")[0], "device": device, "torch": torch.__version__, "engine_sha256": engine_hash_local(),
                "time": time.time(), "shape_key": shape_key(shape), "kinds": kinds, "step_ms": statistics.median(fixed),
-               "kv_len": KV_LEN, "prefill_tokens": PREFILL_TOKENS, "repeats": repeats}
+               "kv_len": KV_LEN, "prefill_tokens": PREFILL_TOKENS, "repeats": repeats,
+               "compute_dtype": shape["dtype"], "resident": "dense" if dn else "chunked", "torch_threads": torch.get_num_threads()}
         out.update(_contention(first[0], shape, first[1], device, contend_s) if contend else {"contention": None})
         model = first[0]
         V = shape["vocab"]
         h = _rand((1, H), dt, device)
         model.norm = _rand((H,), dt, device) + 1
-        model.lm_head = _weight(V, H, shape["head_qtype"], dt, device)
+        model.lm_head = _weight(V, H, shape["head_qtype"], dt, device, dn)
         model.head_rows = (0, V)
 
         def head():
@@ -269,7 +293,7 @@ def bench(shape: dict, device: str, repeats: int = REPEATS, contend: bool = True
             head()
         out["head_ms"] = statistics.median(head() for _ in range(5)) * 1e3
         model.lm_head = None
-        model.embed = _weight(V, H, shape["embed_qtype"], dt, device)
+        model.embed = _weight(V, H, shape["embed_qtype"], dt, device, dn)
         if not isinstance(model.embed, QuantLinear) and model.embed.dtype != dt:
             model.embed = model.embed.to(dt)
         model.embed_rows = (0, V)

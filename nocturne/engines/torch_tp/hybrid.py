@@ -42,7 +42,7 @@ import time
 import numpy as np
 import torch
 
-from . import clock, probe, shipping, transport
+from . import clock, devices, probe, shipping, transport
 from .config import Qwen2Config, config_from_json, config_to_json, load_config
 from .engine import LinkLost, REDUCE_DTYPES, _from_bytes, mem_metrics, pick_device
 from .loader import BudgetExceeded, LoadSpec, load_from_source, load_slices
@@ -86,10 +86,27 @@ def idle_footprint(device: str) -> dict:
 
 
 def sync(device: str) -> None:
-    if device == "mps":
-        torch.mps.synchronize()
-    elif device.split(":")[0] == "cuda":
-        torch.cuda.synchronize(device)      # the rank's own device: without the argument torch waits for the current one (GPU 0)
+    devices.synchronize(device, torch)
+
+
+def xpu_metrics(device: str) -> dict:
+    """Name, memory total and free, and peak allocation of an XPU rank (empty for other devices). Each number is asked
+    for by itself: an Intel GPU driver that does not report one leaves that key out. Not run on a real XPU device yet."""
+    if devices.kind(device) != "xpu":
+        return {}
+    out: dict = {}
+    for key, get in (("xpu_name", lambda: torch.xpu.get_device_name(device)),
+                     ("xpu_mem", lambda: torch.xpu.mem_get_info(device)),
+                     ("max_allocated_bytes", lambda: int(torch.xpu.max_memory_allocated(device)))):
+        try:
+            v = get()
+        except Exception:               # noqa: BLE001 - a missing number never fails a rank
+            continue
+        if key == "xpu_mem":
+            out["xpu_free_bytes"], out["xpu_total_bytes"] = int(v[0]), int(v[1])
+        else:
+            out[key] = v
+    return out
 
 
 def cuda_metrics(device: str) -> dict:
@@ -143,7 +160,7 @@ def bits_f32(b: int) -> float:
 
 
 # ---- sending off the compute thread (--async-send) -------------------------------------------------------------------------
-ASYNC_COPY = {"cuda": "pinned", "mps": "inline", "cpu": "inline"}
+ASYNC_COPY = {"cuda": "pinned", "mps": "inline", "cpu": "inline", "xpu": "inline"}
 POOL_MAX_BYTES = 256 << 20
 
 
@@ -353,10 +370,14 @@ class GroupComm(Comm):
     """All-to-all all-reduce over a group of n ranks. `links` maps every other group rank to its Link."""
 
     def __init__(self, me: int, n: int, links: dict[int, transport.Link], device: str, reduce_dtype: str = "float32",
-                 rec: Recorder | None = None, names: dict[int, str] | None = None, sender: "Sender | None" = None):
+                 rec: Recorder | None = None, names: dict[int, str] | None = None, sender: "Sender | None" = None,
+                 wire_dtype: torch.dtype | None = None):
         if reduce_dtype not in REDUCE_DTYPES:
             raise ValueError(f"reduce_dtype must be one of {REDUCE_DTYPES}")
         self.me, self.n, self.links, self.device = me, n, links, device
+        # session 13: set when this rank computes in another dtype than the run's. A partial leaves in the wire dtype and
+        # the sum is rounded to it before it returns to the compute dtype, so every rank of the group holds the same sum
+        self.wire_dtype = wire_dtype
         self.fp32 = reduce_dtype == "float32"
         self.calls = 0
         self.rec, self.names = rec, names or {}
@@ -377,13 +398,16 @@ class GroupComm(Comm):
         rec = self.rec
         if rec and tag is not None and self.ctx:
             rec.use(self.ctx[tag])
+        own = x.dtype
+        if self.wire_dtype is not None and own != self.wire_dtype:
+            x = x.to(self.wire_dtype)
         if self.sender is not None:         # --async-send: the copy and the sends are handed over, this thread goes on
             if rec:
                 rec.lap("compute")          # no device sync here: what the compute thread spent since its last span
             h = self.sender.copy(x)
             for r in sorted(self.links):
                 self.sender.send(h, self.links[r], transport.KIND_ALLREDUCE, 0, 0, x.shape[0] == 1, self.names.get(r), CH_GROUP)
-            return (x.dtype, h, None, tag, 0)
+            return (own, h, None, tag, 0)
         if rec:
             sync(self.device)
             rec.lap("compute")
@@ -414,7 +438,7 @@ class GroupComm(Comm):
                 pending.append(self._tail[r])
                 if rec:                 # the handoff is a copy; the frame's send is the thread's own span (tx_send)
                     rec.lap("host_copy")
-        return (x.dtype, xc, pending, tag, len(wire))
+        return (own, xc, pending, tag, len(wire))
 
     def recv_sum(self, ticket) -> torch.Tensor:
         """Second half: receive every peer's partial and add all partials in group rank order."""
@@ -452,11 +476,13 @@ class GroupComm(Comm):
             acc = parts[0].float()
             for r in range(1, self.n):
                 acc = acc + parts[r].float()
-            out = acc.to(dtype)
+            out = acc.to(dtype) if self.wire_dtype is None else acc.to(self.wire_dtype).to(dtype)
         else:
             out = parts[0].clone()
             for r in range(1, self.n):
                 out = out + parts[r]
+            if self.wire_dtype is not None:
+                out = out.to(dtype)
         out = out.to(self.device)
         if pending is None:
             self.sender.free(xc)
@@ -482,7 +508,13 @@ class RankRuntime:
         self.source = None                  # a shipping.CacheSource when the weights were shipped
         self.shipping: dict | None = None
         self.spec, self.specs, self.cfg, self.model_dir = spec, specs, cfg, model_dir
-        self.dtype = TORCH_DT[dtype]
+        # session 13: `wire` is the dtype of the run, which every frame keeps; `dtype` is what this rank computes in
+        self.wire = TORCH_DT[dtype]
+        self.dtype = TORCH_DT[devices.compute_dtype_of(spec.compute_dtype, dtype)]
+        self.cast = self.dtype != self.wire
+        self.resident = spec.resident or "chunked"
+        if spec.threads:
+            torch.set_num_threads(spec.threads)
         self.device, self.max_seq, self.reduce_dtype, self.phase, self.log = device, max_seq, reduce_dtype, phase, log
         self.enforce_budget = enforce_budget
         self.group = [s for s in specs if s.stage == spec.stage]
@@ -523,14 +555,18 @@ class RankRuntime:
         t0 = time.time()
         try:
             if self.source is not None:
-                w, self.loaded_bytes = load_from_source(self.source, self.cfg, ls, self.device, self.dtype, budget, plain=self.source.plain)
+                w, self.loaded_bytes = load_from_source(self.source, self.cfg, ls, self.device, self.dtype, budget, plain=self.source.plain,
+                                                        resident=self.resident)
             else:
-                w, self.loaded_bytes = load_slices(self.model_dir, self.cfg, ls, self.device, dtype=self.dtype, budget=budget, log=self.log)
+                w, self.loaded_bytes = load_slices(self.model_dir, self.cfg, ls, self.device, dtype=self.dtype, budget=budget, log=self.log,
+                                                   resident=self.resident)
             self.model = Qwen2TP(self.cfg, w, sl, self.device, self.max_seq, dtype=self.dtype, layers=self.spec.layers,
                                  embed_rows=self.spec.embed_rows, head_rows=self.spec.head_rows, slots=self.slots)
         except torch.cuda.OutOfMemoryError as e:
-            free, total = torch.cuda.mem_get_info()
             what = getattr(e, "tensor_name", None) or "weights or KV cache"
+            if devices.kind(self.device) != "cuda":         # torch raises the same class for every device
+                raise RuntimeError(f"{self.spec.name}: out of memory on {self.device} loading {what}") from e
+            free, total = torch.cuda.mem_get_info()
             raise RuntimeError(f"{self.spec.name}: CUDA out of memory loading {what}, free {free / 1e9:.2f} GB of "
                                f"{total / 1e9:.2f} GB") from e
         self.kv_bytes = sum(2 * l.k_cache.numel() * l.k_cache.element_size() for l in self.model.layers)
@@ -561,7 +597,8 @@ class RankRuntime:
         self.down_names = [s.name for s in self.down_specs]
         self.up_name = self.specs[0].name if self.spec.stage == 0 else self.up_spec.name
         self.comm = GroupComm(self.spec.group_rank, self.spec.group_size, grp, self.device, self.reduce_dtype, rec=self.rec,
-                              names={s.group_rank: s.name for s in self.group}, sender=self.sender)
+                              names={s.group_rank: s.name for s in self.group}, sender=self.sender,
+                              wire_dtype=self.wire if self.cast else None)
 
     @torch.inference_mode()
     def step(self, ids: list[int] | None = None, h: torch.Tensor | None = None, pos0: int = 0, flags: int = 0):
@@ -580,9 +617,10 @@ class RankRuntime:
         """The end of a step: the hidden state to the next stage, and the head result when this rank holds head rows
         and the frame asks for one."""
         rec = self.rec
+        hw = h.to(self.wire) if self.cast and self.down_order else h       # the next stage reads the dtype of the run
         if self.sender is not None:         # --async-send: nothing here waits for the device, except a head result this process needs itself
             if self.down_order:
-                hd = self.sender.copy(h)
+                hd = self.sender.copy(hw)
                 for link, name in zip(self.down_order, self.down_names):
                     self.sender.send(hd, link, transport.KIND_HIDDEN, pos0, flags, h.shape[0] == 1, name, CH_PIPE)
                 self.sender.free(hd)
@@ -597,7 +635,7 @@ class RankRuntime:
             if rec:
                 sync(self.device)
                 rec.lap("compute")
-            hc = h.contiguous().cpu()
+            hc = hw.contiguous().cpu()
             wire, dt = _host_bytes(hc)
             data = bytes(wire)
             if rec:
@@ -685,6 +723,9 @@ class RankRuntime:
              "async_send": {"copy": self.sender.mode, "frames": self.sender.frames} if self.sender else None}
         m.update(mem_metrics(self.device))
         m.update(cuda_metrics(self.device))
+        m.update(xpu_metrics(self.device))
+        if devices.shared_ram(self.device) or self.spec.compute_dtype or self.spec.resident or self.spec.threads:
+            m.update(compute_dtype=str(self.dtype).replace("torch.", ""), resident=self.resident, torch_threads=torch.get_num_threads())
         m.update(footprint())
         return m
 
@@ -693,6 +734,8 @@ class RankRuntime:
         if kind == transport.KIND_TOKEN:
             return (np.frombuffer(payload, dtype=np.int64).tolist(), None, aux0, aux1)
         h = _from_bytes(payload, shape, dtype, self.device)
+        if self.cast:
+            h = h.to(self.dtype)
         if self.rec:
             self.rec.lap("host_copy")
         return (None, h, aux0, aux1)
@@ -704,7 +747,7 @@ class RankRuntime:
         dec = (len(unit[0]) if unit[0] is not None else unit[1].shape[0]) == 1
         if isinstance(res, AsyncHead):
             pair = self.sender.copy(res.pair)
-            lg = self.sender.copy(res.logits) if flags & FLAG_LOGITS else None
+            lg = self.sender.copy(res.logits.to(self.wire) if self.cast else res.logits) if flags & FLAG_LOGITS else None
             self.sender.head(pair, lg, self.ctl, flags >> SLOT_SHIFT, self.spec.head_rows, dec, self.specs[0].name)
             self.sender.free(pair)
             if lg is not None:
@@ -715,7 +758,7 @@ class RankRuntime:
             raise ValueError(f"token index {idx} does not fit the head frame ({IDX_MASK} at most)")
         aux0 = idx | (flags >> SLOT_SHIFT) << SLOT_SHIFT
         if flags & FLAG_LOGITS:
-            lc = lg.contiguous().cpu()
+            lc = (lg.to(self.wire) if self.cast else lg).contiguous().cpu()
             wire, dt = _host_bytes(lc)
             self.ctl.send(transport.KIND_HEAD, wire, dt, tuple(lc.shape), aux0=aux0, aux1=f32_bits(val), decode=dec)
         else:

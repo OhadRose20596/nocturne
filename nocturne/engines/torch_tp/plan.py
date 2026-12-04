@@ -11,10 +11,15 @@ Session 10: slots(placement) lists the ranks (host, port, device, order) without
 the rank processes on any host; the full plan needs the model and runs where the coordinator runs.
 Session 10 part 3 (overlap): a host may hold several ranks (interleaved pipeline stages). One GPU serves all of them,
 so host_totals sums the planned bytes of every rank of a host plus a fixed cost per rank process, and plan() rejects a
-placement over `host_budget_gb` of that host, naming the host. `kv_slots` multiplies the KV bytes (--slots K)."""
+placement over `host_budget_gb` of that host, naming the host. `kv_slots` multiplies the KV bytes (--slots K).
+Session 13 (a worker without a discrete GPU, docs/BACKENDS_TORCH.md): a rank may name the dtype it computes in
+(`compute_dtype`, default the run's) and how it holds quantized weights (`resident`: chunked as before, or dense,
+expanded once at load), and a thread count. The bytes follow the mode: float32 doubles what is held in the compute
+dtype, dense counts every weight element in it. With neither named, every number is what it was."""
 import math
 from dataclasses import asdict, dataclass, field
 
+from .devices import DTYPE_BYTES, check_mode, kind
 from .quant import BLOCK, CHUNK_ELEMS, CHUNK_WORKING_BYTES_PER_ELEM, DENSE
 from .shard import SliceSpec, kv_range
 
@@ -23,7 +28,9 @@ MPS_HEAP = 1 << 30           # session 6: any tensor of 10 MiB or more on MPS la
 MPS_BIG_TENSOR = 10 << 20
 # What one more rank process costs on its device, measured 2026-11-28: CUDA context 105 MiB, 135 to 145 MiB after the first
 # multiply (GTX 1070, RTX 2000 Ada); an idle MPS process 190 MiB (M5). The MPS heap is in `footprint` already.
-PROCESS_OVERHEAD = {"cuda": 150 << 20, "mps": 200 << 20, "cpu": 0}
+# cpu, session 13: 194 MiB resident with torch imported, 204 MiB after a first multiply (M5, macOS, 2026-12-04). xpu is
+# not measured yet and takes the cpu number; hostprobe reports the number of the host it runs on.
+PROCESS_OVERHEAD = {"cuda": 150 << 20, "mps": 200 << 20, "cpu": 200 << 20, "xpu": 200 << 20}
 
 
 class PlanError(ValueError):
@@ -38,6 +45,9 @@ class RankIn:
     weight: float | None = None
     budget_gb: float | None = None
     heads: int | None = None
+    compute_dtype: str | None = None      # the dtype this rank computes in; None: the dtype of the run
+    resident: str | None = None           # chunked or dense; None: the placement's, else chunked
+    threads: int | None = None            # torch threads of the rank process (a cpu rank); None: torch's own choice
 
 
 @dataclass(frozen=True)
@@ -60,6 +70,8 @@ class Placement:
     granule: int = 128
     allow_mixed_devices: bool = False
     host_budget_gb: tuple = ()            # ((host, GB), ...): all rank processes of a host together (one GPU)
+    compute_dtype: str | None = None      # for every rank that names none
+    resident: str | None = None           # for every rank that names none (hybrid_run --resident)
 
 
 @dataclass(frozen=True)
@@ -195,6 +207,9 @@ class RankSpec:
     final_norm: bool
     budget: int | None
     planned: dict = field(default_factory=dict, compare=False)
+    compute_dtype: str | None = None      # session 13; None: the dtype of the run
+    resident: str | None = None           # "dense", or None for chunked
+    threads: int | None = None
 
     @property
     def n_layers(self) -> int:
@@ -205,7 +220,13 @@ class RankSpec:
                          row_bias=self.group_rank == 0)
 
     def to_json(self) -> dict:
-        return asdict(self)
+        """The spec as it travels in the PLAN message. The session 13 fields are left out when they are not set, so a
+        placement that names none gives the PLAN message of before."""
+        d = asdict(self)
+        for k in MODE_FIELDS:
+            if d[k] is None:
+                del d[k]
+        return d
 
     @classmethod
     def from_json(cls, d: dict) -> "RankSpec":
@@ -216,13 +237,18 @@ class RankSpec:
         return cls(**d)
 
 
+MODE_FIELDS = ("compute_dtype", "resident", "threads")
+
+
 # ---- parsing (pure: takes the already loaded YAML dict) --------------------------------------------------------------
 def placement_from_dict(y: dict) -> Placement:
     stages = []
     for i, s in enumerate(y.get("stages") or []):
         lay = s.get("layers")
         ranks = tuple(RankIn(host=r["host"], device=r.get("device", "mps"), port=int(r.get("port", 0)),
-                             weight=r.get("weight"), budget_gb=r.get("budget_gb"), heads=r.get("heads"))
+                             weight=r.get("weight"), budget_gb=r.get("budget_gb"), heads=r.get("heads"),
+                             compute_dtype=r.get("compute_dtype"), resident=r.get("resident"),
+                             threads=int(r["threads"]) if r.get("threads") is not None else None)
                       for r in s.get("ranks") or [])
         stages.append(StageIn(name=s.get("name", f"s{i}"), layers=tuple(lay) if lay else None, ranks=ranks,
                               embed=bool(s.get("embed", False)), lm_head=bool(s.get("lm_head", False))))
@@ -231,7 +257,15 @@ def placement_from_dict(y: dict) -> Placement:
                      reduce_dtype=y.get("reduce_dtype", "float32"), max_seq_len=int(y.get("max_seq_len", 4096)),
                      prefill_max=int(y.get("prefill_max", 256)), granule=int(y.get("granule", 128)),
                      allow_mixed_devices=bool(y.get("allow_mixed_devices", False)),
-                     host_budget_gb=tuple(sorted((str(h), float(g)) for h, g in (y.get("host_budget_gb") or {}).items())))
+                     host_budget_gb=tuple(sorted((str(h), float(g)) for h, g in (y.get("host_budget_gb") or {}).items())),
+                     compute_dtype=y.get("compute_dtype"), resident=y.get("resident"))
+
+
+def mode_of(r: RankIn, p: Placement) -> tuple:
+    """(compute dtype or None for the run's, "dense" or None for chunked) of a rank: its own, else the placement's."""
+    cd = r.compute_dtype or p.compute_dtype
+    res = r.resident or p.resident
+    return cd, ("dense" if res == "dense" else None)
 
 
 # ---- ranks without the model (session 10) --------------------------------------------------------------------------------
@@ -328,6 +362,10 @@ def validate(d: Dims, p: Placement) -> None:
         raise PlanError("no stages")
     if p.reduce_dtype not in ("float32", "bfloat16"):
         raise PlanError(f"reduce_dtype {p.reduce_dtype!r}: float32 or bfloat16")
+    try:
+        check_mode(p.compute_dtype, p.resident, "placement: ")
+    except ValueError as e:
+        raise PlanError(str(e)) from None
     nxt = 0
     for i, s in enumerate(p.stages):
         if not s.ranks:
@@ -342,6 +380,17 @@ def validate(d: Dims, p: Placement) -> None:
         if len({r.device.split(":")[0] for r in s.ranks}) > 1 and not p.allow_mixed_devices:
             raise PlanError(f"stage {s.name}: mixed device types in one group; activations would drift apart "
                             f"(set allow_mixed_devices: true to accept this)")
+        if len({mode_of(r, p)[0] for r in s.ranks}) > 1 and not p.allow_mixed_devices:
+            raise PlanError(f"stage {s.name}: mixed compute dtypes in one group; activations would drift apart "
+                            f"(set allow_mixed_devices: true to accept this)")
+        for i_, r in enumerate(s.ranks):
+            try:
+                kind(r.device)
+                check_mode(r.compute_dtype, r.resident, f"rank {s.name}/{i_}: ")
+            except ValueError as e:
+                raise PlanError(str(e)) from None
+            if r.threads is not None and r.threads < 1:
+                raise PlanError(f"rank {s.name}/{i_}: threads must be 1 or more, got {r.threads}")
         hs = [r.heads for r in s.ranks]
         if any(h is not None for h in hs):
             if any(h is None for h in hs) or sum(hs) != d.n_heads or min(hs) < 0:
@@ -412,11 +461,13 @@ def plan(cfg, p: Placement, check_budget: bool = True, kv_slots: int = 1, pair: 
     has_embed = [s.embed or (i == 0 and not any(t.embed for t in p.stages)) for i, s in enumerate(p.stages)]
     has_head = [s.lm_head or (i == last and not any(t.lm_head for t in p.stages)) for i, s in enumerate(p.stages)]
     specs, over, gid = [], [], 0
+    dd = Dims(**{**d.__dict__, "quant": None}) if d.quant is not None else d      # the same model with every weight dense
     for si, s in enumerate(p.stages):
         n, sh = len(s.ranks), _shares(s.ranks)
         l0, l1 = s.layers if s.layers else (0, 0)
         L = l1 - l0
         u = d.units(l0, l1)
+        ud = dd.units(l0, l1)
         hu = u.o_block // math.gcd(u.o_block, d.head_dim)         # heads per o_proj block boundary
         Gm = G * u.down_block // math.gcd(G, u.down_block)          # MLP granule, multiple of the down_proj block
         if s.ranks[0].heads is not None:
@@ -464,17 +515,31 @@ def plan(cfg, p: Placement, check_budget: bool = True, kv_slots: int = 1, pair: 
                 ws *= 2
             budget = int(r.budget_gb * 1e9) if r.budget_gb is not None else None
             biggest = d.matrix_elems(q1 - q0, kv1 - kv0, m1 - m0, v1 - v0)         # elements of the largest matrix
-            big = (min(biggest, CHUNK_ELEMS) if d.quant is not None else biggest) * BF16 >= MPS_BIG_TENSOR     # a tensor of 10 MiB or more
+            cd, res = mode_of(r, p)
+            held_dense = d.quant is None or res == "dense"                          # every matrix is held as a dense tensor
+            big = (biggest if held_dense else min(biggest, CHUNK_ELEMS)) * BF16 >= MPS_BIG_TENSOR     # a tensor of 10 MiB or more
             big = big or (L > 0 and kv // (2 * L) >= MPS_BIG_TENSOR)       # the K tensor of one layer holds every slot (model.py)
+            lb, vbytes = (round(attn[i] + (m1 - m0) * u.mlp_row + u.norms) if L else 0), round(vb[i])
+            if cd is not None or res is not None:                           # session 13: the bytes of the rank's own mode
+                cs = DTYPE_BYTES[cd] / BF16 if cd else 1.0                  # the planner counts the run's dtype as bf16
+                if held_dense:                                              # every element in the compute dtype
+                    row_d = (ud.embed_row if emb else 0) + (ud.head_row if hd_ and not (emb and d.tied) else 0)
+                    lb = round(cs * ((q1 - q0) * ud.q_head + (kv1 - kv0) * ud.kv_head + (m1 - m0) * ud.mlp_row + ud.norms)) if L else 0
+                    vbytes = round(cs * (v1 - v0) * row_d)
+                    w = round(cs * (L * ((q1 - q0) * ud.q_head + (kv1 - kv0) * ud.kv_head + (m1 - m0) * ud.mlp_row + ud.norms)
+                                    + (v1 - v0) * row_d + fn))
+                else:                                                       # blocks as stored; only norms and biases follow the dtype
+                    bias = d.head_dim if d.qkv_bias else 0
+                    w += round((cs - 1) * (L * (BF16 * bias * ((q1 - q0) + 2 * (kv1 - kv0)) + u.norms) + fn))
+                kv, ws = round(kv * cs), round(ws * cs)
             planned = {"weights": w, "kv": kv, "workspace": ws, "total": w + kv + ws,
-                       "layer_bytes": round(attn[i] + (m1 - m0) * u.mlp_row + u.norms) if L else 0,
-                       "vocab_bytes": round(vb[i]), "kv_heads_replicated": 0}
+                       "layer_bytes": lb, "vocab_bytes": vbytes, "kv_heads_replicated": 0}
             planned["mps_floor"] = MPS_HEAP if r.device.startswith("mps") and big else 0     # informational, not in total
             planned["footprint"] = max(planned["total"], planned["mps_floor"])
             spec = RankSpec(gid=gid, name=f"{s.name}/{i}", stage=si, stage_name=s.name, group_rank=i, group_size=n,
                             host=r.host, device=r.device, port=r.port, layers=(l0, l1), q0=q0, q1=q1, m0=m0, m1=m1,
                             kv0=kv0, kv1=kv1, embed_rows=(v0, v1) if emb else None, head_rows=(v0, v1) if hd_ else None,
-                            final_norm=hd_, budget=budget, planned=planned)
+                            final_norm=hd_, budget=budget, planned=planned, compute_dtype=cd, resident=res, threads=r.threads)
             if budget is not None and planned["total"] > budget:
                 over.append(f"{spec.name} on {r.host}: planned {planned['total'] / 1e9:.3f} GB (weights "
                             f"{w / 1e9:.3f}, KV {kv / 1e9:.3f}, workspace {ws / 1e9:.3f}) > budget {budget / 1e9:.3f} GB")
@@ -589,6 +654,11 @@ def format_plan(specs: list[RankSpec], d: Dims, host_budget_gb=()) -> str:
             bud = f"{h['budget'] / 1e6:.0f}" if h["budget"] is not None else ("none: the sum is not checked" if h["unchecked"] else "-")
             rows.append(f"| {name} | {h['processes']} ({', '.join(h['ranks'])}) | {h['planned'] / 1e6:.1f} | {h['process_overhead'] / 1e6:.1f} | "
                         f"{h['total'] / 1e6:.1f} | {bud} |")
+    modes = [f"{s.name} {s.compute_dtype or 'run dtype'}, {s.resident or 'chunked'}" + (f", {s.threads} threads" if s.threads else "")
+             for s in specs if s.compute_dtype or s.resident or s.threads]
+    if modes:
+        rows.append("")
+        rows.append("Compute dtype and residency (session 13): " + "; ".join(modes) + ".")
     f = frames_per_step(specs)
     rows.append("")
     rows.append(f"Frames per decode step: {f['total']} (token {f['token']}, embedding {f['embed']}, layers {f['layers']}, "

@@ -14,7 +14,8 @@ import torch
 from safetensors import safe_open
 
 from .config import ModelConfig as Qwen2Config
-from .quant import QuantLinear
+from . import devices
+from .quant import BLOCK, DENSE, QuantLinear
 from .shard import Shard
 
 DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
@@ -94,9 +95,12 @@ def _wanted(names, cfg: Qwen2Config, spec: LoadSpec) -> dict[str, tuple]:
 
 
 def load_from_source(source, cfg: Qwen2Config, spec: LoadSpec, device: str, dtype: torch.dtype, budget: int | None,
-                     plain: bool = False):
+                     plain: bool = False, resident: str = "chunked"):
     """{name: tensor or QuantLinear on device}, bytes loaded. `plain`: the source holds safetensors values; every tensor
-    is converted to `dtype` and held as a plain tensor, exactly as the safetensors path of load_slices does."""
+    is converted to `dtype` and held as a plain tensor, exactly as the safetensors path of load_slices does.
+    `resident` (session 13): chunked keeps a quantized weight as its blocks and expands a chunk at every use; dense
+    expands every 2-D weight once, here, into `dtype` and holds a plain tensor (more memory, no expansion per token).
+    A source hands out views of a memory mapped file: devices.place gives a cpu rank its own copy."""
     meta = source.meta()
     want = _wanted(meta.keys(), cfg, spec)
     out: dict = {}
@@ -107,11 +111,18 @@ def load_from_source(source, cfg: Qwen2Config, spec: LoadSpec, device: str, dtyp
         if sl is not None:
             dim, s = sl
             rows, cols = (s, None) if dim == 0 else (None, s)
-        t, qtype = source.read(src, rows, cols)
+        raw, qtype = source.read(src, rows, cols)
+        t = raw
         if plain or t.dim() == 1:
             t = t.to(dtype) if t.is_floating_point() else t
             n = t.numel() * t.element_size()
             val = t
+        elif resident == "dense":
+            n = t.shape[0] * (t.shape[1] if qtype in DENSE else t.shape[1] * BLOCK[qtype][0]) * torch.empty(0, dtype=dtype).element_size()
+            if budget is not None and nbytes + n > budget:      # before the expansion, which is what would not fit
+                raise BudgetExceeded(f"load: {out_name} dense ({n / 1e6:.1f} MB) would bring tensor bytes to "
+                                     f"{(nbytes + n) / 1e9:.3f} GB, over the budget of {budget / 1e9:.3f} GB")
+            val = QuantLinear(t, qtype).weight(dtype)
         else:
             n = t.numel() * t.element_size()
             val = QuantLinear(t, qtype)
@@ -120,9 +131,9 @@ def load_from_source(source, cfg: Qwen2Config, spec: LoadSpec, device: str, dtyp
                                  f"{(nbytes + n) / 1e9:.3f} GB, over the budget of {budget / 1e9:.3f} GB")
         try:
             if isinstance(val, QuantLinear):
-                val.data = val.data.to(device)
+                val.data = devices.place(val.data, device, borrowed=True)
             else:
-                val = val.to(device)
+                val = devices.place(val, device, borrowed=val is raw)        # a conversion or an expansion is a new tensor already
         except torch.cuda.OutOfMemoryError as e:
             e.tensor_name = out_name
             raise
@@ -137,13 +148,14 @@ _load_gguf = load_from_source
 
 
 def load_slices(model_dir: str | Path, cfg: Qwen2Config, spec: LoadSpec, device: str, dtype: torch.dtype = torch.bfloat16,
-                budget: int | None = None, log=print) -> tuple[dict[str, torch.Tensor], int]:
+                budget: int | None = None, log=print, resident: str = "chunked") -> tuple[dict[str, torch.Tensor], int]:
     """{name: tensor on device}, bytes loaded. Names keep the checkpoint's names; embedding and head hold only their
-    rows (the model knows the offsets from the spec). A .gguf path loads quantized blocks as QuantLinear (2-D weights)."""
+    rows (the model knows the offsets from the spec). A .gguf path loads quantized blocks as QuantLinear (2-D weights),
+    or dense tensors with resident="dense". Safetensors weights are dense in either mode."""
     model_dir = Path(model_dir)
     if model_dir.suffix == ".gguf":
         from .gguf_source import open_gguf
-        return load_from_source(open_gguf(model_dir), cfg, spec, device, dtype, budget)
+        return load_from_source(open_gguf(model_dir), cfg, spec, device, dtype, budget, resident=resident)
     files = weight_files(model_dir)
     want = _wanted(files.keys(), cfg, spec)
     by_file: dict[Path, list[str]] = {}

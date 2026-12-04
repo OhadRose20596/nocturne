@@ -53,6 +53,8 @@ def model_info(job: dict):
     p = placement_from_dict(job["placement"])
     if job.get("reduce_dtype"):
         p = Placement(**{**p.__dict__, "reduce_dtype": job["reduce_dtype"]})
+    if job.get("resident"):             # hybrid_run --resident: for every rank that names none (session 13)
+        p = Placement(**{**p.__dict__, "resident": job["resident"]})
     path = os.path.expanduser(job["model_dir"])
     cfg = load_config(path)
     return p, path, cfg, Dims.of(cfg, weight_meta(path))

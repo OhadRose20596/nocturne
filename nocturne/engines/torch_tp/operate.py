@@ -22,6 +22,7 @@ import yaml
 
 from ...bench.runner import SSH_OPTS, Runner
 from .coordinate import ALIVE_MARK, PLAN_MARK
+from .devices import BACKEND_DEVICE, shared_ram
 from .launch import PEERS, host_addrs, load_peers, model_dir_of
 from .plan import coordinator_host, listen_addrs, placement_from_dict, slots
 
@@ -34,19 +35,22 @@ def valid_tag(tag) -> bool:
     """A run tag names a folder on every host and is part of shell commands: a plain name, the whole string, and not
     a directory reference."""
     return isinstance(tag, str) and TAG_OK.fullmatch(tag) is not None and tag not in (".", "..")
-BACKEND_DEVICE = {"metal": "mps", "mps": "mps", "cuda": "cuda", "cpu": "cpu"}
 
 
 def fill_devices(y: dict, peers: dict) -> dict:
     """A rank without `device` gets the device of its host's `backend` in peers.yaml (the planner's own default is mps,
-    which is wrong on a CUDA host). Returns the same dict."""
+    which is wrong on a CUDA host). A cpu rank without `threads` takes the `threads` of its host's entry, when the
+    entry has one (session 13). Returns the same dict."""
     for st in y.get("stages") or []:
         for r in st.get("ranks") or []:
+            peer = (peers.get("peers") or {}).get(r.get("host")) or {}
             if not r.get("device"):
-                be = str(((peers.get("peers") or {}).get(r.get("host")) or {}).get("backend") or "").lower()
+                be = str(peer.get("backend") or "").lower()
                 if be not in BACKEND_DEVICE:
-                    raise ValueError(f"rank on {r.get('host')} has no device, and peers.yaml gives the host no backend (metal, cuda, cpu)")
+                    raise ValueError(f"rank on {r.get('host')} has no device, and peers.yaml gives the host no backend (metal, cuda, xpu, cpu)")
                 r["device"] = BACKEND_DEVICE[be]
+            if peer.get("threads") and r.get("threads") is None and str(r["device"]).split(":")[0] == "cpu":
+                r["threads"] = int(peer["threads"])
     return y
 
 
@@ -147,6 +151,26 @@ class Operator:
             return self.peer(host).get("host")
         name = r.stdout.decode(errors="replace").strip().splitlines()[-1:] if r.returncode == 0 and r.stdout else []
         return name[0] if name else self.peer(host).get("host")
+
+    # ---- shared RAM hosts (session 13) --------------------------------------------------------------------------------
+    def shared_ram_hosts(self) -> dict:
+        """{host: device} of every host with a cpu or xpu rank: its ranks live in the system RAM."""
+        return {s.host: s.device for s in self.slots if shared_ram(s.device)}
+
+    def apply(self, host_budget_gb: dict | None = None, compute_dtype: dict | None = None) -> None:
+        """Write what the preflight of the shared RAM hosts found into the placement of this run: a host budget for a
+        host the placement gives none, and a compute dtype for the cpu and xpu ranks of a host that name none."""
+        if host_budget_gb:
+            hb = dict(self.yaml.get("host_budget_gb") or {})
+            for h, gb in host_budget_gb.items():
+                hb.setdefault(h, gb)
+            self.yaml["host_budget_gb"] = hb
+        for st in self.yaml.get("stages") or []:
+            for r in st.get("ranks") or []:
+                cd = (compute_dtype or {}).get(r.get("host"))
+                if cd and not r.get("compute_dtype") and shared_ram(r["device"]):
+                    r["compute_dtype"] = cd
+        self.placement = placement_from_dict(self.yaml)
 
     # ---- job and plan ---------------------------------------------------------------------------------------------------
     def job(self, prompts: list[dict], **opts) -> dict:

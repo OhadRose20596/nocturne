@@ -22,8 +22,8 @@ DEFAULT_WARMUP = {"prompt": "Say hello in one short sentence.", "n": 8}
 
 
 def canon_device(device) -> str | None:
-    """One spelling per device: torch reads "cuda" as the first CUDA device, so it is "cuda:0"."""
-    return "cuda:0" if device == "cuda" else device
+    """One spelling per device: torch reads "cuda" as the first CUDA device, so it is "cuda:0". The same for "xpu"."""
+    return f"{device}:0" if device in ("cuda", "xpu") else device
 
 
 def device_key(host: str, device: str) -> str:
