@@ -76,7 +76,7 @@ The effect on the predictions: with the profile as measured (the column that was
 1. **The planner's link probe port.** `plan --auto` probes on port 50068. The gtx Windows firewall rule allows 50070 to 50079, so the probe to gtx times out and `--auto` without `--links` fails on these hosts. Engine code, not changed. The links of this part were measured on 50078 and passed with `--links`. Fix: probe inside the port range of the run.
 2. **A term for the idle gap on MPS** in place of the factor per host (finding B-1). It needs a profile that leaves a gap between steps, and it must not be fitted on phase B.
 3. **`tp_fixed_ms` per host** (finding B-2) and **a second alpha for groups of three** (`PHASE_A.md`, finding 2).
-4. **The rule at K above 1.** Group size first costs 35 percent at K = 3 on this network (question 3). The rule is Ohad's decision of 2026-12-03 and is not changed here.
+4. **The rule at K above 1.** Group size first costs 35 percent at K = 3 on this network (question 3). The rule is Ohad's decision of 2026-12-03 and is not changed here. Decided by Ohad on 2026-12-04, after reading this result: the rule stays as it is.
 5. **The pc over the internet.** Today only ssh is possible (a reverse tunnel through a port forward to the Air). The engine uses one address per host to listen and to be dialed, so a rank behind another router needs an engine change or an overlay network. Not done. The forward opens the Air's ssh to the internet. Security is deferred by ADR-009, not forgotten, and the forward should be removed after the session.
 
 ## 5. Deviations and my faults
