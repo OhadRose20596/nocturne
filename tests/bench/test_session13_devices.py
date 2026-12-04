@@ -260,6 +260,13 @@ def test_a_float32_cpu_rank_keeps_the_wire_dtype_and_loads_what_was_planned(tmp_
     assert r1["loaded_tensor_bytes"] == r1["planned"]["weights"] == 2 * m0["ranks"]["s1/0"]["loaded_tensor_bytes"]
     assert r1["kv_bytes"] == r1["planned"]["kv"] == 2 * m0["ranks"]["s1/0"]["kv_bytes"]
     assert r0["compute_dtype"] == "bfloat16" and r0["loaded_tensor_bytes"] == r0["planned"]["weights"]
+    pts = free_ports(2)                                              # the float32 rank first: its hop leaves in the dtype of the run
+    first = P(st("s0", (0, 1), [dict(host="h", device="cpu", port=pts[0], compute_dtype="float32")], embed=True),
+              st("s1", (1, 2), [dict(host="h", device="cpu", port=pts[1])], lm_head=True), max_seq_len=64)
+    _, res2, m2, f2 = run_pp(d, first)
+    assert f2["sent_bytes"] == f0["sent_bytes"] and f2["sent_frames"] == f0["sent_frames"]
+    assert (res2["first_logits"].float() - ref["first_logits"].float()).abs().max().item() < 0.25
+    assert m2["ranks"]["s0/0"]["compute_dtype"] == "float32" and m2["ranks"]["s1/0"]["compute_dtype"] == "bfloat16"
     assert r0["memory_source"] == "process RSS (psutil)" and r0["current_allocated_bytes"] > 0      # a cpu rank reports real memory
     torch.set_num_threads(max(1, torch.get_num_threads()))
 
@@ -644,3 +651,18 @@ def test_rss_parts_of_a_linux_process():
     text = "Name:\tpython\nVmRSS:\t 4099000 kB\nRssAnon:\t 2500000 kB\nRssFile:\t 1599000 kB\nRssShmem:\t 0 kB\n"
     assert devices.rss_parts(text) == {"rss_anon_bytes": 2500000 * 1024, "rss_file_bytes": 1599000 * 1024}
     assert devices.rss_parts("Name:\tpython\n") == {} and devices.rss_parts("") == {}
+
+
+def test_operator_apply_keeps_the_budget_and_the_dtype_the_placement_names():
+    from nocturne.engines.torch_tp.operate import Operator
+    op = Operator.__new__(Operator)
+    op.yaml = {"model": "m", "host_budget_gb": {"a": 3.0}, "stages": [
+        {"name": "s0", "layers": [0, 14], "embed": True, "ranks": [{"host": "a", "device": "cpu", "port": 1, "compute_dtype": "float16"}]},
+        {"name": "s1", "layers": [14, 28], "lm_head": True, "ranks": [{"host": "b", "device": "cpu", "port": 2},
+                                                                         {"host": "b", "device": "mps", "port": 3}]}]}
+    op.yaml["allow_mixed_devices"] = True
+    op.apply({"a": 5.0, "b": 4.5}, {"a": "float32", "b": "float32"})
+    assert op.yaml["host_budget_gb"] == {"a": 3.0, "b": 4.5}         # the placement's own number stays; a host without one gets the measured one
+    assert dict(op.placement.host_budget_gb) == {"a": 3.0, "b": 4.5}
+    r = [x for stg in op.yaml["stages"] for x in stg["ranks"]]
+    assert [x.get("compute_dtype") for x in r] == ["float16", "float32", None]      # a rank's own dtype stays; an mps rank gets none
