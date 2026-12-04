@@ -372,11 +372,16 @@ def load_reference(run_id: str) -> tuple[dict, dict]:
 def numerics_of(rec: dict) -> list | None:
     """What decides the numbers of a run: the content hash of the placement file (not its path), the dtype, the reduce
     dtype, the prefill chunk. Two runs that agree on all of it differ in scheduling only (slots, pairs, where the sends
-    run), and must give the same tokens."""
+    run), and must give the same tokens. A compute dtype given by the flag (session 13) is not in the placement file,
+    so it is added, and only then: the numerics of every run without the flag are what they were."""
     pl, args = rec.get("placement") or {}, rec.get("args") or {}
     if not pl.get("sha256"):
         return None
-    return [pl["sha256"], args.get("dtype"), rec.get("reduce_dtype") or args.get("reduce_dtype"), int(args.get("prefill_chunk") or 0)]
+    out = [pl["sha256"], args.get("dtype"), rec.get("reduce_dtype") or args.get("reduce_dtype"), int(args.get("prefill_chunk") or 0)]
+    cd = {h: (c or {}).get("dtype") for h, c in (rec.get("compute_dtype") or {}).items()}
+    if cd:
+        out.append({"compute_dtype": dict(sorted(cd.items()))})
+    return out
 
 
 def scheduling_only(rec: dict, ref: dict) -> bool:

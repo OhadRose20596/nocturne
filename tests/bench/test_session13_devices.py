@@ -589,3 +589,15 @@ def test_join_apply_prints_the_inventory_and_what_it_means():
     ps = (ROOT / "scripts" / "15_join.ps1").read_text()
     for fact in ("win_power", "win_cpu", "win_ram_gb", "win_video"):
         assert f"Fact {fact} " in ps, fact
+
+
+def test_numerics_include_a_compute_dtype_given_by_the_flag():
+    from nocturne.engines.torch_tp import hybrid_run
+    base = {"placement": {"sha256": "abc"}, "args": {"dtype": "bfloat16", "prefill_chunk": 0}, "reduce_dtype": "bfloat16"}
+    assert hybrid_run.numerics_of(base) == ["abc", "bfloat16", "bfloat16", 0]
+    flag = dict(base, compute_dtype={"m5": {"asked": "float32", "dtype": "float32", "why": "given"}})
+    assert hybrid_run.numerics_of(flag) != hybrid_run.numerics_of(base)
+    assert hybrid_run.numerics_of(flag)[:4] == hybrid_run.numerics_of(base)
+    assert not hybrid_run.scheduling_only(flag, {"numerics": hybrid_run.numerics_of(base)})
+    assert hybrid_run.scheduling_only(flag, {"numerics": hybrid_run.numerics_of(dict(flag))})
+    assert hybrid_run.numerics_of(dict(base, compute_dtype={})) == hybrid_run.numerics_of(base)
