@@ -865,3 +865,54 @@ Not measured.
 - Repeats of the 32B run, and any 32B run with K above 1.
 - A run made to test the idle gap reading of finding B-1 (`PHASE_B.md` section 3).
 - The planner with its own link probe on these hosts. The probe port is outside the gtx firewall rule, so the links were measured separately and passed as a file.
+
+## Session 13 part 1 (2026-12-04): a cpu rank on our torch engine, verified on the M5
+
+Host: M5 (Apple M5, 10 cores of which 4 performance, 24 GB, macOS 25.6), AC power. torch 2.14.1, 4 torch threads (the default). Network: loopback, one machine. Prompt set: 8 evaluation prompts of 32 tokens and one long prompt of 256 (the set of the session 6 references), except the first table. Decode step: mean over 279 steps from the timeline. These are verification runs, one run each, on a machine with apps open: read the times as sizes, not as a benchmark. Records: `experiments/session13_igpu_cpu/runs/`, `VERIFY.md`. The new host (no discrete GPU) is not measured yet.
+
+### The recorded MPS run before and after the change (1.5B Q8_0, hybrid of TP and PP, mps, 320 tokens)
+
+| run | engine hash | tokens per second | against `B_hybrid_before_r1` |
+|---|---|---|---|
+| `B_hybrid_before_r1` | `9818fb55` | 2.263 | reference |
+| `B_hybrid_before_r2` | `9818fb55` | 2.289 | every token, logit difference 0.0 |
+| `B_hybrid_after_r1` | `ae72c266` | 2.332 | every token, logit difference 0.0 |
+| `B_hybrid_after_r2` | `ae72c266` | 2.296 | every token, logit difference 0.0 |
+
+### One rank on the cpu
+
+| run | engine hash | model | device | compute dtype | residency | threads | ms per decode step | tokens per second (all prompts, prefill included) | tensor bytes | correctness |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `C05_cpu_bf16_r2` | `1b1fc7e2` | 0.5B bf16 | cpu | bfloat16 | dense (safetensors) | 4 | 17.1 | 40.3 | 0.99 GB | every token against the cpu reference of session 6 |
+| `C05_cpu_fp32_r2` | `1b1fc7e2` | 0.5B bf16 | cpu | float32 | dense | 4 | 29.7 | 31.6 | 1.98 GB | 8 of 8 |
+| `C15_cpu_bf16_r1` | `1b1fc7e2` | 1.5B bf16 | cpu | bfloat16 | dense | 4 | 46.4 | 13.5 | 3.09 GB | every token against the cpu reference of session 6 |
+| `C15_cpu_fp32_r2` | `1b1fc7e2` | 1.5B bf16 | cpu | float32 | dense | 4 | 86.8 | 10.7 | 6.17 GB | 8 of 8 |
+| `G15_q8_mps_r1` | `1b1fc7e2` | 1.5B Q8_0 | mps | bfloat16 | chunked | n/a | 415 | 2.40 | 1.64 GB | 8 of 8 and the long prompt against the run of `engine_gguf` |
+| `G15_q8_cpu_chunked_r1` | `1b1fc7e2` | 1.5B Q8_0 | cpu | bfloat16 | chunked | 4 | 411 | 2.26 | 1.64 GB | 8 of 8 against mps |
+| `G15_q8_cpu_dense_r1` | `1b1fc7e2` | 1.5B Q8_0 | cpu | bfloat16 | dense | 4 | 45.4 | 13.5 | 3.09 GB | every token against the chunked run |
+| `C15_cpu_bf16_r2` | `050d8dc9` | 1.5B bf16 | cpu | bfloat16 | dense | 4 | 46.8 | 12.4 | 3.09 GB | every token against the cpu reference and `C15_cpu_bf16_r1` |
+| `C05_cpu_bf16_r3` | `050d8dc9` | 0.5B bf16 | cpu | bfloat16 | dense | 4 | 17.1 | 39.3 | 0.99 GB | every token against the cpu reference and `C05_cpu_bf16_r2` |
+| `G15_q8_cpu_dense_r2` | `050d8dc9` | 1.5B Q8_0 | cpu | bfloat16 | dense | 4 | 45.2 | 13.2 | 3.09 GB | every token against `G15_q8_cpu_dense_r1` |
+
+Per layer on the M5 cpu, 1.5B, decode: the layer bytes are 93.6 MB in bfloat16, the read bandwidth 82 GB/s (4 threads), so one pass over a layer takes at least 1.14 ms. The step of 46.4 ms holds 28 layers and the output head (467 MB, at least 5.7 ms). That leaves about 1.45 ms per layer, 1.3 times the bound.
+
+### A pipeline of two ranks on the M5, 1.5B bf16, layers 0 to 13 and 14 to 27
+
+| run | engine hash | stage 0 | stage 1 | ms per decode step | compute per step, stage 0 and stage 1 | frames and bytes per step | correctness |
+|---|---|---|---|---|---|---|---|
+| `PP15_mps_cpu_bf16_r1` | `1b1fc7e2` | mps | cpu bfloat16 | 42.1 | 15.9, 25.5 ms | 2, 3112 | 8 of 8 against the cpu and the mps reference |
+| `PP15_mps_cpu_fp32_r2` | `1b1fc7e2` | mps | cpu float32 | 70.4 | 17.1, 52.5 ms | 2, 3112 | 8 of 8 |
+| `PP15_cpu_mps_bf16_r2` | `1b1fc7e2` | cpu bfloat16 | mps | 41.3 | 21.0, 19.5 ms | 2, 3112 | 8 of 8 |
+| `PP15_cpu_mps_fp32_r2` | `1b1fc7e2` | cpu float32 | mps | 57.7 | 37.2, 19.7 ms | 2, 3112 | 8 of 8 |
+| `PP15_cpu_mps_bf16_r3` | `050d8dc9` | cpu bfloat16 | mps | 40.9 | not listed | 2, 3112 | every token against `PP15_cpu_mps_bf16_r2` |
+
+The three `_r2` pipeline runs and `C15_cpu_fp32_r2` ran with `--ram-fraction 1.0 --os-reserve-gib 0.5` (recorded in their args), because the measured budget at the defaults rejected them on a machine with apps open. Rejected attempts are kept as `*_r1` with outcome `plan_rejected`.
+
+### Divergence of a float32 rank (1.5B, hidden state after 14 layers, 8 prompts)
+
+| compared | largest absolute difference | relative to the largest value | relative L2 |
+|---|---|---|---|
+| cpu float32 rounded to bf16 against cpu bfloat16 | 8.0 | 0.121 percent | 0.205 percent |
+| cpu bfloat16 against mps bfloat16 | 0.5 | 0.008 percent | 0.051 percent |
+
+Perplexity of 1.5B Q8_0 over 252 tokens: cpu bfloat16 12.871, cpu float32 12.864, mps bfloat16 12.850, mps float32 12.865; dense equals chunked in each.

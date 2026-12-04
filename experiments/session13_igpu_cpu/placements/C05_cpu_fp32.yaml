@@ -1,0 +1,14 @@
+# Session 13: one rank, 0.5B bf16 safetensors on the M5 cpu, the rank computes in float32 (the wire stays bf16)
+model: qwen2.5-0.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 24]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: cpu, port: 50070, compute_dtype: float32}

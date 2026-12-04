@@ -1,0 +1,18 @@
+# Session 13: a pipeline of two ranks on the M5 over loopback, 1.5B bf16 safetensors: cpu for layers 0 to 13, mps for layers 14 to 27 and the head
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 14]
+    embed: true
+    ranks:
+      - {host: m5, device: cpu, port: 50070, compute_dtype: float32}
+  - name: s1
+    layers: [14, 28]
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50071}

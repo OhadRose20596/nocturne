@@ -1,0 +1,14 @@
+# Session 13: one rank, 1.5B Q8_0 (GGUF) on the M5 cpu; the residency of a cpu rank comes from the run flag --resident
+model: ~/models/gguf/Qwen2.5-1.5B-Instruct-Q8_0.gguf
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: cpu, port: 50070}

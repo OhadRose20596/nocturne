@@ -1,0 +1,182 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "C15_cpu_fp32_r1",
+ "date": "2026-12-04T06:58:38+0200",
+ "placement": {
+  "file": "experiments/session13_igpu_cpu/placements/C15_cpu_fp32.yaml",
+  "sha256": "8be199ad866634b59d61d327b0fffd01b54faafefc9dc00d0ca49612ab123641",
+  "yaml": "# Session 13: one rank, 1.5B bf16 safetensors on the M5 cpu in float32: twice the bytes, expected over the measured RAM budget\nmodel: qwen2.5-1.5b-bf16\ncoordinator: {host: m5}\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nstages:\n  - name: s0\n    layers: [0, 28]\n    embed: true\n    lm_head: true\n    ranks:\n      - {host: m5, device: cpu, port: 50070, compute_dtype: float32}\n"
+ },
+ "git": {
+  "sha": "5a5abb0e8926126628b39deeea0c78f716e22fee",
+  "dirty": false
+ },
+ "args": {
+  "placement": "experiments/session13_igpu_cpu/placements/C15_cpu_fp32.yaml",
+  "session_dir": "experiments/session13_igpu_cpu",
+  "run_id": "C15_cpu_fp32_r1",
+  "peers": "~/.nocturne/peers.yaml",
+  "subset": 8,
+  "tokens": 32,
+  "long": 1,
+  "fixed": 256,
+  "reduce_dtype": null,
+  "reference": [
+   "R0_qwen2.5-1.5b-bf16_cpu_r1",
+   "R0_qwen2.5-1.5b-bf16_mps_r1"
+  ],
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": true,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 300.0,
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": null,
+  "warmup": 0,
+  "link_probe": false,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": "loopback",
+  "dtype": null
+ },
+ "outcome": "plan_rejected",
+ "model": {
+  "key": "qwen2.5-1.5b-bf16",
+  "dir": "~/models/hf/Qwen2.5-1.5B-Instruct"
+ },
+ "coordinator": {
+  "host": "m5",
+  "hostname": "MMF4FWRG4R",
+  "operator_hostname": "MMF4FWRG4R",
+  "remote": false,
+  "run_dir": "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/C15_cpu_fp32_r1"
+ },
+ "host_probe": {
+  "m5": {
+   "start": {
+    "time": 1796360318.785268,
+    "host": "MMF4FWRG4R",
+    "os": "Darwin",
+    "release": "25.6.0",
+    "machine": "arm64",
+    "wsl": false,
+    "ram": {
+     "total_bytes": 25769803776,
+     "available_bytes": 7609073664,
+     "source": "psutil.virtual_memory"
+    },
+    "cpu": {
+     "model": "Apple M5",
+     "physical_cores": 10,
+     "logical": 10,
+     "performance_cores": 4,
+     "isa": [
+      "FEAT_BF16",
+      "FEAT_I8MM",
+      "FEAT_SME",
+      "FEAT_FP16"
+     ]
+    },
+    "state": {
+     "power": "ac",
+     "plan": null,
+     "mhz": null,
+     "max_mhz": null,
+     "perf_percent": null,
+     "throttled": null,
+     "throttle_count": null,
+     "source": "pmset",
+     "cpu_speed_limit": null
+    },
+    "notes": [
+     "macOS on Apple silicon gives no CPU frequency without root: mhz is None. throttled is CPU_Speed_Limit < 100 of pmset, and None when pmset has recorded no CPU power status"
+    ],
+    "torch": {
+     "version": "2.14.1",
+     "threads": 4,
+     "cuda": false,
+     "mps": true,
+     "xpu": false,
+     "xpu_name": null
+    },
+    "device": "cpu",
+    "idle_rss_bytes": 206536704,
+    "bandwidth": {
+     "copy_gb_per_s": 60.97168268032456,
+     "read_gb_per_s": 81.47164230643669,
+     "bytes": 268435456,
+     "threads": 4
+    },
+    "matmul": {
+     "decode": {
+      "bfloat16": 0.24512503296136856,
+      "float32": 0.6688330322504044,
+      "float16": 0.20362494979053736
+     },
+     "prefill": {
+      "bfloat16": 11.250459006987512,
+      "float32": 1.5750000020489097,
+      "float16": 9.690667036920786
+     },
+     "errors": {},
+     "shape": [
+      8960,
+      1536
+     ],
+     "prefill_tokens": 64,
+     "shape_source": "the model of the run",
+     "bandwidth_bound_ms": {
+      "bfloat16": 0.3378490873728879,
+      "float32": 0.6756981747457758,
+      "float16": 0.3378490873728879
+     }
+    },
+    "compute_dtype": {
+     "dtype": "bfloat16",
+     "why": "bfloat16 is within 10 percent of the fastest (bfloat16)",
+     "ratio": 1.0
+    }
+   }
+  }
+ },
+ "shared_ram_budget": {
+  "m5": {
+   "free_bytes": 7609073664,
+   "fraction": 0.8,
+   "reserve_gib": 2.0,
+   "budget_bytes": 3939775283,
+   "budget_gb": 3.93,
+   "text": "7.61 GB free x 0.8 - 2 GiB OS reserve (2.15 GB) = 3.93 GB",
+   "applied": true
+  }
+ },
+ "workload": {
+  "id": "66a6bab2eb667e3bf82bfa61479e1a566d0ea8d541c5c5da5914328b1c92aa9b",
+  "prompts": 9,
+  "tokens_asked": 512
+ },
+ "error": "over budget: host m5: its 1 rank processes (s0/0) plan 6.723 GB together (6.513 GB of ranks plus 0.210 GB for the processes) > host budget 3.930 GB",
+ "commands": [
+  {
+   "host": "m5",
+   "cmd": "hostname"
+  },
+  {
+   "host": "m5",
+   "cmd": "mkdir -p '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/C15_cpu_fp32_r1' && cat > '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/C15_cpu_fp32_r1'/job.json"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/C15_cpu_fp32_r1/job.json' --tag C15_cpu_fp32_r1 --plan-only"
+  }
+ ]
+}
