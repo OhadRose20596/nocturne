@@ -1,6 +1,17 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-03. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-04. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## What changed on 2026-12-04 (session 13, part 1, a worker with no discrete GPU on our engine)
+
+1. A rank of our torch engine can run on `cpu` or on an Intel GPU (`xpu`). What depends on the device is in one file, `nocturne/engines/torch_tp/devices.py`. `docs/BACKENDS_TORCH.md` says what each backend needs. `cpu` is verified on the M5 with recorded runs. `xpu` is unit tested with a stand-in and has not run on a device.
+2. A cpu or xpu host gets its memory budget from a measurement at preflight: free RAM x 0.8 minus 2 GiB, printed with the arithmetic (`--ram-fraction`, `--os-reserve-gib`). The engine planner stays the authority. On the M5 with apps open the free RAM moved by 3 GB within minutes, so the same placement passed once and was rejected later; for a series give `host_budget_gb` in the placement.
+3. A rank may compute in another dtype than the wire (`compute_dtype`, `--compute-dtype`) and hold quantized weights dense (`resident`, `--resident`). On the M5 CPU: dense Q8_0 decodes 9 times faster than chunked (45 against 411 ms per step on 1.5B) for 1.45 GB more; float32 is 1.9 times slower than bfloat16 for one token and 4 to 7 times faster for a prompt. Tokens: 8 of 8 in every mode. The planner profiles the modes of such a host and tries two (`docs/PLANNER.md` section 12).
+4. Runs with a cpu or xpu rank probe the host at both ends (`hostprobe.py`): power, CPU frequency where the OS gives it, a throttling flag. A run on battery is recorded and marked not valid (`validity` in `record.json`, `--allow-battery`). `docs/MEASUREMENT.md` section 16 says what is measured and what is inferred per backend.
+5. The join report carries the host inventory (CPU, ISA flags, RAM, memory bandwidth, display adapters, power, the devices torch sees). The backend of a new host is decided from that report, not guessed.
+6. Found by the runs and fixed: a cpu rank kept safetensors weights as mapped file pages (it now owns a copy); the GGUF reader costs 0.5 GB that the plan did not count (now in the host sum of cpu and xpu ranks); a dtype given by the flag was missing from the comparison rule.
+7. Not done, needs Ohad and the new machine: the join report, then M1 to M4 (profile per dtype and residency, threads, largest model alone, link to the M5). Predictions are registered in `experiments/session13_igpu_cpu/PREDICTIONS.md` block B. The engine hash changed (`1605aa29` at commit `0f4a6e5`): every host needs `git pull` before the next run across machines.
+8. Records: `experiments/session13_igpu_cpu/VERIFY.md`, `REVIEW.md`, `REVIEW_REQUEST_CODEX.md`; `experiments/RESULTS.md`, last section.
 
 ## What changed on 2026-12-03, evening (session 12, part 2, the planner on three machines)
 

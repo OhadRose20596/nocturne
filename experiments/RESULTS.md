@@ -916,3 +916,19 @@ The three `_r2` pipeline runs and `C15_cpu_fp32_r2` ran with `--ram-fraction 1.0
 | cpu bfloat16 against mps bfloat16 | 0.5 | 0.008 percent | 0.051 percent |
 
 Perplexity of 1.5B Q8_0 over 252 tokens: cpu bfloat16 12.871, cpu float32 12.864, mps bfloat16 12.850, mps float32 12.865; dense equals chunked in each.
+
+### The final engine of session 13 part 1 (2026-12-04, after the review fixes)
+
+Host, torch, threads, network and prompt sets as in the tables above. llama.cpp is not used by these runs. Engine hash `1605aa29`, commit `0f4a6e5`. One run each. Details: `experiments/session13_igpu_cpu/VERIFY.md` section 9.
+
+| run | engine hash | model | placement | compute dtype of the cpu rank | residency | ms per decode step | tokens per second (all prompts, prefill included) | correctness |
+|---|---|---|---|---|---|---|---|---|
+| `B_hybrid_final_r1` | `1605aa29` | 1.5B Q8_0 | hybrid of TP and PP, 3 mps ranks (320 tokens) | n/a | chunked | 424.6 | 2.348 | every token against `B_hybrid_before_r1`, logit difference 0.0 |
+| `C05_cpu_bf16_r4` | `1605aa29` | 0.5B bf16 | one cpu rank, 4 threads | bfloat16 | dense | 17.2 | 37.4 | every token against the cpu reference of session 6 |
+| `C05_cpu_fp32_r3` | `1605aa29` | 0.5B bf16 | one cpu rank, 4 threads | float32 | dense | 27.8 | 34.3 | every token against `C05_cpu_fp32_r2` (logit difference 0.062, see VERIFY.md section 9); 8 of 8 against the cpu and the mps reference |
+| `C15_cpu_bf16_r3` | `1605aa29` | 1.5B bf16 | one cpu rank, 4 threads | bfloat16 | dense | 45.8 | 13.1 | every token against the cpu reference of session 6 |
+| `G15_q8_cpu_dense_r3` | `1605aa29` | 1.5B Q8_0 | one cpu rank, 4 threads | bfloat16 | dense (`--resident dense`) | 45.3 | 13.2 | every token against `G15_q8_cpu_dense_r2` and against the chunked run |
+| `PP15_mps_cpu_bf16_r2` | `1605aa29` | 1.5B bf16 | pipeline, mps (layers 0 to 13) then cpu (14 to 27) | bfloat16 | dense | 45.0 (compute 16.6 and 27.7) | 16.5 | every token against `PP15_mps_cpu_bf16_r1`; 2 frames, 3112 bytes per step |
+| `PP15_cpu_mps_fp32_r3` | `1605aa29` | 1.5B bf16 | pipeline, cpu (layers 0 to 13) then mps (14 to 27) | float32 | dense | 56.7 (compute 36.5 and 19.4) | 16.2 | every token against `PP15_cpu_mps_fp32_r2`; 2 frames, 3112 bytes per step |
+
+The two pipeline runs ran with `--ram-fraction 1.0 --os-reserve-gib 0.5` (recorded in their args), as their references did.
