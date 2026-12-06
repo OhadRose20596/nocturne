@@ -1,6 +1,15 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-06. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-07. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## State on 2026-12-07, 00:45 (session 13, part 2, not complete)
+
+1. Part 2 puts the Surface inside real placements of 7B with the M5, the Air and gtx. The work prompt is `experiments/session13_igpu_cpu/02_PLACEMENTS.md`. Phase A is done (`PHASE_A.md`): profiles, twelve link directions, four calibration runs for the Surface, the planner's tables, predictions in `PREDICTIONS.md` block D (commit `4863bcf`, before any phase B run).
+2. **The Surface left the network at 23:54 on 2026-12-06** in the third run of round 1. WSL on it was shut down; Windows stays on the network. The join command must run again on the Surface. Until then the nine configs with the Surface, D4, D3, the residency pair and the TP pair with the Surface are open. `PHASE_B.md` has the state and the order of what is left; `p2_resume.sh` runs it.
+3. Done without the Surface: three rounds of the three configs without it (6 to 17 percent from the gated prediction), the TP control on the M5 and the Air, the residency reference, the 32B profiles of three hosts, the table of D5 (PP of the M5 and gtx; the Surface is not in the group, D5 is skipped).
+4. First numbers with the Surface, one run each: 2.09 and 2.07 tokens per second against 2.96 and 2.62 predicted. The Surface was slower than in its calibration runs and had steps of 300 to 1000 ms. Cause not established.
+5. The calibration of phase A: inside a pipeline the Surface computes a layer of 7B 1.8 times slower than in its profile (44 against 24 ms) and adds 23 ms per step. A profile alone does not predict a stage on this host.
+6. A trap on gtx: Windows can take ports 50070 to 50074 as temporary ports, and a rank then fails with "Address already in use" for about 2 minutes.
 
 ## What changed on 2026-12-06 (session 13, part 1, the new host measured)
 
