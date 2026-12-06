@@ -1,0 +1,303 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "D1_c_k3_r1",
+ "date": "2026-12-06T23:56:42+0200",
+ "placement": {
+  "file": "experiments/session13_igpu_cpu/phase_b/placements/D1_c_k3.yaml",
+  "sha256": "a4bd720d447bf994d999ec2147a603d3bfb14fe66b11675e316a87ac07bb298b",
+  "yaml": "# Session 13 part 2, phase B, config D1_c_k3: PP m5 0-7 | gtx 7-17 | air 17-27 | surface 27-28, K = 3. the planner's choice (K asked 3, K used 3).\nmodel: qwen2.5-7b-bf16\ncoordinator:\n  host: m5\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nhost_budget_gb:\n  air: 5.25\n  gtx: 5.25\n  m5: 5.25\n  surface: 2.13\nstages:\n- name: s0\n  layers:\n  - 0\n  - 7\n  ranks:\n  - host: m5\n    device: mps\n    port: 50070\n  embed: true\n- name: s1\n  layers:\n  - 7\n  - 17\n  ranks:\n  - host: gtx\n    device: cuda\n    port: 50070\n- name: s2\n  layers:\n  - 17\n  - 27\n  ranks:\n  - host: air\n    device: mps\n    port: 50070\n- name: s3\n  layers:\n  - 27\n  - 28\n  ranks:\n  - host: surface\n    device: cpu\n    port: 50070\n  lm_head: true\n"
+ },
+ "git": {
+  "sha": "0f72991e6a6db497bbea725f27329acf3b62abe2",
+  "dirty": false
+ },
+ "args": {
+  "placement": "experiments/session13_igpu_cpu/phase_b/placements/D1_c_k3.yaml",
+  "session_dir": "experiments/session13_igpu_cpu",
+  "run_id": "D1_c_k3_r1",
+  "peers": "~/.nocturne/peers.yaml",
+  "subset": 8,
+  "tokens": 32,
+  "long": 1,
+  "fixed": 256,
+  "reduce_dtype": null,
+  "reference": [
+   "experiments/session13_igpu_cpu/runs/S1_p2_r1",
+   "experiments/session11_measure/runs/S1_off_r1"
+  ],
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": true,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 900.0,
+  "slots": 3,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": "experiments/session11_measure/workload_w1.json",
+  "warmup": 1,
+  "link_probe": true,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": "wifi",
+  "dtype": null
+ },
+ "outcome": "preflight_failed",
+ "workload": {
+  "file": "experiments/session11_measure/workload_w1.json",
+  "sha256": "4c2ae640f7cd918e93d10c621a64b0d17d6c0f05fcf4745217c8b8f0722ef5e6",
+  "name": "w1",
+  "prompts": 11,
+  "replaces": "--subset --tokens --long --fixed",
+  "id": "dd028760ce08489ffab8ee445807b8a9ebcaec9cee5ccc0b426623047e568b51",
+  "tokens_asked": 544
+ },
+ "model": {
+  "key": "qwen2.5-7b-bf16",
+  "dir": "~/models/hf/Qwen2.5-7B-Instruct"
+ },
+ "coordinator": {
+  "host": "m5",
+  "hostname": "MMF4FWRG4R",
+  "operator_hostname": "MMF4FWRG4R",
+  "remote": false,
+  "run_dir": "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/D1_c_k3_r1"
+ },
+ "host_probe": {
+  "surface": {
+   "start": null,
+   "error": "RuntimeError: the host probe on surface gave no result: ssh: connect to host 192.168.1.147 port 2222: Operation timed out\n"
+  }
+ },
+ "reduce_dtype": "float32",
+ "planned": [
+  {
+   "gid": 0,
+   "name": "s0/0",
+   "stage": 0,
+   "stage_name": "s0",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    0,
+    7
+   ],
+   "q0": 0,
+   "q1": 28,
+   "m0": 0,
+   "m1": 18944,
+   "kv0": 0,
+   "kv1": 4,
+   "embed_rows": [
+    0,
+    152064
+   ],
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 4352803840,
+    "kv": 176160768,
+    "workspace": 115015680,
+    "total": 4643980288,
+    "layer_bytes": 466115584,
+    "vocab_bytes": 1089994752,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 4643980288
+   }
+  },
+  {
+   "gid": 1,
+   "name": "s1/0",
+   "stage": 1,
+   "stage_name": "s1",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "gtx",
+   "device": "cuda",
+   "port": 50070,
+   "layers": [
+    7,
+    17
+   ],
+   "q0": 0,
+   "q1": 28,
+   "m0": 0,
+   "m1": 18944,
+   "kv0": 0,
+   "kv1": 4,
+   "embed_rows": null,
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 4661155840,
+    "kv": 251658240,
+    "workspace": 115015680,
+    "total": 5027829760,
+    "layer_bytes": 466115584,
+    "vocab_bytes": 0,
+    "kv_heads_replicated": 0,
+    "mps_floor": 0,
+    "footprint": 5027829760
+   }
+  },
+  {
+   "gid": 2,
+   "name": "s2/0",
+   "stage": 2,
+   "stage_name": "s2",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "air",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    17,
+    27
+   ],
+   "q0": 0,
+   "q1": 28,
+   "m0": 0,
+   "m1": 18944,
+   "kv0": 0,
+   "kv1": 4,
+   "embed_rows": null,
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 4661155840,
+    "kv": 251658240,
+    "workspace": 115015680,
+    "total": 5027829760,
+    "layer_bytes": 466115584,
+    "vocab_bytes": 0,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 5027829760
+   }
+  },
+  {
+   "gid": 3,
+   "name": "s3/0",
+   "stage": 3,
+   "stage_name": "s3",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "surface",
+   "device": "cpu",
+   "port": 50070,
+   "layers": [
+    27,
+    28
+   ],
+   "q0": 0,
+   "q1": 28,
+   "m0": 0,
+   "m1": 18944,
+   "kv0": 0,
+   "kv1": 4,
+   "embed_rows": null,
+   "head_rows": [
+    0,
+    152064
+   ],
+   "final_norm": true,
+   "budget": null,
+   "planned": {
+    "weights": 1556117504,
+    "kv": 25165824,
+    "workspace": 115928064,
+    "total": 1697211392,
+    "layer_bytes": 466115584,
+    "vocab_bytes": 1089994752,
+    "kv_heads_replicated": 0,
+    "mps_floor": 0,
+    "footprint": 1697211392
+   }
+  }
+ ],
+ "planner_host": "MMF4FWRG4R",
+ "planned_hosts": {
+  "m5": {
+   "ranks": [
+    "s0/0"
+   ],
+   "planned": 4643980288,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 4853695488,
+   "budget": 5250000000,
+   "unchecked": false
+  },
+  "gtx": {
+   "ranks": [
+    "s1/0"
+   ],
+   "planned": 5027829760,
+   "processes": 1,
+   "process_overhead": 157286400,
+   "total": 5185116160,
+   "budget": 5250000000,
+   "unchecked": false
+  },
+  "air": {
+   "ranks": [
+    "s2/0"
+   ],
+   "planned": 5027829760,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 5237544960,
+   "budget": 5250000000,
+   "unchecked": false
+  },
+  "surface": {
+   "ranks": [
+    "s3/0"
+   ],
+   "planned": 1697211392,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 1906926592,
+   "budget": 2130000000,
+   "unchecked": false
+  }
+ },
+ "frames": {
+  "predicted": {
+   "token": 0,
+   "embed": 0,
+   "layers": 0,
+   "hops": 3,
+   "head": 1,
+   "total": 4
+  }
+ },
+ "error": "ssh to surface failed: ssh: connect to host 192.168.1.147 port 2222: Operation timed out",
+ "commands": [
+  {
+   "host": "m5",
+   "cmd": "hostname"
+  },
+  {
+   "host": "m5",
+   "cmd": "mkdir -p '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/D1_c_k3_r1' && cat > '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/D1_c_k3_r1'/job.json"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session13_igpu_cpu/runs/D1_c_k3_r1/job.json' --tag D1_c_k3_r1 --plan-only"
+  }
+ ]
+}
