@@ -93,3 +93,19 @@ What the calibration runs say:
 4. **The M5** computed 1.09 to 1.19 times its profile in the two 7B runs.
 
 **What goes into the gated prediction** (`phase_a/profiles_qwen2.5-7b-bf16_gated.json`, written by `p2_median.py`): for the Surface 44.1 ms per layer, 35.3 ms per step (23.3 of compute and 12.1 outside compute), prefill 10.8 ms, and the head times 1.81 (not measured, an assumption). For the strong hosts the factors of session 12: m5 1.293, air 1.241, gtx 1.076. Nothing of phase B is read.
+
+## The 32B profiles, taken at the end (2026-12-07 00:18 to 00:40)
+
+Three profiles of 32B Q4_K_M on the M5, the Air and gtx, after the runs without the Surface (`phase_a/profile_qwen2.5-32b-q4km_r1..3.json`, median in `profiles_qwen2.5-32b-q4km_median.json`). Decode ms per layer, the four layer kinds of the file:
+
+| host | device | repeat 1 | repeat 2 | repeat 3 | largest spread | head ms |
+|---|---|---|---|---|---|---|
+| m5 | mps | 298.5, 297.2, 265.8, 266.9 | 297.9, 297.1, 265.5, 268.5 | 298.2, 297.8, 266.0, 267.1 | 0.6 percent | 598 |
+| air | mps | 420.9, 418.5, 372.5, 374.8 | 421.1, 418.4, 373.6, 423.1 | 422.8, 419.0, 443.7, 436.9 | 19.1 percent | 843 |
+| gtx | cuda | 115.8, 116.0, 110.6, 111.3 | 115.9, 115.8, 109.1, 114.4 | 115.7, 115.8, 110.4, 112.0 | 2.8 percent | 258 |
+
+The Air is above the 10 percent mark on two of the four layer kinds (its third repeat was slower). It is not in the group the planner chooses for 32B, so the median stands and the spread is recorded.
+
+**The Surface has no 32B profile.** The try at 22:50 did not end in 19 minutes (above), and at the end of the session the Surface was off the network (PHASE_B.md). This is a limit of the benchmark on this host: a quantized layer of 32B in chunked or dense form is too slow there to profile in a session.
+
+**The table of D5** (`p2_d5.py`, `phase_b/D5_k1/`): hosts m5, gtx, air, default budgets 16.7, 7.2 and 10.6 GB, workload x32. The smallest group that holds the model has 2 hosts with the requester. The choice is PP `m5 0-46 | gtx 46-64`, predicted 0.0655 tokens per second, the same layout as C4 of session 12 (measured 0.060 there). The Surface is not in the group and cannot be: the rule takes the smallest group, two hosts hold the model, and the Surface's 2.13 GB hold no useful share of 19 GB. D5 is skipped, as the work prompt says for this case. The planner was not asked with the Surface in the host list, because it has no profile of this model.
