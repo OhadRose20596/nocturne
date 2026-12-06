@@ -66,3 +66,9 @@ Predictions with the numbers of the report. The M5 cpu numbers are from `VERIFY.
 | C8 | tokens of a cpu rank on this host against the M5 cpu reference | 8 of 8 evaluation prompts in bfloat16 and in float32. Not every token: another torch version (2.15.0 against 2.14.1) and another math library |
 | C9 | 3 repeats of one run | the slowest repeat is 5 percent or more over the fastest. A 15 W laptop part lowers its frequency under a long load. The probe cannot see throttling through WSL2, so the validity mark will list it as unknown |
 | C10 | the exit of step 6 | the first exit condition holds. At 10 ms per layer of 1.5B or more the host is at least 7 times slower per layer than the M5 cpu, and slower still against mps. The planner gives it zero layers of every model the M5, the Air and gtx hold without it. It cannot hold alone any model that they cannot. So part 1 ends with the numbers and a question to Ohad |
+
+**Addendum to block C (2026-12-06 16:50, before any run on the host).** After block C was written, Ohad moved the Surface from `Ohad_2.4` to `Ohad_5`. Read over ssh: 5 GHz band, 802.11ac, channel 64, link rate 866.5 Mbit/s both ways, signal 91 percent, the same address. C7 was written for the 2.4 GHz band and stays as it is. For the link as it is now:
+
+| # | what | prediction |
+|---|---|---|
+| C7b | M4, link to the M5 on `Ohad_5` | 150 to 500 Mbit/s each way, round trip 2 to 10 ms. Inside the range of B10 |
