@@ -40,3 +40,29 @@ Known: the numbers of the M5 CPU from block A and `VERIFY.md` (read bandwidth 82
 | B9 | M3, largest model alone at the default budget | with 16 GB of RAM: 1.5B fits in every mode but float32 dense is tight; 7B Q4_K_M chunked (6.2 GB for the host) fits only with 10.4 GB free; no dense 7B. With 32 GB: 7B Q8_0 chunked (9.6 GB) fits; 7B dense (16.7 GB) fits only with 23.6 GB free |
 | B10 | M4, link to the M5 over Wi-Fi | 100 to 600 Mbit/s each way, round trip 2 to 10 ms, as the Air and gtx links of session 12 |
 | B11 | the exit of step 6 | at 23 ms per layer or more, the host is 5 times or more slower per layer than the M5 on mps (about 4.5 ms per layer of 7B). Under the rule "smallest group first" the planner gives it zero layers of every model that the M5, the Air and gtx hold without it. It gets layers only for a model the others cannot hold |
+
+## C. The Surface, from its join report (written 2026-12-06 16:36, after the report, before any run on that host)
+
+The report (`Ohad_20261206-162811.txt`, kept outside the repo): Intel Core i5-8250U, 4 physical cores and 8 logical, ISA flags avx2, fma, f16c (no AVX-512, no bf16 flag). Windows 11 with WSL2 Ubuntu, mirrored networking. Windows has 7.9 GB of RAM and 1.1 GB free. WSL sees 3.8 GiB and 3.2 GiB free (the default cap, half of the Windows memory). Intel UHD Graphics 620. torch 2.15.0+cpu, 4 torch threads. Memory read 18.6 GB/s, copy 6.7 GB/s. Wi-Fi, network name `Ohad_2.4`. AC power.
+
+Outcomes of block B that the report already gives:
+
+| # | outcome |
+|---|---|
+| B1 | held. No NVIDIA adapter, `torch_xpu=0`, UHD 620, the host is `cpu` |
+| B2 | read held (18.6 GB/s, inside 10 to 35). Copy missed on the low side (6.7 GB/s, under 8 to 25) |
+
+Predictions with the numbers of the report. The M5 cpu numbers are from `VERIFY.md`.
+
+| # | what | prediction |
+|---|---|---|
+| C1 | M1, dtype | float32 is picked. bfloat16 is at least 3 times slower than float32 for one token |
+| C2 | M1, decode, 1.5B shape, float32 | a layer is 187 MB. The bound is 187 MB / 18.6 GB/s = 10 ms. Measured: 10 to 20 ms per layer. That is 7 to 14 times the M5 cpu (1.45 ms per layer in bfloat16) |
+| C3 | M1, decode, 7B shape, float32 | a layer is 932 MB, the bound is 50 ms. Measured: 50 to 100 ms per layer, if the profile of that shape fits in 3.2 GiB at all |
+| C4 | M1, residency, Q8_0 | dense decodes at least 5 times faster than chunked (B5, unchanged) |
+| C5 | M2, threads | 4 threads is the best or within 10 percent of it. 8 threads is not more than 10 percent faster than 4. 2 threads is 1.0 to 1.6 times slower than 4 |
+| C6 | M3, largest model alone, default budget | nothing fits. 3.2 GiB free x 0.8 - 2 GiB = 0.56 GiB, and the smallest plan (0.5B bfloat16) needs 1.28 GB for the host. With the WSL cap raised to 6 GB and about 5.5 GiB free the budget is 2.4 GiB (2.58 GB): 0.5B fits in bfloat16 (1.28 GB) and narrowly in float32 (2.35 GB). 1.5B (3.47 GB) fits in no mode |
+| C7 | M4, link to the M5 | 20 to 100 Mbit/s each way, round trip 2 to 15 ms. Under the range of B10. The network name suggests the 2.4 GHz band; that is a guess from the name |
+| C8 | tokens of a cpu rank on this host against the M5 cpu reference | 8 of 8 evaluation prompts in bfloat16 and in float32. Not every token: another torch version (2.15.0 against 2.14.1) and another math library |
+| C9 | 3 repeats of one run | the slowest repeat is 5 percent or more over the fastest. A 15 W laptop part lowers its frequency under a long load. The probe cannot see throttling through WSL2, so the validity mark will list it as unknown |
+| C10 | the exit of step 6 | the first exit condition holds. At 10 ms per layer of 1.5B or more the host is at least 7 times slower per layer than the M5 cpu, and slower still against mps. The planner gives it zero layers of every model the M5, the Air and gtx hold without it. It cannot hold alone any model that they cannot. So part 1 ends with the numbers and a question to Ohad |
