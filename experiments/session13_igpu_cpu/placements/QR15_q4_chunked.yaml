@@ -1,0 +1,23 @@
+# Session 13 part 2, Q5 residency: 1.5B Q4_K_M GGUF, the M5 on cpu with dense weights, 4 layers on the Surface cpu with chunked weights, the M5 again with the head.
+model: qwen2.5-1.5b-q4km
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {surface: 2.13, m5: 8.0}
+stages:
+  - name: a0
+    layers: [0, 12]
+    embed: true
+    ranks:
+      - {host: m5, device: cpu, port: 50070, resident: dense}
+  - name: n0
+    layers: [12, 16]
+    ranks:
+      - {host: surface, device: cpu, port: 50070, resident: chunked}
+  - name: a1
+    layers: [16, 28]
+    lm_head: true
+    ranks:
+      - {host: m5, device: cpu, port: 50071, resident: dense}

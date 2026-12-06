@@ -1,0 +1,17 @@
+# Session 13 part 2, D6 (diagnostic): 1.5B bf16, one TP group over the M5 (mps) and the Surface (cpu), equal shares, home Wi-Fi.
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+allow_mixed_devices: true
+host_budget_gb: {surface: 2.13}
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+      - {host: surface, device: cpu, port: 50070}

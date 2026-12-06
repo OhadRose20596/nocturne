@@ -1,0 +1,15 @@
+# Session 13 part 2, Q5 residency: the reference of the pair. 1.5B Q4_K_M GGUF, one rank on the M5 cpu with dense weights.
+model: qwen2.5-1.5b-q4km
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 8.0}
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: cpu, port: 50070, resident: dense}
