@@ -72,3 +72,25 @@ Predictions with the numbers of the report. The M5 cpu numbers are from `VERIFY.
 | # | what | prediction |
 |---|---|---|
 | C7b | M4, link to the M5 on `Ohad_5` | 150 to 500 Mbit/s each way, round trip 2 to 10 ms. Inside the range of B10 |
+
+## Outcomes of blocks B and C (2026-12-06, after M1 to M4 on the Surface)
+
+Numbers: `experiments/RESULTS.md`, the section of 2026-12-06.
+
+| # | outcome |
+|---|---|
+| B3 | held. The best mode on the 7B shape is 25.4 ms per layer, 1.03 times the bound |
+| B4, C1 | missed. This CPU has no bf16 flag, and bfloat16 is still the faster dtype for one token: 25.4 against 55.7 ms per layer of 7B. The pick is bfloat16. The matrix product of torch 2.15 on one token is limited by reading the weights, so the dtype with half the bytes wins |
+| B5, C4 | held, by far more than predicted: dense is 27 times faster than chunked on 7B Q8_0 and 30 times on 1.5B |
+| B6 | held. For a prompt of 64 tokens float32 is 3.8 times faster than bfloat16 on 7B and 5.4 times on 1.5B |
+| B7 | not tested. The host has no XPU device |
+| B8, C5 | partly. On the 7B shape 4 threads is the fastest, and 2 threads is 1.27 times slower. On the 1.5B shape 8 threads is 15 percent faster than 4 at the median, more than the 10 percent of the prediction, and inside the spread between repeats |
+| B9 | not applicable. The host has 8 GB |
+| C2 | missed on the low side. 5.8 ms per layer of 1.5B in bfloat16; the prediction of 10 to 20 ms assumed float32, which measures 11.8 ms |
+| C3 | held for float32 (55.7 ms). The best mode, bfloat16, is 25.4 ms |
+| C6 | held where it was tested. The default WSL cap was not run (its arithmetic gives 0.56 GiB). With the cap at 6 GB only 0.5B fits (1.28 GB against a budget of 2.13 GB). 1.5B Q4_K_M chunked was rejected (2.43 GB). Missed in one detail: 0.5B in float32 (2.35 GB) would not fit this budget |
+| C7 | not tested. The host moved to 5 GHz before M4 |
+| B10, C7b | held at the medians: 174 and 166 Mbit/s, round trip 8.1 ms. The first of three repeats was under the range (102 to 134 Mbit/s) |
+| C8 | held for bfloat16: 8 of 8, the long prompt leaves at token 110. float32 was not run on the Surface |
+| C9 | missed. The three repeats of M3 differ by 2.2 percent (9.22, 9.42, 9.33 tokens per second). The validity mark lists nothing as unknown |
+| B11, C10 | held. The planner gives the Surface no layer of 7B. The best layout that uses it is 22 to 28 percent slower than the layout chosen without it. The first exit condition of step 6 holds |

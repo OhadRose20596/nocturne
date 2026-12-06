@@ -1,6 +1,14 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-04. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-06. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## What changed on 2026-12-06 (session 13, part 1, the new host measured)
+
+1. The new host is a Surface: Intel Core i5-8250U, 8 GB, Windows 11 with WSL2, no usable GPU for torch. It is the peer `surface` in `peers.yaml` (`backend: cpu`, ssh port 2222). It joined with `15_join.ps1 -Install -TorchIndex <cpu wheel index>`; the parameter is new and passes the wheel index into WSL.
+2. M1 to M4 are done (`experiments/RESULTS.md`, the section of 2026-12-06; `experiments/session13_igpu_cpu/VERIFY.md` section 10). Decode per layer of 7B: 25.4 ms in bfloat16, at the memory bandwidth bound. The M5 on mps takes 4.2 ms. float32 is twice as slow for one token and 4 times faster for a prompt. Dense Q8_0 is 27 times faster than chunked. Alone the host holds 0.5B, 9.3 tokens per second. Link to the M5 on 5 GHz: about 170 Mbit/s, round trip 8 ms.
+3. The first exit condition of step 6 holds. The planner gives the Surface no layer of 7B; the best layout that uses it is 22 to 28 percent slower than the chosen one. The question is with Ohad: keep the host as a slow cpu worker for part 2, or open an ADR for a path that reads fewer bytes per weight (a product on the quantized blocks, or another engine). Nothing of that was started.
+4. WSL2 on an 8 GB machine needs `memory=6GB` in `.wslconfig`, or the RAM budget rejects every plan. With it the budget is 2.13 GB.
+5. Open: `profile.bench` leaves the mode keys out of a float32 chunked profile (a record gap, not fixed, since an engine file changes the engine hash on every host). The links of the Surface to the Air and to gtx are not measured. No pipeline with the Surface was run.
 
 ## What changed on 2026-12-04 (session 13, part 1, a worker with no discrete GPU on our engine)
 

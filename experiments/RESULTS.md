@@ -932,3 +932,74 @@ Host, torch, threads, network and prompt sets as in the tables above. llama.cpp 
 | `PP15_cpu_mps_fp32_r3` | `1605aa29` | 1.5B bf16 | pipeline, cpu (layers 0 to 13) then mps (14 to 27) | float32 | dense | 56.7 (compute 36.5 and 19.4) | 16.2 | every token against `PP15_cpu_mps_fp32_r2`; 2 frames, 3112 bytes per step |
 
 The two pipeline runs ran with `--ram-fraction 1.0 --os-reserve-gib 0.5` (recorded in their args), as their references did.
+
+## Session 13 part 1 (2026-12-06): the Surface, a host with no discrete GPU, measured alone (M1 to M4)
+
+Host: `surface` (Microsoft Surface, Intel Core i5-8250U, 4 cores and 8 threads, AVX2 and FMA, no AVX-512; 7.9 GB of RAM in Windows 11; WSL2 Ubuntu with a 6 GB cap, 5.3 GiB free; Intel UHD Graphics 620, not used). AC power, Windows plan Balanced. torch 2.15.0+cpu, Python 3.14.4. Device `cpu`. Engine hash `1605aa29` (the Surface at commit `27c48e0`, the operator M5 at `48dba4c`; the engine files are equal). llama.cpp is not used. Memory bandwidth with 4 torch threads: read 18.6 to 19.3 GB/s, copy 6.7 to 6.9 GB/s. Wi-Fi `Ohad_5`, 5 GHz, 802.11ac. Predictions: `experiments/session13_igpu_cpu/PREDICTIONS.md` blocks B and C. Details: `experiments/session13_igpu_cpu/VERIFY.md` section 10.
+
+### M1. The planner's compute benchmark per dtype and residency (`profile.bench`, 4 threads, one layer with a KV of 256 tokens; ms)
+
+The bound is the bytes of one layer divided by the read bandwidth (19 GB/s). A 7B layer is 466 MB in bfloat16, 932 MB in float32 and 248 MB as Q8_0 blocks; a 1.5B layer is 93.6 MB, 187 MB and 49.7 MB. Raw: `records/m1_surface.jsonl` (36 rows), script `m1_profile.py`.
+
+| shape | compute dtype | residency | decode per layer, 3 repeats (median) | bound | median over bound | prefill per token and layer | output head |
+|---|---|---|---|---|---|---|---|
+| 7B bf16 | bfloat16 | dense (safetensors) | 27.0, 25.4, 25.0 (25.4) | 24.5 | 1.03 | 13.8 | 63 |
+| 7B bf16 | float32 | dense | 55.2, 58.4, 55.7 (55.7) | 49.1 | 1.14 | 3.6 | 167 |
+| 7B Q8_0 | bfloat16 | chunked | 691, 695, 770 (695) | 13.0 | 53 | 11.7 | 1688 |
+| 7B Q8_0 | float32 | chunked | 737, 746, 883 (746) | 13.0 | 57 | 2.3 | 1729 |
+| 7B Q8_0 | bfloat16 | dense | 25.3, 25.6, 26.5 (25.6) | 24.5 | 1.04 | 13.9 | 54 |
+| 7B Q8_0 | float32 | dense | 56.4, 56.3, 55.6 (56.3) | 49.1 | 1.15 | 4.2 | 119 |
+| 1.5B bf16 | bfloat16 | dense (safetensors) | 5.8, 4.9, 6.3 (5.8) | 4.9 | 1.18 | 3.5 | 24 |
+| 1.5B bf16 | float32 | dense | 11.4, 11.8, 11.8 (11.8) | 9.9 | 1.20 | 0.65 | 53 |
+| 1.5B Q8_0 | bfloat16 | chunked | 178, 181, 164 (178) | 2.6 | 68 | 1.6 | 712 |
+| 1.5B Q8_0 | float32 | chunked | 149, 149, 168 (149) | 2.6 | 57 | 0.44 | 749 |
+| 1.5B Q8_0 | bfloat16 | dense | 6.1, 5.6, 6.0 (6.0) | 4.9 | 1.21 | 3.8 | 24 |
+| 1.5B Q8_0 | float32 | dense | 10.7, 12.5, 11.2 (11.2) | 9.9 | 1.14 | 0.73 | 61 |
+
+### M2. Threads (`torch.set_num_threads`, bfloat16; medians, ms). Raw: `records/m2_surface.jsonl`
+
+| shape | threads | decode per layer | prefill per token and layer | output head | repeats |
+|---|---|---|---|---|---|
+| 1.5B bf16, bfloat16 | 2 | 6.7 | 4.5 | 30 | 3 |
+| 1.5B bf16, bfloat16 | 3 | 5.7 | 3.1 | 25 | 3 |
+| 1.5B bf16, bfloat16 | 4 | 6.3 | 3.2 | 23 | 3 |
+| 1.5B bf16, bfloat16 | 8 | 5.4 | 2.9 | 21 | 3 |
+| 7B bf16, bfloat16 | 2 | 30.1 | 20.6 | 66 | 1 |
+| 7B bf16, bfloat16 | 3 | 34.3 | 17.0 | 69 | 1 |
+| 7B bf16, bfloat16 | 4 | 23.7 | 16.4 | 57 | 1 |
+| 7B bf16, bfloat16 | 8 | 27.5 | 12.9 | 67 | 1 |
+
+The pick is 4 threads, the physical core count and the default of torch. On the 7B shape it is the fastest. On the 1.5B shape 3, 4 and 8 threads are inside the spread between repeats (4 threads gave 6.2 to 7.7 ms). One repeat with 8 threads gave 1.32 ms, under the bandwidth bound; it is kept in the raw file and is not a layer time.
+
+### M3. The Surface alone: coordinator and one cpu rank on it, the M5 is only the operator over ssh
+
+Prompt set of the session 6 references (8 evaluation prompts of 32 tokens, one long prompt of 256; 289 tokens generated). Budget measured at preflight: 5.35 GB free x 0.8 - 2 GiB = 2.13 GB. Every validity mark is valid. Script `m3_runs.sh`.
+
+| run | model | compute dtype | residency | threads | ms per decode step | tokens per second (all prompts, prefill included) | plan for the host and anonymous RSS | correctness |
+|---|---|---|---|---|---|---|---|---|
+| `S05_surface_cpu_bf16_r1` | 0.5B bf16 | bfloat16 | dense | 4 | 70.5 | 9.22 | 1.28, 1.34 GB | 8 of 8 against the M5 cpu reference of session 6; the long prompt leaves at token 110; logit difference 1.06 |
+| `S05_surface_cpu_bf16_r2` | 0.5B bf16 | bfloat16 | dense | 4 | 70.1 | 9.42 | 1.28, 1.34 GB | the same |
+| `S05_surface_cpu_bf16_r3` | 0.5B bf16 | bfloat16 | dense | 4 | 70.3 | 9.33 | 1.28, 1.34 GB | the same |
+| `S15_q4_surface_cpu_chunked_r1` | 1.5B Q4_K_M | bfloat16 | chunked | 4 | not run | not run | 2.43 GB against a budget of 2.13 GB | rejected by the plan |
+
+0.5B is the largest model the host holds alone. The M5 cpu takes 17.1 ms per decode step on the same model, so the Surface is 4.1 times slower.
+
+### M4. The link between the Surface and the M5 (`linkprofile.measure_pair`, 8 MiB each way, port 50078, the listener on each side in turn, 3 repeats)
+
+| direction | MB/s, 6 probes sorted | median | round trip, median (smallest) |
+|---|---|---|---|
+| M5 to Surface | 13.6, 16.7, 20.0, 23.6, 23.6, 23.7 | 21.8 MB/s (174 Mbit/s) | 8.06 ms (5.81) |
+| Surface to M5 | 12.8, 16.4, 18.5, 23.1, 23.1, 23.2 | 20.8 MB/s (166 Mbit/s) | 8.06 ms (5.81) |
+
+The first repeat was the slowest in both directions. Raw: `records/m4_link_surface.json`.
+
+### Step 6. What the planner does with the Surface (no run; 7B bf16, K = 1, workload W1)
+
+Profiles: the cached ones of the M5, the Air and gtx (session 12, engine `9818fb55`): 4.17, 5.11 and 2.88 ms per layer of 7B. The Surface: 25.4 ms. Links of the Surface to the Air and to gtx are not measured and are taken as equal to its link to the M5. Script `step6_plan.py`, output `records/step6_plan.json`.
+
+| case | budgets (GB) | the planner chooses | best layout that uses the Surface |
+|---|---|---|---|
+| default budgets | m5 16.7, air 10.6, gtx 7.2, surface 2.13 | the M5 alone, 7.81 tokens per second | M5 0 to 15, a TP group of Air and Surface on layer 15, gtx 16 to 28: 6.28 (rank 7) |
+| the same, larger groups allowed | the same | M5 0 to 16, gtx 16 to 28: 8.09 | the same layout: 6.28, 22 percent under the choice |
+| budgets of session 12 | m5 7.0, air 6.0, gtx 6.5, surface 2.13 | M5 0 to 11, gtx 11 to 24, Air 24 to 28: 7.15 | M5 0 to 11, Surface layer 11, Air 12 to 18, gtx 18 to 28: 5.17, 28 percent under the choice (rank 3) |
+

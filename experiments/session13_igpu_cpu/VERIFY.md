@@ -173,7 +173,7 @@ The predictions are block A of `PREDICTIONS.md`, written before the runs.
 - **`--compute-dtype auto` and `--auto` with modes in a recorded run.** Both are unit tested. The recorded runs name the dtype in the placement.
 - **The thread count of a rank** in a recorded run (the sweep is M2).
 - **Battery.** The M5 was on AC in every run; the invalid mark is tested with stand-in probes.
-- **M1 to M4 on the new host.** They need the machine.
+- **M1 to M4 on the new host.** Done on 2026-12-06, section 10. Still not verified after it: `xpu` on a device, cuda after the change, `--compute-dtype auto` and `--auto` with modes in a recorded run, a run on battery.
 
 ## 9. The final engine, after the review fixes
 
@@ -199,3 +199,77 @@ What this shows.
 - `C05_cpu_fp32_r3` against `C05_cpu_fp32_r2`: the same tokens, and the logits differ by 0.062 at most. That is the fix of finding 9: the record of the fixed engine holds the float32 logits rounded to the wire dtype, as a remote rank sends them. Against the two session 6 references the difference is the same as before to two digits (0.87 and 0.61).
 - The two pipeline runs ran with `--ram-fraction 1.0 --os-reserve-gib 0.5`, as their references did. The four runs with one cpu rank ran with the default budget and passed it (free RAM 9.3 to 10.7 GB at the time). The MPS run has no shared RAM rank, so no measured budget applies to it.
 - One run each, so the step times are not a comparison with the earlier runs. `PP15_mps_cpu_bf16_r2` is 45.0 ms against 42.1 ms in `_r1`; the cpu stage took 27.7 ms of compute against 25.5.
+
+## 10. The new host: M1 to M4 on the Surface (2026-12-06)
+
+The host joined with `scripts/15_join.ps1 -Install -TorchIndex https://download.pytorch.org/whl/cpu` (the first full run of the Windows script on a host without NVIDIA, and of the wheel index parameter). Report facts: Intel Core i5-8250U, 4 cores and 8 threads, AVX2, no AVX-512; 7.9 GB of RAM; Windows 11, WSL2 Ubuntu, mirrored networking; Intel UHD Graphics 620, not on the XPU list of PyTorch, so the host is `cpu`; torch 2.15.0+cpu. The engine hash on the host equals the operator's (`1605aa29`). Ohad raised the WSL memory cap to 6 GB before the measurements and moved the host to the 5 GHz network before M4. Predictions were written first (`PREDICTIONS.md` blocks B and C, outcomes at its end).
+
+**M1, the compute benchmark** (`m1_profile.py`, `records/m1_surface.jsonl`; 36 runs, no error; ms, median of 3 repeats).
+
+| shape | compute dtype | residency | decode per layer, 3 repeats (median) | bound | median over bound | prefill per token and layer | output head |
+|---|---|---|---|---|---|---|---|
+| 7B bf16 | bfloat16 | dense (safetensors) | 27.0, 25.4, 25.0 (25.4) | 24.5 | 1.03 | 13.8 | 63 |
+| 7B bf16 | float32 | dense | 55.2, 58.4, 55.7 (55.7) | 49.1 | 1.14 | 3.6 | 167 |
+| 7B Q8_0 | bfloat16 | chunked | 691, 695, 770 (695) | 13.0 | 53 | 11.7 | 1688 |
+| 7B Q8_0 | float32 | chunked | 737, 746, 883 (746) | 13.0 | 57 | 2.3 | 1729 |
+| 7B Q8_0 | bfloat16 | dense | 25.3, 25.6, 26.5 (25.6) | 24.5 | 1.04 | 13.9 | 54 |
+| 7B Q8_0 | float32 | dense | 56.4, 56.3, 55.6 (56.3) | 49.1 | 1.15 | 4.2 | 119 |
+| 1.5B bf16 | bfloat16 | dense (safetensors) | 5.8, 4.9, 6.3 (5.8) | 4.9 | 1.18 | 3.5 | 24 |
+| 1.5B bf16 | float32 | dense | 11.4, 11.8, 11.8 (11.8) | 9.9 | 1.20 | 0.65 | 53 |
+| 1.5B Q8_0 | bfloat16 | chunked | 178, 181, 164 (178) | 2.6 | 68 | 1.6 | 712 |
+| 1.5B Q8_0 | float32 | chunked | 149, 149, 168 (149) | 2.6 | 57 | 0.44 | 749 |
+| 1.5B Q8_0 | bfloat16 | dense | 6.1, 5.6, 6.0 (6.0) | 4.9 | 1.21 | 3.8 | 24 |
+| 1.5B Q8_0 | float32 | dense | 10.7, 12.5, 11.2 (11.2) | 9.9 | 1.14 | 0.73 | 61 |
+
+- Decode in bfloat16 is at the memory bound: 1.03 to 1.2 times the time to read the weights of a layer once. More threads or another CPU math library cannot make it faster. Only fewer bytes per weight can.
+- bfloat16 is the decode dtype on this CPU although it has no bf16 instructions. float32 reads twice the bytes and takes twice the time. For prefill float32 is 4 to 5 times faster, because a product over 64 tokens is limited by arithmetic and not by memory.
+- Chunked Q8_0 is limited by the dequantization: 53 to 68 times the bound of its bytes. Dense removes it and costs the bytes of bfloat16.
+- The CPU frequency read after each cell moved between 1.0 and 3.3 GHz with no drop from repeat 1 to repeat 3.
+- A fault of the record, found here: `profile.bench` writes the keys `compute_dtype`, `resident` and `torch_threads` only for a dense mode or a mode with a thread count. A float32 chunked profile has the dtype in its shape key and not in these keys. Not fixed: an engine file would change the engine hash on every host.
+
+**M2, threads** (`records/m2_surface.jsonl`).
+
+| shape | threads | decode per layer | prefill per token and layer | output head | repeats |
+|---|---|---|---|---|---|
+| 1.5B bf16, bfloat16 | 2 | 6.7 | 4.5 | 30 | 3 |
+| 1.5B bf16, bfloat16 | 3 | 5.7 | 3.1 | 25 | 3 |
+| 1.5B bf16, bfloat16 | 4 | 6.3 | 3.2 | 23 | 3 |
+| 1.5B bf16, bfloat16 | 8 | 5.4 | 2.9 | 21 | 3 |
+| 7B bf16, bfloat16 | 2 | 30.1 | 20.6 | 66 | 1 |
+| 7B bf16, bfloat16 | 3 | 34.3 | 17.0 | 69 | 1 |
+| 7B bf16, bfloat16 | 4 | 23.7 | 16.4 | 57 | 1 |
+| 7B bf16, bfloat16 | 8 | 27.5 | 12.9 | 67 | 1 |
+
+The pick is 4 threads (the physical core count, the default). Decode hardly depends on the thread count, as expected at the memory bound. 8 threads helps prefill by 10 to 20 percent and is not adopted.
+
+**M3, the Surface alone** (`m3_runs.sh`, `runs/S05_surface_cpu_bf16_r1` to `_r3`).
+
+| run | model | compute dtype | residency | threads | ms per decode step | tokens per second (all prompts, prefill included) | plan for the host and anonymous RSS | correctness |
+|---|---|---|---|---|---|---|---|---|
+| `S05_surface_cpu_bf16_r1` | 0.5B bf16 | bfloat16 | dense | 4 | 70.5 | 9.22 | 1.28, 1.34 GB | 8 of 8 against the M5 cpu reference of session 6; the long prompt leaves at token 110; logit difference 1.06 |
+| `S05_surface_cpu_bf16_r2` | 0.5B bf16 | bfloat16 | dense | 4 | 70.1 | 9.42 | 1.28, 1.34 GB | the same |
+| `S05_surface_cpu_bf16_r3` | 0.5B bf16 | bfloat16 | dense | 4 | 70.3 | 9.33 | 1.28, 1.34 GB | the same |
+| `S15_q4_surface_cpu_chunked_r1` | 1.5B Q4_K_M | bfloat16 | chunked | 4 | not run | not run | 2.43 GB against a budget of 2.13 GB | rejected by the plan |
+
+- The profile predicts this step: 24 layers x 2.3 ms + 16.6 ms for the head = 72 ms. Measured: 70.3 ms.
+- The plan for the host is 1.28 GB and the anonymous RSS at the end is 1.34 GB. Peak RSS is 2.23 GB; on Linux it counts the mapped pages of the source file during the load.
+- The validity mark is valid in all three, with nothing listed as unknown.
+
+**M4, the link** (`m4_link.py`, `records/m4_link_surface.json`).
+
+| direction | MB/s, 6 probes sorted | median | round trip, median (smallest) |
+|---|---|---|---|
+| M5 to Surface | 13.6, 16.7, 20.0, 23.6, 23.6, 23.7 | 21.8 MB/s (174 Mbit/s) | 8.06 ms (5.81) |
+| Surface to M5 | 12.8, 16.4, 18.5, 23.1, 23.1, 23.2 | 20.8 MB/s (166 Mbit/s) | 8.06 ms (5.81) |
+
+**Step 6** (`step6_plan.py`, `records/step6_plan.json`; a planner search from measured profiles, no run).
+
+| case | budgets (GB) | the planner chooses | best layout that uses the Surface |
+|---|---|---|---|
+| default budgets | m5 16.7, air 10.6, gtx 7.2, surface 2.13 | the M5 alone, 7.81 tokens per second | M5 0 to 15, a TP group of Air and Surface on layer 15, gtx 16 to 28: 6.28 (rank 7) |
+| the same, larger groups allowed | the same | M5 0 to 16, gtx 16 to 28: 8.09 | the same layout: 6.28, 22 percent under the choice |
+| budgets of session 12 | m5 7.0, air 6.0, gtx 6.5, surface 2.13 | M5 0 to 11, gtx 11 to 24, Air 24 to 28: 7.15 | M5 0 to 11, Surface layer 11, Air 12 to 18, gtx 18 to 28: 5.17, 28 percent under the choice (rank 3) |
+
+The first exit condition of the prompt holds: the planner gives the Surface no layer of 7B, with any of these budgets. Per layer of 7B it is 6.1 times slower than the M5, 5.0 times slower than the Air and 8.8 times slower than gtx, and its budget holds 4 layers at most. Since decode is already at the memory bound, another torch backend on the same RAM (the iGPU through XPU, OpenVINO, DirectML) cannot change the time per layer by much while the weights stay 2 bytes each. Reading fewer bytes per weight could: a product computed on the quantized blocks (Q8_0 is half the bytes of bfloat16, Q4_K_M about 0.3 of them). That is an engine change with its own ADR and it was not started.
+
+Not measured on the Surface: float32 and dense GGUF in a recorded run, `--compute-dtype auto` in a recorded run, a pipeline with another host, the links to the Air and to gtx.

@@ -285,5 +285,6 @@ A cpu or xpu host can run a rank in more than one way: in the run's dtype or in 
 Limits.
 
 - The mode is chosen per host before the layouts are searched. A layout where the fast mode fits only with fewer layers than the small mode would hold is found only if one of the two tries finds it.
-- The profile of a mode on the new host does not exist yet. The numbers of the M5 CPU are in `docs/BACKENDS_TORCH.md`; they say that dense is nine times faster than chunked there and that float32 is slower than bfloat16 for one token.
+- The modes were profiled on one cpu host, the Surface (2026-12-06, `docs/BACKENDS_TORCH.md` section 12): bfloat16 dense is the fastest decode mode, float32 is twice as slow for one token, chunked is 27 times slower than dense. With these profiles the search gives that host no layer of 7B (`experiments/session13_igpu_cpu/records/step6_plan.json`).
+- A profile written for a float32 chunked mode lacks the keys `compute_dtype`, `resident` and `torch_threads` (`profile.bench` writes them only for dense or for a thread count). The shape key is right, so the cache is not mixed up.
 - The fit of section 6 (`fit.json`) was made on mps and cuda hosts. No run with a cpu host has been predicted and then measured.

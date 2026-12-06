@@ -183,3 +183,26 @@ All on the M5 (24 GB, torch 2.14.1, 4 torch threads, AC power), loopback. Detail
 - The dtype pick of the probe looks at one token. A host that is fast in float32 for prompts and in bfloat16 for single tokens gets bfloat16 from the flag `auto`.
 - The planner chooses the mode of a cpu or xpu host before the search, with one more try in the smallest mode. It does not search modes and layouts together.
 - Speed tuning (thread pinning, large pages, another BLAS) is out of scope of this session.
+
+## 12. Measured on a host with no discrete GPU (2026-12-06)
+
+The Surface: Intel Core i5-8250U (4 cores, AVX2, no AVX-512), 8 GB of RAM, Windows 11 with WSL2, torch 2.15.0+cpu, Intel UHD 620 (not on the XPU list, so `cpu`). Tables: `experiments/RESULTS.md`, the section of 2026-12-06. Details: `experiments/session13_igpu_cpu/VERIFY.md` section 10.
+
+| what | number |
+|---|---|
+| memory bandwidth, 4 torch threads | read 19 GB/s, copy 7 GB/s (M5: 82 and 60) |
+| decode per layer of 7B, bfloat16 | 25.4 ms, 1.03 times the bandwidth bound (M5 on mps: 4.2 ms) |
+| decode per layer of 7B, float32 | 55.7 ms |
+| decode per layer of 7B Q8_0, chunked and dense | 695 and 25.6 ms |
+| decode per layer of 1.5B, bfloat16 | 5.8 ms (M5 cpu: 1.45 ms) |
+| prefill per token and layer of 7B, bfloat16 and float32 | 13.8 and 3.6 ms |
+| threads | 4, the physical cores. Decode hardly changes with 2 to 8 threads |
+| largest model alone | 0.5B, 9.3 tokens per second, 70 ms per decode step. Budget 2.13 GB with the WSL cap at 6 GB |
+| link to the M5, 5 GHz Wi-Fi | 166 to 174 Mbit/s, round trip 8 ms |
+
+What this changes in the sections above.
+
+- **Section 5, the compute dtype.** A CPU without bf16 instructions still decodes faster in bfloat16 here, by 2 times. One token is limited by reading the weights, and bfloat16 is half the bytes. The rule "pick by measurement" stays; the expectation that an x86 CPU without the flag picks float32 was wrong.
+- **Section 6, residency.** Dense is 27 to 30 times faster than chunked on this host (9 times on the M5). A cpu host should hold quantized weights dense whenever the budget allows.
+- **Section 4, the budget on WSL2.** WSL2 gets half of the Windows memory by default. On an 8 GB machine the budget is then 0.56 GiB and every plan is rejected. `memory=` under `[wsl2]` in `.wslconfig` raises the cap. The join report shows the cap (`wsl_memory_limit`).
+- **The planner.** With these numbers the planner gives the host no layer of 7B. The host is 5 to 9 times slower per layer than the other three and holds 4 layers at most. Since decode is at the memory bound, a faster backend on the same weights would not change this. Fewer bytes per weight would.
