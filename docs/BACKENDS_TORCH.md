@@ -206,3 +206,5 @@ What this changes in the sections above.
 - **Section 6, residency.** Dense is 27 to 30 times faster than chunked on this host (9 times on the M5). A cpu host should hold quantized weights dense whenever the budget allows.
 - **Section 4, the budget on WSL2.** WSL2 gets half of the Windows memory by default. On an 8 GB machine the budget is then 0.56 GiB and every plan is rejected. `memory=` under `[wsl2]` in `.wslconfig` raises the cap. The join report shows the cap (`wsl_memory_limit`).
 - **The planner.** With these numbers the planner gives the host no layer of 7B. The host is 5 to 9 times slower per layer than the other three and holds 4 layers at most. Since decode is at the memory bound, a faster backend on the same weights would not change this. Fewer bytes per weight would.
+
+Decision (Ohad, 2026-12-06): the host stays a slow cpu worker. Part 2 runs it inside pipelines and hybrid placements, where it gets layers only when a placement names it. A compute path on the quantized blocks is future work and would need its own ADR.

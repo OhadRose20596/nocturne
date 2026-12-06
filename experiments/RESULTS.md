@@ -1003,3 +1003,5 @@ Profiles: the cached ones of the M5, the Air and gtx (session 12, engine `9818fb
 | the same, larger groups allowed | the same | M5 0 to 16, gtx 16 to 28: 8.09 | the same layout: 6.28, 22 percent under the choice |
 | budgets of session 12 | m5 7.0, air 6.0, gtx 6.5, surface 2.13 | M5 0 to 11, gtx 11 to 24, Air 24 to 28: 7.15 | M5 0 to 11, Surface layer 11, Air 12 to 18, gtx 18 to 28: 5.17, 28 percent under the choice (rank 3) |
 
+
+Decision for step 6 (Ohad, 2026-12-06): the Surface stays a slow cpu worker for part 2. A path with fewer bytes per weight is future work, with no ADR opened.
