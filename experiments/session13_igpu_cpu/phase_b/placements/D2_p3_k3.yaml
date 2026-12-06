@@ -1,0 +1,39 @@
+# Session 13 part 2, phase B, config D2_p3_k3: PP m5 0-10 | gtx 10-22 | air 22-28, K = 3. the hand placement P3 of session 11 with three slots (P3_s3).
+model: qwen2.5-7b-bf16
+coordinator:
+  host: m5
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb:
+  air: 6.0
+  gtx: 6.5
+  m5: 7.0
+stages:
+- name: s0
+  layers:
+  - 0
+  - 10
+  ranks:
+  - host: m5
+    device: mps
+    port: 50070
+  embed: true
+- name: s1
+  layers:
+  - 10
+  - 22
+  ranks:
+  - host: gtx
+    device: cuda
+    port: 50070
+- name: s2
+  layers:
+  - 22
+  - 28
+  ranks:
+  - host: air
+    device: mps
+    port: 50070
+  lm_head: true

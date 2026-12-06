@@ -1,0 +1,23 @@
+# Session 13 part 2, A5 calibration: 1.5B bf16, the M5, then 2 layers on the Surface cpu, then the M5 with the head
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {surface: 2.13}
+stages:
+  - name: a0
+    layers: [0, 13]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: n0
+    layers: [13, 15]
+    ranks:
+      - {host: surface, device: cpu, port: 50070}
+  - name: a1
+    layers: [15, 28]
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50071}

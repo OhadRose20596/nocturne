@@ -1,0 +1,48 @@
+# Session 13 part 2, phase B, config D1_c_k1: PP m5 0-8 | air 8-18 | surface 18-20 | gtx 20-28, K = 1. the planner's choice (K asked 1, K used 1).
+model: qwen2.5-7b-bf16
+coordinator:
+  host: m5
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb:
+  air: 5.25
+  gtx: 5.25
+  m5: 5.25
+  surface: 2.13
+stages:
+- name: s0
+  layers:
+  - 0
+  - 8
+  ranks:
+  - host: m5
+    device: mps
+    port: 50070
+  embed: true
+- name: s1
+  layers:
+  - 8
+  - 18
+  ranks:
+  - host: air
+    device: mps
+    port: 50070
+- name: s2
+  layers:
+  - 18
+  - 20
+  ranks:
+  - host: surface
+    device: cpu
+    port: 50070
+- name: s3
+  layers:
+  - 20
+  - 28
+  ranks:
+  - host: gtx
+    device: cuda
+    port: 50070
+  lm_head: true

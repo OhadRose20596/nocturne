@@ -1,0 +1,48 @@
+# Session 13 part 2, phase B, config D2_s3_k1: PP m5 0-11 | surface 11-14 | gtx 14-27 | air 27-28, K = 1. the sweep: 3 layers on the Surface, the other hosts in the same order.
+model: qwen2.5-7b-bf16
+coordinator:
+  host: m5
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb:
+  air: 6.0
+  gtx: 6.5
+  m5: 7.0
+  surface: 2.13
+stages:
+- name: s0
+  layers:
+  - 0
+  - 11
+  ranks:
+  - host: m5
+    device: mps
+    port: 50070
+  embed: true
+- name: s1
+  layers:
+  - 11
+  - 14
+  ranks:
+  - host: surface
+    device: cpu
+    port: 50070
+- name: s2
+  layers:
+  - 14
+  - 27
+  ranks:
+  - host: gtx
+    device: cuda
+    port: 50070
+- name: s3
+  layers:
+  - 27
+  - 28
+  ranks:
+  - host: air
+    device: mps
+    port: 50070
+  lm_head: true

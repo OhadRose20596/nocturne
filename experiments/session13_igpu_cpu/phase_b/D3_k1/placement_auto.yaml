@@ -1,0 +1,28 @@
+# Planner (session 12): PP over surface, m5, air, gtx, K = 1.
+# the smallest group that holds the model has 4 hosts with the requester surface; PP over surface, m5, air, gtx has the highest predicted workload rate at K = 1.
+model: qwen2.5-7b-bf16
+coordinator: {host: surface}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {air: 5.25, gtx: 5.25, m5: 5.25, surface: 2.13}
+stages:
+- name: s0
+  layers: [0, 1]
+  ranks:
+  - {host: surface, device: cpu, port: 50070}
+  embed: true
+- name: s1
+  layers: [1, 11]
+  ranks:
+  - {host: m5, device: mps, port: 50070}
+- name: s2
+  layers: [11, 20]
+  ranks:
+  - {host: air, device: mps, port: 50070}
+- name: s3
+  layers: [20, 28]
+  ranks:
+  - {host: gtx, device: cuda, port: 50070}
+  lm_head: true

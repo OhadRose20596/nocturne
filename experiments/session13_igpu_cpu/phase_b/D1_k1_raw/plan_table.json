@@ -1,0 +1,4170 @@
+{
+ "summary": {
+  "model": "qwen2.5-7b-bf16",
+  "requester": "m5",
+  "n_min": 4,
+  "k_asked": 1,
+  "k": 1,
+  "k_max": 4,
+  "objective": "workload rate",
+  "reason": "the smallest group that holds the model has 4 hosts with the requester m5; PP over m5, air, surface, gtx has the highest predicted workload rate at K = 1",
+  "allow_extra_hosts": false,
+  "hosts": {
+   "m5": 5.25,
+   "gtx": 5.25,
+   "air": 5.25,
+   "surface": 2.13
+  },
+  "budget_notes": {
+   "m5": "given on the command line",
+   "gtx": "given on the command line",
+   "air": "given on the command line",
+   "surface": "given on the command line"
+  },
+  "notes": [
+   "Compute profiles from the file experiments/session13_igpu_cpu/phase_a/profiles_qwen2.5-7b-bf16_median.json: session 13 part 2 phase A: median of 3 profiles per host (phase_a/profile_qwen2.5-7b-bf16_r*.json).",
+   "Link profile from the file experiments/session13_igpu_cpu/phase_a/links_median.json: session 13 part 2 phase A: median of 3 link profiles of 12 directions on 2026-12-06 23:02, 8 MiB each way, port 50078 (phase_a/links_r*.json)."
+  ],
+  "workload": {
+   "file": "experiments/session12_planner/workload_w1_tokens_7b.json",
+   "tokens": "workload_w1.json as the 7B model ran it in session 11 (P3_off_r1): prompt tokens and generated tokens per request",
+   "lengths_sha256": "c1491c42c1e2d99b065ea7d3b7a645e77ecdc588a490e516eb6fc59e0ceb0aeb",
+   "requests": 11,
+   "prompt_tokens": 636,
+   "generated_tokens": 320
+  },
+  "constants": {
+   "source": "experiments/session10_cuda_pair/runs/OV* (session 10 part 3) and experiments/session12_planner/runs/CAL_* (session 12 phase A), options off",
+   "date": "2026-12-03",
+   "file": "nocturne/placement/fit.json",
+   "constants": {
+    "alpha": 0.8040359348182841,
+    "delta_ms": 0.45005483943956354,
+    "hop_rtt": 0.6032818483656269,
+    "hop_fixed_ms": 0.21422544873611,
+    "pair_step": 2.1044652909645207,
+    "tp_fixed_ms": 3.868180967383796
+   }
+  },
+  "search_s": 0.4003458023071289,
+  "candidates": 29,
+  "feasible": 28
+ },
+ "profile": {
+  "hosts": {
+   "m5": {
+    "head_ms": 9.165541036054492,
+    "embed_ms": 0.40254206396639347,
+    "step_ms": 0.28373999521136284,
+    "contention": 0.859346587844886,
+    "device": "mps",
+    "torch": "2.14.1",
+    "engine_sha256": "1605aa29d6e8dd7be6532b0311a841ab34114ecde9eba455595259e4613f5169",
+    "time": 1796589002.502857,
+    "host": "MMF4FWRG4R",
+    "kinds": [
+     {
+      "layers": [
+       0,
+       28
+      ],
+      "n": 28,
+      "decode_ms": 4.157354269409552,
+      "prefill_ms": 0.029598051379065193
+     }
+    ]
+   },
+   "gtx": {
+    "head_ms": 6.25979999995252,
+    "embed_ms": 0.16920000007303315,
+    "step_ms": 1.1041249999550473,
+    "contention": 0.9636662169012077,
+    "device": "cuda",
+    "torch": "2.14.1+cu126",
+    "engine_sha256": "1605aa29d6e8dd7be6532b0311a841ab34114ecde9eba455595259e4613f5169",
+    "time": 1796589008.8771205,
+    "host": "Ohad",
+    "kinds": [
+     {
+      "layers": [
+       0,
+       28
+      ],
+      "n": 28,
+      "decode_ms": 2.9518750000363525,
+      "prefill_ms": 0.14029722222228466
+     }
+    ]
+   },
+   "air": {
+    "head_ms": 12.098874984076247,
+    "embed_ms": 0.3502079925965518,
+    "step_ms": 0.7200622494565323,
+    "contention": 0.8405265249931503,
+    "device": "mps",
+    "torch": "2.15.0",
+    "engine_sha256": "1605aa29d6e8dd7be6532b0311a841ab34114ecde9eba455595259e4613f5169",
+    "time": 1796589003.529832,
+    "host": "Mac",
+    "kinds": [
+     {
+      "layers": [
+       0,
+       28
+      ],
+      "n": 28,
+      "decode_ms": 5.258625002170447,
+      "prefill_ms": 0.09480654747070123
+     }
+    ]
+   },
+   "surface": {
+    "head_ms": 64.24849899849505,
+    "embed_ms": 0.24289999782922678,
+    "step_ms": 0.04917550177196972,
+    "contention": 0.9311782509608321,
+    "device": "cpu",
+    "torch": "2.15.0+cpu",
+    "engine_sha256": "1605aa29d6e8dd7be6532b0311a841ab34114ecde9eba455595259e4613f5169",
+    "time": 1796589094.4205234,
+    "host": "Ohad",
+    "kinds": [
+     {
+      "layers": [
+       0,
+       28
+      ],
+      "n": 28,
+      "decode_ms": 24.393028499616776,
+      "prefill_ms": 13.814031218215758
+     }
+    ]
+   }
+  },
+  "links": {
+   "m5 -> air": {
+    "rtt_ms": 8.040083,
+    "mb_per_s": 22.650583279785252,
+    "mb_per_s_repeats": [
+     30.3,
+     22.7,
+     21.4
+    ],
+    "rtt_ms_repeats": [
+     8.44,
+     8.04,
+     8.01
+    ]
+   },
+   "air -> m5": {
+    "rtt_ms": 8.040083,
+    "mb_per_s": 20.580417641114728,
+    "mb_per_s_repeats": [
+     22.3,
+     20.5,
+     20.6
+    ],
+    "rtt_ms_repeats": [
+     8.44,
+     8.04,
+     8.01
+    ]
+   },
+   "m5 -> gtx": {
+    "rtt_ms": 7.982125,
+    "mb_per_s": 17.235394898201594,
+    "mb_per_s_repeats": [
+     15.8,
+     17.2,
+     17.4
+    ],
+    "rtt_ms_repeats": [
+     9.16,
+     7.98,
+     7.85
+    ]
+   },
+   "gtx -> m5": {
+    "rtt_ms": 7.982125,
+    "mb_per_s": 17.53831020412003,
+    "mb_per_s_repeats": [
+     17.5,
+     17.5,
+     18.2
+    ],
+    "rtt_ms_repeats": [
+     9.16,
+     7.98,
+     7.85
+    ]
+   },
+   "m5 -> surface": {
+    "rtt_ms": 8.827417,
+    "mb_per_s": 16.58600727847906,
+    "mb_per_s_repeats": [
+     13.7,
+     16.6,
+     17.6
+    ],
+    "rtt_ms_repeats": [
+     8.83,
+     8.72,
+     9.96
+    ]
+   },
+   "surface -> m5": {
+    "rtt_ms": 8.827417,
+    "mb_per_s": 18.31375655802772,
+    "mb_per_s_repeats": [
+     20.2,
+     17.8,
+     18.3
+    ],
+    "rtt_ms_repeats": [
+     8.83,
+     8.72,
+     9.96
+    ]
+   },
+   "air -> gtx": {
+    "rtt_ms": 6.0085,
+    "mb_per_s": 23.13247855735268,
+    "mb_per_s_repeats": [
+     23.1,
+     19.9,
+     23.4
+    ],
+    "rtt_ms_repeats": [
+     6.01,
+     6.03,
+     6.01
+    ]
+   },
+   "gtx -> air": {
+    "rtt_ms": 6.0085,
+    "mb_per_s": 24.50336743209769,
+    "mb_per_s_repeats": [
+     23.8,
+     24.5,
+     24.8
+    ],
+    "rtt_ms_repeats": [
+     6.01,
+     6.03,
+     6.01
+    ]
+   },
+   "air -> surface": {
+    "rtt_ms": 8.402542,
+    "mb_per_s": 22.052077094489864,
+    "mb_per_s_repeats": [
+     18.1,
+     23.2,
+     22.1
+    ],
+    "rtt_ms_repeats": [
+     8.19,
+     8.4,
+     9.84
+    ]
+   },
+   "surface -> air": {
+    "rtt_ms": 8.402542,
+    "mb_per_s": 23.47710099148829,
+    "mb_per_s_repeats": [
+     23.9,
+     23.0,
+     23.5
+    ],
+    "rtt_ms_repeats": [
+     8.19,
+     8.4,
+     9.84
+    ]
+   },
+   "gtx -> surface": {
+    "rtt_ms": 6.0553,
+    "mb_per_s": 14.666183897600273,
+    "mb_per_s_repeats": [
+     14.7,
+     15.8,
+     12.0
+    ],
+    "rtt_ms_repeats": [
+     7.94,
+     6.02,
+     6.06
+    ]
+   },
+   "surface -> gtx": {
+    "rtt_ms": 6.0553,
+    "mb_per_s": 14.4620687598278,
+    "mb_per_s_repeats": [
+     14.5,
+     14.4,
+     15.8
+    ],
+    "rtt_ms_repeats": [
+     7.94,
+     6.02,
+     6.06
+    ]
+   }
+  },
+  "link_probe": {
+   "file": "experiments/session13_igpu_cpu/phase_a/links_median.json",
+   "source": "session 13 part 2 phase A: median of 3 link profiles of 12 directions on 2026-12-06 23:02, 8 MiB each way, port 50078 (phase_a/links_r*.json)"
+  },
+  "shape_key": "qwen2_h3584_i18944_q28_bf16_a9c308e98a3d"
+ },
+ "rows": [
+  {
+   "rank": 1,
+   "chosen": true,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "surface",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | air 8-18 | surface 18-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 187.45287452570125,
+   "ttft_ms": 1970.2732061263612,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 53.306312271161005,
+    "surface": 48.83523250100552,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 5.334674128258792
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 79.59594349583212,
+    "tokens": 320,
+    "tokens_per_s": 4.020305381727853,
+    "ms_per_decode_step": 187.45287452570275,
+    "ttft_ms_mean": 1970.2732061263612
+   },
+   "objective": 4.020305381727853,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 187 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     5.07,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       18,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 2,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "air",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | surface 8-10 | air 10-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 187.80953228102678,
+   "ttft_ms": 1965.5280274589566,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "surface": 48.83523250100552,
+    "air": 53.306312271161005,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 5.324543370374092
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 79.65395377688444,
+    "tokens": 320,
+    "tokens_per_s": 4.017377478792069,
+    "ms_per_decode_step": 187.80953228102237,
+    "ttft_ms_mean": 1965.5280274589566
+   },
+   "objective": 4.017377478792069,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 188 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "air": [
+     5.07,
+     5.25
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: predicted no faster than the chosen layout",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       10,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 3,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "gtx",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | surface 8-10 | gtx 10-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 187.82738717423226,
+   "ttft_ms": 1977.98081574103,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "surface": 48.83523250100552,
+    "gtx": 30.622875000318572,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 5.324037218663863
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 79.79645160998933,
+    "tokens": 320,
+    "tokens_per_s": 4.010203380521506,
+    "ms_per_decode_step": 187.82738717423302,
+    "ttft_ms_mean": 1977.98081574103
+   },
+   "objective": 4.010203380521506,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 188 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: predicted no faster than the chosen layout",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       10,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 4,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "surface",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | gtx 8-18 | surface 18-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 188.75129149505034,
+   "ttft_ms": 1978.3141722380635,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "gtx": 30.622875000318572,
+    "surface": 48.83523250100552,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 5.297976994378463
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 80.08560496658951,
+    "tokens": 320,
+    "tokens_per_s": 3.9957243269061786,
+    "ms_per_decode_step": 188.75129149505116,
+    "ttft_ms_mean": 1978.3141722380635
+   },
+   "objective": 3.9957243269061786,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 189 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: predicted no faster than the chosen layout",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       18,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 5,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | air 8-17 | gtx 17-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 220.73712596301874,
+   "ttft_ms": 1227.2366893904828,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 48.04768726899056,
+    "gtx": 30.622875000318572,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 4.530275528582968
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 81.70737550586782,
+    "tokens": 320,
+    "tokens_per_s": 3.91641510963743,
+    "ms_per_decode_step": 220.73712596301786,
+    "ttft_ms_mean": 1227.2366893904828
+   },
+   "objective": 3.91641510963743,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 221 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     4.595,
+     5.25
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: predicted no faster than the chosen layout",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       17
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       17,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 6,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "air",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "PP",
+   "layout": "m5 0-8 | gtx 8-18 | air 18-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 222.03633398496584,
+   "ttft_ms": 1223.8994065474506,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "gtx": 30.622875000318572,
+    "air": 48.04768726899056,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 4.503767388213635
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 82.07212067337596,
+    "tokens": 320,
+    "tokens_per_s": 3.899009765734095,
+    "ms_per_decode_step": 222.03633398496441,
+    "ttft_ms_mean": 1223.8994065474506
+   },
+   "objective": 3.899009765734095,
+   "bytes_per_token": 21576,
+   "bottleneck": "1 request in flight, 222 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "air": [
+     4.595,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: predicted no faster than the chosen layout",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       18,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 7,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | air 8-18 | TP(gtx 23h + surface 5h) 18-28",
+   "k": 1,
+   "tau1_ms": 352.5494410000735,
+   "ttft_ms": 2434.8689288414525,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 53.306312271161005,
+    "gtx": 107.85726756217629,
+    "surface": 132.44472056278053
+   },
+   "rate": {
+    "1": 2.8364815929456872
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 135.7213354862814,
+    "tokens": 320,
+    "tokens_per_s": 2.357772260738956,
+    "ms_per_decode_step": 352.54944100008225,
+    "ttft_ms_mean": 2434.8689288414525
+   },
+   "objective": 2.357772260738956,
+   "bytes_per_token": 309256,
+   "bottleneck": "1 request in flight, 353 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     5.07,
+     5.25
+    ],
+    "gtx": [
+     5.089,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       18,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 8,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "air",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | gtx 8-18 | TP(air 23h + surface 5h) 18-28",
+   "k": 1,
+   "tau1_ms": 363.00105596919275,
+   "ttft_ms": 2290.191656284513,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "gtx": 30.622875000318572,
+    "air": 131.21789142330948,
+    "surface": 132.44472056278053
+   },
+   "rate": {
+    "1": 2.754812922871685
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 137.35943451360973,
+    "tokens": 320,
+    "tokens_per_s": 2.329654319946214,
+    "ms_per_decode_step": 363.00105596919127,
+    "ttft_ms_mean": 2290.191656284513
+   },
+   "objective": 2.329654319946214,
+   "bytes_per_token": 309256,
+   "bottleneck": "1 request in flight, 363 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "air": [
+     5.141,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       18,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 9,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "surface",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(gtx 24h + surface 4h) 8-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 378.2916689068495,
+   "ttft_ms": 2512.1902056707945,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "gtx": 124.30261107468291,
+    "surface": 134.7021390040404,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 2.64346292079258
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 144.52621795459535,
+    "tokens": 320,
+    "tokens_per_s": 2.214131141939464,
+    "ms_per_decode_step": 378.2916689068498,
+    "ttft_ms_mean": 2512.1902056707945
+   },
+   "objective": 2.214131141939464,
+   "bytes_per_token": 366792,
+   "bottleneck": "1 request in flight, 378 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.17,
+     5.25
+    ],
+    "surface": [
+     1.068,
+     2.13
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 24
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 4
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 10,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "gtx",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(surface 4h + gtx 24h) 8-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 379.7487813710487,
+   "ttft_ms": 2514.373884377242,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "surface": 134.7021390040404,
+    "gtx": 124.30261107468291,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 2.6333198394727964
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 145.00048617180607,
+    "tokens": 320,
+    "tokens_per_s": 2.206889152225621,
+    "ms_per_decode_step": 379.74878137105634,
+    "ttft_ms_mean": 2514.373884377242
+   },
+   "objective": 2.206889152225621,
+   "bytes_per_token": 366792,
+   "bottleneck": "1 request in flight, 380 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "surface": [
+     1.068,
+     2.13
+    ],
+    "gtx": [
+     5.17,
+     5.25
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 4
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 24
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 11,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "air",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 23h + surface 5h) 0-10 | air 10-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 396.87924879075797,
+   "ttft_ms": 2484.718190543552,
+   "busy_ms": {
+    "m5": 115.9958956472505,
+    "surface": 124.88333028004544,
+    "air": 53.306312271161005,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 2.5196580648821434,
+    "2": 3.418929177064214
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host surface"
+   },
+   "recommended_k": 2,
+   "workload": {
+    "k": 1,
+    "wall_s": 149.9675879723217,
+    "tokens": 320,
+    "tokens_per_s": 2.1337944040218866,
+    "ms_per_decode_step": 396.8792487907528,
+    "ttft_ms_mean": 2484.718190543552
+   },
+   "objective": 2.1337944040218866,
+   "bytes_per_token": 316448,
+   "bottleneck": "1 request in flight, 397 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.14,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ],
+    "air": [
+     5.07,
+     5.25
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       10,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 12,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "gtx",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 23h + surface 5h) 0-10 | gtx 10-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 398.1869887330088,
+   "ttft_ms": 2493.296426318928,
+   "busy_ms": {
+    "m5": 115.9958956472505,
+    "surface": 124.88333028004544,
+    "gtx": 30.622875000318572,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 2.511382913796104
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 150.46604020800794,
+    "tokens": 320,
+    "tokens_per_s": 2.1267257353062803,
+    "ms_per_decode_step": 398.18698873300883,
+    "ttft_ms_mean": 2493.296426318928
+   },
+   "objective": 2.1267257353062803,
+   "bytes_per_token": 316448,
+   "bottleneck": "1 request in flight, 398 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.14,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       10,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 13,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "surface",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(air 23h + surface 5h) 8-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 406.2410463926564,
+   "ttft_ms": 2667.884563807885,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 145.39142334520488,
+    "surface": 145.15629407530474,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 2.4615927141774834
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 154.87521353721382,
+    "tokens": 320,
+    "tokens_per_s": 2.0661795563762664,
+    "ms_per_decode_step": 406.2410463926443,
+    "ttft_ms_mean": 2667.884563807885
+   },
+   "objective": 2.0661795563762664,
+   "bytes_per_token": 366792,
+   "bottleneck": "1 request in flight, 406 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     5.032,
+     5.25
+    ],
+    "surface": [
+     1.259,
+     2.13
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 14,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "air",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(surface 5h + air 23h) 8-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 406.4556760366059,
+   "ttft_ms": 2678.6545367554795,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "surface": 145.15629407530474,
+    "air": 145.39142334520488,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 2.4602928657587224
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 155.06000379961947,
+    "tokens": 320,
+    "tokens_per_s": 2.0637172201641936,
+    "ms_per_decode_step": 406.45567603659936,
+    "ttft_ms_mean": 2678.6545367554795
+   },
+   "objective": 2.0637172201641936,
+   "bytes_per_token": 366792,
+   "bottleneck": "1 request in flight, 406 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "surface": [
+     1.259,
+     2.13
+    ],
+    "air": [
+     5.032,
+     5.25
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 15,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "air",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | surface 8-10 | TP(air 14h + gtx 14h) 10-28",
+   "k": 1,
+   "tau1_ms": 494.073094121014,
+   "ttft_ms": 2821.9484717368728,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "surface": 48.83523250100552,
+    "air": 193.35163958684532,
+    "gtx": 170.05541482607512
+   },
+   "rate": {
+    "1": 2.0239920204095725
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 183.71001927249736,
+    "tokens": 320,
+    "tokens_per_s": 1.741875599748011,
+    "ms_per_decode_step": 494.073094121009,
+    "ttft_ms_mean": 2821.9484717368728
+   },
+   "objective": 1.741875599748011,
+   "bytes_per_token": 539400,
+   "bottleneck": "1 request in flight, 494 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "air": [
+     5.091,
+     5.25
+    ],
+    "gtx": [
+     5.038,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       10,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 16,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "air",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(gtx 15h + air 13h) 8-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 544.5772999721845,
+   "ttft_ms": 2145.136102884309,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "gtx": 178.1408722966236,
+    "air": 194.0995238506158,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 1.8362866025651037
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 191.8708828231261,
+    "tokens": 320,
+    "tokens_per_s": 1.6677882297283648,
+    "ms_per_decode_step": 544.577299972164,
+    "ttft_ms_mean": 2145.136102884309
+   },
+   "objective": 1.6677882297283648,
+   "bytes_per_token": 568168,
+   "bottleneck": "1 request in flight, 545 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.105,
+     5.25
+    ],
+    "air": [
+     4.483,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 15
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 17,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(air 13h + gtx 15h) 8-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 545.829105765336,
+   "ttft_ms": 2137.087078306826,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 194.0995238506158,
+    "gtx": 178.1408722966236,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 1.8320752584233244
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 192.16915154286093,
+    "tokens": 320,
+    "tokens_per_s": 1.6651996297575784,
+    "ms_per_decode_step": 545.8291057653263,
+    "ttft_ms_mean": 2137.087078306826
+   },
+   "objective": 1.6651996297575784,
+   "bytes_per_token": 568168,
+   "bottleneck": "1 request in flight, 546 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     4.483,
+     5.25
+    ],
+    "gtx": [
+     5.105,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 15
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 18,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 15h + air 13h) 0-17 | gtx 17-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 571.7408239986828,
+   "ttft_ms": 2239.512793704077,
+   "busy_ms": {
+    "m5": 173.7473406271775,
+    "air": 177.77456858586882,
+    "gtx": 30.622875000318572,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 1.749044248766647
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 201.30255534633181,
+    "tokens": 320,
+    "tokens_per_s": 1.5896469841103342,
+    "ms_per_decode_step": 571.7408239986634,
+    "ttft_ms_mean": 2239.512793704077
+   },
+   "objective": 1.5896469841103342,
+   "bytes_per_token": 517824,
+   "bottleneck": "1 request in flight, 572 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.227,
+     5.25
+    ],
+    "air": [
+     4.546,
+     5.25
+    ],
+    "gtx": [
+     5.017,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       17
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 15
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       17,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 19,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "surface",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 14h + air 14h) 0-18 | surface 18-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 560.3636965362911,
+   "ttft_ms": 3044.6748507558486,
+   "busy_ms": {
+    "m5": 181.02389524508098,
+    "air": 191.34548705848928,
+    "surface": 48.83523250100552,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 1.7845552918241852,
+    "2": 2.1733717967692763
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host m5"
+   },
+   "recommended_k": 2,
+   "workload": {
+    "k": 1,
+    "wall_s": 206.64380558802142,
+    "tokens": 320,
+    "tokens_per_s": 1.5485583953964384,
+    "ms_per_decode_step": 560.3636965362689,
+    "ttft_ms_mean": 3044.6748507558486
+   },
+   "objective": 1.5485583953964384,
+   "bytes_per_token": 546592,
+   "bottleneck": "1 request in flight, 560 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.09,
+     5.25
+    ],
+    "air": [
+     5.09,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       18,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  },
+  {
+   "rank": 20,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "air",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 13h + gtx 15h) 0-17 | air 17-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 587.2153266145473,
+   "ttft_ms": 2373.4946371683423,
+   "busy_ms": {
+    "m5": 168.67037172403974,
+    "gtx": 163.46424903732952,
+    "air": 53.306312271161005,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 1.7029528261213247
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 207.5579769327412,
+    "tokens": 320,
+    "tokens_per_s": 1.541737902483485,
+    "ms_per_decode_step": 587.2153266145289,
+    "ttft_ms_mean": 2373.4946371683423
+   },
+   "objective": 1.541737902483485,
+   "bytes_per_token": 517824,
+   "bottleneck": "1 request in flight, 587 ms per token each",
+   "memory_gb": {
+    "m5": [
+     4.546,
+     5.25
+    ],
+    "gtx": [
+     5.175,
+     5.25
+    ],
+    "air": [
+     5.07,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       17
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 15
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       17,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 21,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "surface",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 14h + gtx 14h) 0-18 | surface 18-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 575.9616653959703,
+   "ttft_ms": 3181.44663999594,
+   "busy_ms": {
+    "m5": 181.02389524508098,
+    "gtx": 170.8782957935192,
+    "surface": 48.83523250100552,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 1.736226662433351
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 212.96806764730786,
+    "tokens": 320,
+    "tokens_per_s": 1.502572679252298,
+    "ms_per_decode_step": 575.9616653959628,
+    "ttft_ms_mean": 3181.44663999594
+   },
+   "objective": 1.502572679252298,
+   "bytes_per_token": 546592,
+   "bottleneck": "1 request in flight, 576 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.09,
+     5.25
+    ],
+    "gtx": [
+     5.038,
+     5.25
+    ],
+    "surface": [
+     1.274,
+     2.13
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       18,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 22,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "m5 0-8 | TP(air 13h + gtx 13h + surface 2h) 8-28",
+   "k": 1,
+   "tau1_ms": 583.378157180038,
+   "ttft_ms": 3987.430457555247,
+   "busy_ms": {
+    "m5": 33.945116214454174,
+    "air": 209.89472506471222,
+    "gtx": 186.14796726705097,
+    "surface": 194.21277626789742
+   },
+   "rate": {
+    "1": 1.7141539971840036
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 224.12558560173107,
+    "tokens": 320,
+    "tokens_per_s": 1.4277709487779624,
+    "ms_per_decode_step": 583.3781571800109,
+    "ttft_ms_mean": 3987.430457555247
+   },
+   "objective": 1.4277709487779624,
+   "bytes_per_token": 1747656,
+   "bottleneck": "1 request in flight, 583 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.237,
+     5.25
+    ],
+    "surface": [
+     1.013,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       8
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       8,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 2
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 23,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "surface",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 13h + air 12h + surface 3h) 0-20 | gtx 20-28",
+   "k": 1,
+   "tau1_ms": 602.9488852389791,
+   "ttft_ms": 4403.148114749234,
+   "busy_ms": {
+    "m5": 197.67005811787723,
+    "air": 204.53949964190878,
+    "surface": 210.94139552059667,
+    "gtx": 30.978925000198387
+   },
+   "rate": {
+    "1": 1.6585153807916064
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 234.74583480107933,
+    "tokens": 320,
+    "tokens_per_s": 1.3631764766823828,
+    "ms_per_decode_step": 602.9488852389571,
+    "ttft_ms_mean": 4403.148114749234
+   },
+   "objective": 1.3631764766823828,
+   "bytes_per_token": 1776424,
+   "bottleneck": "1 request in flight, 603 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "air": [
+     4.88,
+     5.25
+    ],
+    "surface": [
+     1.422,
+     2.13
+    ],
+    "gtx": [
+     5.159,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 12
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 3
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 24,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "surface",
+    "air"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 13h + gtx 13h + surface 2h) 0-20 | air 20-28",
+   "k": 1,
+   "tau1_ms": 618.7784822951621,
+   "ttft_ms": 4121.004165347356,
+   "busy_ms": {
+    "m5": 197.67005811787723,
+    "gtx": 187.18836966306213,
+    "surface": 193.50912873523365,
+    "air": 54.88793725089636
+   },
+   "rate": {
+    "1": 1.6160872244471363
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 236.5335968480198,
+    "tokens": 320,
+    "tokens_per_s": 1.3528733518799443,
+    "ms_per_decode_step": 618.778482295142,
+    "ttft_ms_mean": 4121.004165347356
+   },
+   "objective": 1.3528733518799443,
+   "bytes_per_token": 1776424,
+   "bottleneck": "1 request in flight, 619 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.211,
+     5.25
+    ],
+    "gtx": [
+     5.236,
+     5.25
+    ],
+    "surface": [
+     1.012,
+     2.13
+    ],
+    "air": [
+     5.212,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       20
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 13
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 2
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       20,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 25,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "surface",
+    "air",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 23h + surface 5h) 0-10 | TP(air 14h + gtx 14h) 10-28",
+   "k": 1,
+   "tau1_ms": 703.2076070407456,
+   "ttft_ms": 3337.264082314759,
+   "busy_ms": {
+    "m5": 115.9958956472505,
+    "surface": 124.88333028004544,
+    "air": 193.35163958684532,
+    "gtx": 170.05541482607512
+   },
+   "rate": {
+    "1": 1.4220551512635407,
+    "2": 2.533800996047576
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host gtx"
+   },
+   "recommended_k": 2,
+   "workload": {
+    "k": 1,
+    "wall_s": 254.00105548104716,
+    "tokens": 320,
+    "tokens_per_s": 1.2598372845103294,
+    "ms_per_decode_step": 703.2076070407276,
+    "ttft_ms_mean": 3337.264082314759
+   },
+   "objective": 1.2598372845103294,
+   "bytes_per_token": 834272,
+   "bottleneck": "1 request in flight, 703 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.14,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ],
+    "air": [
+     5.091,
+     5.25
+    ],
+    "gtx": [
+     5.038,
+     5.25
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       10,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 26,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 14h + air 14h) 0-18 | TP(gtx 23h + surface 5h) 18-28",
+   "k": 1,
+   "tau1_ms": 725.4602630106633,
+   "ttft_ms": 3509.2705734709352,
+   "busy_ms": {
+    "m5": 181.02389524508098,
+    "air": 191.34548705848928,
+    "gtx": 107.85726756217629,
+    "surface": 132.44472056278053
+   },
+   "rate": {
+    "1": 1.3784352513671743,
+    "2": 2.1733717967692763
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host m5"
+   },
+   "recommended_k": 2,
+   "workload": {
+    "k": 1,
+    "wall_s": 262.76919757846605,
+    "tokens": 320,
+    "tokens_per_s": 1.217798748669711,
+    "ms_per_decode_step": 725.4602630106335,
+    "ttft_ms_mean": 3509.2705734709352
+   },
+   "objective": 1.217798748669711,
+   "bytes_per_token": 834272,
+   "bottleneck": "1 request in flight, 725 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.09,
+     5.25
+    ],
+    "air": [
+     5.09,
+     5.25
+    ],
+    "gtx": [
+     5.089,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       18,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 27,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "gtx",
+    "air",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 14h + gtx 14h) 0-18 | TP(air 23h + surface 5h) 18-28",
+   "k": 1,
+   "tau1_ms": 750.2114298701126,
+   "ttft_ms": 3493.324124042377,
+   "busy_ms": {
+    "m5": 181.02389524508098,
+    "gtx": 170.8782957935192,
+    "air": 131.21789142330948,
+    "surface": 132.44472056278053
+   },
+   "rate": {
+    "1": 1.3329575639405205,
+    "2": 2.219370662871554
+   },
+   "limit": {
+    "1": "requests",
+    "2": "host m5"
+   },
+   "recommended_k": 2,
+   "workload": {
+    "k": 1,
+    "wall_s": 270.2418971943199,
+    "tokens": 320,
+    "tokens_per_s": 1.1841243098212157,
+    "ms_per_decode_step": 750.2114298700769,
+    "ttft_ms_mean": 3493.324124042377
+   },
+   "objective": 1.1841243098212157,
+   "bytes_per_token": 834272,
+   "bottleneck": "1 request in flight, 750 ms per token each",
+   "memory_gb": {
+    "m5": [
+     5.09,
+     5.25
+    ],
+    "gtx": [
+     5.038,
+     5.25
+    ],
+    "air": [
+     5.141,
+     5.25
+    ],
+    "surface": [
+     1.284,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 14
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 14
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       18,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 23
+       },
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070,
+        "weight": 5
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 28,
+   "chosen": false,
+   "feasible": true,
+   "hosts": [
+    "m5",
+    "air",
+    "gtx",
+    "surface"
+   ],
+   "n_hosts": 4,
+   "form": "hybrid",
+   "layout": "TP(m5 9h + air 9h + gtx 10h) 0-27 | surface 27-28",
+   "k": 1,
+   "tau1_ms": 790.6932021384002,
+   "ttft_ms": 4276.091818460602,
+   "busy_ms": {
+    "m5": 249.24297770282794,
+    "air": 259.2199350077363,
+    "gtx": 242.37901570644047,
+    "surface": 88.6907029998838
+   },
+   "rate": {
+    "1": 1.2647130357204759
+   },
+   "limit": {
+    "1": "requests"
+   },
+   "recommended_k": 1,
+   "workload": {
+    "k": 1,
+    "wall_s": 291.36120946382863,
+    "tokens": 320,
+    "tokens_per_s": 1.09829307953819,
+    "ms_per_decode_step": 790.6932021383885,
+    "ttft_ms_mean": 4276.091818460602
+   },
+   "objective": 1.09829307953819,
+   "bytes_per_token": 2380552,
+   "bottleneck": "1 request in flight, 791 ms per token each",
+   "memory_gb": {
+    "m5": [
+     4.833,
+     5.25
+    ],
+    "air": [
+     4.759,
+     5.25
+    ],
+    "gtx": [
+     5.244,
+     5.25
+    ],
+    "surface": [
+     1.89,
+     2.13
+    ]
+   },
+   "margin": 0.0,
+   "note": "not chosen: a pipeline fits on these hosts, so no TP group is needed",
+   "reason": "fits",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       27
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070,
+        "weight": 9
+       },
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070,
+        "weight": 9
+       },
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070,
+        "weight": 10
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       27,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ],
+      "lm_head": true
+     }
+    ],
+    "allow_mixed_devices": true
+   }
+  },
+  {
+   "rank": 29,
+   "chosen": false,
+   "feasible": false,
+   "hosts": [
+    "m5",
+    "air",
+    "surface",
+    "gtx"
+   ],
+   "n_hosts": 4,
+   "form": "interleaved",
+   "layout": "m5 0-4 | air 4-9 | surface 9-10 | gtx 10-14 | m5 14-18 | air 18-23 | surface 23-24 | gtx 24-28",
+   "k": 1,
+   "tau1_ms": null,
+   "ttft_ms": null,
+   "busy_ms": {},
+   "rate": {},
+   "limit": {},
+   "recommended_k": null,
+   "workload": null,
+   "objective": null,
+   "bytes_per_token": null,
+   "bottleneck": "",
+   "memory_gb": {},
+   "margin": 0.0,
+   "note": "not feasible: the memory check rejects it: over budget: host air: its 2 rank processes (s1/0, s5/0) plan 5.395 GB together (4.975 GB of ranks plus 0.419 GB for the processes) > host budget 5.250 GB; host gtx: its 2 rank processes (s3/0, s7/0) plan 5.432 GB together (5.117 GB of ranks plus 0.315 GB for the processes) > host budget 5.250 GB; host m5: its 2 rank processes (s0/0, s4/0) plan 5.535 GB together (5.116 GB of ranks plus 0.419 GB for the processes) > host budget 5.250 GB",
+   "reason": "the memory check rejects it: over budget: host air: its 2 rank processes (s1/0, s5/0) plan 5.395 GB together (4.975 GB of ranks plus 0.419 GB for the processes) > host budget 5.250 GB; host gtx: its 2 rank processes (s3/0, s7/0) plan 5.432 GB together (5.117 GB of ranks plus 0.315 GB for the processes) > host budget 5.250 GB; host m5: its 2 rank processes (s0/0, s4/0) plan 5.535 GB together (5.116 GB of ranks plus 0.419 GB for the processes) > host budget 5.250 GB",
+   "placement": {
+    "model": "qwen2.5-7b-bf16",
+    "coordinator": {
+     "host": "m5"
+    },
+    "reduce_dtype": "float32",
+    "max_seq_len": 4096,
+    "prefill_max": 256,
+    "granule": 128,
+    "host_budget_gb": {
+     "air": 5.25,
+     "gtx": 5.25,
+     "m5": 5.25,
+     "surface": 2.13
+    },
+    "stages": [
+     {
+      "name": "s0",
+      "layers": [
+       0,
+       4
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50070
+       }
+      ],
+      "embed": true
+     },
+     {
+      "name": "s1",
+      "layers": [
+       4,
+       9
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s2",
+      "layers": [
+       9,
+       10
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s3",
+      "layers": [
+       10,
+       14
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50070
+       }
+      ]
+     },
+     {
+      "name": "s4",
+      "layers": [
+       14,
+       18
+      ],
+      "ranks": [
+       {
+        "host": "m5",
+        "device": "mps",
+        "port": 50071
+       }
+      ]
+     },
+     {
+      "name": "s5",
+      "layers": [
+       18,
+       23
+      ],
+      "ranks": [
+       {
+        "host": "air",
+        "device": "mps",
+        "port": 50071
+       }
+      ]
+     },
+     {
+      "name": "s6",
+      "layers": [
+       23,
+       24
+      ],
+      "ranks": [
+       {
+        "host": "surface",
+        "device": "cpu",
+        "port": 50071
+       }
+      ]
+     },
+     {
+      "name": "s7",
+      "layers": [
+       24,
+       28
+      ],
+      "ranks": [
+       {
+        "host": "gtx",
+        "device": "cuda",
+        "port": 50071
+       }
+      ],
+      "lm_head": true
+     }
+    ]
+   }
+  }
+ ]
+}
