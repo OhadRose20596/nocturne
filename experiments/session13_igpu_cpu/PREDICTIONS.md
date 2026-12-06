@@ -94,3 +94,91 @@ Numbers: `experiments/RESULTS.md`, the section of 2026-12-06.
 | C8 | held for bfloat16: 8 of 8, the long prompt leaves at token 110. float32 was not run on the Surface |
 | C9 | missed. The three repeats of M3 differ by 2.2 percent (9.22, 9.42, 9.33 tokens per second). The validity mark lists nothing as unknown |
 | B11, C10 | held. The planner gives the Surface no layer of 7B. The best layout that uses it is 22 to 28 percent slower than the layout chosen without it. The first exit condition of step 6 holds |
+
+## D. Part 2, the Surface inside placements (written 2026-12-06 23:20, after phase A and before any phase B run)
+
+Work prompt: `02_PLACEMENTS.md`. nd of the prompt is the peer `surface`. The registration files are `phase_b/REGISTER.md` and `phase_b/configs.json` (commit `0450b28`). No phase B run exists at this point. The cache fill runs (`fill/`) are not result rows.
+
+### D0. Inputs, fixed now
+
+| input | value | from |
+|---|---|---|
+| compute profile, 7B bf16, decode ms per layer | m5 4.16, air 5.26, gtx 2.95, surface 24.4 in bfloat16 and 59.5 in float32 | median of three profiles of this evening (`phase_a/profiles_qwen2.5-7b-bf16_median.json`) |
+| links | round trip 6.0 to 8.8 ms, 14.5 to 24.5 MB/s, twelve directions | median of three probes of 8 MiB (`phase_a/links_median.json`) |
+| constants | alpha 0.804, hop 0.603 round trips plus 0.214 ms | `nocturne/placement/fit.json`, the fit of session 12. Not fitted again |
+| factor for the strong hosts | m5 1.293, air 1.241, gtx 1.076 | session 12 phase A (`phase_a_scale.py` there), pipelines of three stages with one request in flight |
+| the Surface in a run | 44.1 ms per layer, 35.3 ms per step, 10.8 ms per prompt token and layer in prefill | the A5 runs of this evening (`phase_a/a5_fit.json`) |
+
+The gated prediction uses the last two rows (`profiles_*_gated.json`). The prediction with the profiles as measured is written next to it and is not gated.
+
+What the A5 runs showed, and why the Surface has its own terms:
+
+- Compute per decode step of the Surface rank: 67.4 ms with 1 layer of 7B and 155.7 ms with 3. That is 44.1 ms per layer and 23.3 ms per step. The profile says 24.4 ms per layer and 0.05 ms per step. On 1.5B: 13.0 ms per layer and 11.3 ms per step, against 5.8 and 0.2.
+- The step outside all compute spans is 17 to 70 ms for two Wi-Fi hops. The hop model gives 12 to 13 ms. The median excess, 12.1 ms, is added to the fixed time of the Surface rank.
+- Prefill on the Surface matches the profile: 10.2 to 12.5 ms per prompt token and layer against 13.8. So only the decode terms get a factor.
+- The head on the Surface was not in an A5 run. The gated profile multiplies it by the layer factor (64 ms becomes 116 ms). That is an assumption.
+- The M5 computed 1.09 to 1.19 times its profile in the same runs. The factor of session 12 (1.293) is kept for it, because phase B layouts look like the three stage pipelines it was fitted on.
+- float32 on the Surface has no A5 run. Its gated profile uses the same layer factor and step time, and the prefill of its profile.
+
+### D1. Deviations from the work prompt, decided before round 1
+
+1. **Budgets of D1.** 3 GB on each strong host does not hold the model with the Surface: nothing fits below 5.0 GB each. At 5.0 GB only hybrids with a TP group fit. The rule used: the smallest equal budget, in steps of 0.25 GB, at which the planner's choice is a pipeline over four hosts. That is 5.25 GB each. Three hosts do not hold the model there (the smallest group is 4).
+2. **The Surface holds 3 layers of 7B at most** (1.75 GB of its 2.13 GB), or 1 layer and the head. So the sweep goes in steps of 1 layer, from 0 to 3.
+3. **D1 variants.** "2 layers more and 2 fewer" does not fit. The variants are the best pipelines with 1 and with 3 layers on the Surface. At K = 3 only the choice fits.
+4. **Q5, the other dtype.** float32 doubles the bytes, so only 1 layer fits. The pair is `D2_s1_k1` (bfloat16) against `Q5_f32_k1` (the same layout in float32), under the D2 budgets.
+5. **Q5, residency.** A safetensors model in bf16 has no residency mode. A pair on a GGUF model is run only if time allows: the M5, 4 layers of 1.5B Q4_K_M on the Surface chunked and dense, the M5 again, short workload.
+6. **D4.** The slice cache of the Surface is emptied before each cold run. The warm repeats are the three runs of `D1_c_k1`.
+7. **D5 and the 32B profiles.** The dense profile of the 32B shape on the Surface ran 19 minutes without ending and was stopped. The 32B profiles are taken at the end of the session, and the table of D5 then.
+8. **Windows power plan of the Surface: Balanced**, not a performance plan. Recorded, not changed.
+9. **VPN.** GlobalProtect was connected on the M5 during A2 and the 7B compute profiles. Ohad disconnected it at 22:41. The link profile, A5 and every run are with it off.
+
+### D2. The planner's tables (gated inputs)
+
+Budgets in GB. D1 and D3: m5 5.25, gtx 5.25, air 5.25, surface 2.13. D2: m5 7.0, gtx 6.5, air 6.0, surface 2.13.
+
+| config | layout | K | layers on the Surface | predicted tok/s, gated | with the profiles as measured | tau1 ms | U_h ms per token | R(K) | expected bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| `D1_c_k1` (choice) | m5 0-8 / air 8-18 / surface 18-20 / gtx 20-28 | 1 | 2 | 2.96 | 4.02 | 287 | m5 44, air 66, surface 124, gtx 33 | 3.48 | the requests: 287 ms per token |
+| `D1_n1_k1` | m5 0-8 / air 8-17 / gtx 17-27 / surface 27-28 and the head | 1 | 1 | 2.62 | 3.92 | 352 | m5 44, air 60, gtx 33, surface 196 | 2.84 | the requests |
+| `D1_n3_k1` | m5 0-8 / air 8-17 / surface 17-20 / gtx 20-28 | 1 | 3 | 2.52 | 3.39 | 325 | m5 44, air 60, surface 168, gtx 33 | 3.08 | the requests |
+| `D1_c_k3` (choice) | m5 0-7 / gtx 7-17 / air 17-27 / surface 27-28 and the head | 3 | 1 | 4.56 | 8.33 | 354 | m5 39, gtx 33, air 66, surface 196 | 5.11 | the Surface: 196 ms per token |
+| `D2_c_k3` (choice) | m5 0-10 / air 10-18 / gtx 18-28 | 3 | 0 | 16.36 | 19.50 | 162 | m5 55, air 53, gtx 40 | 18.30 | the M5: 55 ms per token |
+| `D2_p3_k3` (P3 of session 11) | m5 0-10 / gtx 10-22 / air 22-28 | 3 | 0 | 16.18 | 19.21 | 164 | m5 55, gtx 39, air 55 | 18.16 | the Air: 55 ms per token |
+| `D2_four_k3` | m5 0-11 / air 11-17 / surface 17-18 / gtx 18-28 | 3 | 1 | 9.35 | 11.83 | 240 | m5 60, air 40, surface 79, gtx 40 | 12.52 | the requests: 240 ms per token |
+| `D2_s0_k1` (the choice at K = 1) | m5 0-11 / gtx 11-24 / air 24-28 | 1 | 0 | 6.00 | 7.08 | 159 | m5 60, gtx 42, air 42 | 6.28 | the requests |
+| `D2_s1_k1` | m5 0-11 / surface 11-12 / gtx 12-25 / air 25-28 | 1 | 1 | 3.76 | 5.18 | 237 | m5 60, surface 79, gtx 42, air 35 | 4.22 | the requests |
+| `D2_s2_k1` | m5 0-11 / surface 11-13 / gtx 13-26 / air 26-28 | 1 | 2 | 3.08 | 4.18 | 275 | m5 60, surface 124, gtx 42, air 29 | 3.64 | the requests |
+| `D2_s3_k1` | m5 0-11 / surface 11-14 / gtx 14-27 / air 27-28 | 1 | 3 | 2.61 | 3.51 | 312 | m5 60, surface 168, gtx 42, air 22 | 3.20 | the requests |
+| `Q5_f32_k1` | the layout of `D2_s1_k1`, the Surface in float32 | 1 | 1 | 3.18 | 4.82 | 300 | m5 60, surface 143, gtx 42, air 35 | 3.33 | the requests |
+| `D3_c_k1` | surface 0-1 and the embedding / m5 1-11 / air 11-20 / gtx 20-28 | 1 | 1 | 3.63 | 5.02 | 246 | surface 80, m5 54, air 60, gtx 33 | 4.06 | the requests |
+
+Predicted layers on the Surface: 2 in D1 at K = 1, 1 in D1 at K = 3, 0 in D2 (the rule leaves it out), 1 in D3.
+The best pipeline with a given number of layers on the Surface is found by `p2_register.py`: every order with the requester first, every split, the predicted workload rate, then the engine planner's memory check.
+
+### D3. Gates
+
+The change rule is the one of session 12: two configs differ clearly when the ranges of their three repeats (lowest to highest) do not overlap.
+
+- **G1.** The planner's number of layers on the Surface is within 2 of the measured optimum of the sweep, or the planner's config is not clearly slower than the best of the sweep. Checked twice: in D1 at K = 1 (the planner says 2; the sweep is 1, 2, 3) and in D2 at K = 1 (the planner says 0; the sweep is 0 to 3). The sweep is only 4 values wide, so the first half of G1 holds almost by construction. I therefore also report the stricter reading: the planner's config is the measured best, or not clearly slower than it.
+- **G2.** The median absolute error of the gated predicted workload rate over all phase B configs with a prediction is under 25 percent. Reported also for the configs with and without the Surface, and with the profiles as measured.
+- **G3.** In D2 at K = 3 the planner's choice without the Surface (`D2_c_k3`) is measured at least as fast as the four host pipeline (`D2_four_k3`), within the change rule.
+
+A run with a throttle flag or on battery is kept, marked, and left out of the gates. If a gate fails, the report names the term. Nothing is fitted on a phase B run.
+
+### D4. What I expect, written before the runs
+
+1. Every config gives the same tokens as the single machine run `S1_p2_r1` within the criterion (seven of eight evaluation prompts identical).
+2. D1 works: the model runs on four hosts where three cannot hold it, at about 3 tokens per second with one request in flight.
+3. The Surface is the largest compute term in every config that has it, and at K = 3 it is the bottleneck of `D1_c_k3`.
+4. At K = 3 the gated prediction is too low for the configs with the Surface. A busy host computes closer to its profile (finding B-1 of session 12), and the factor of 1.81 comes from runs where the Surface waited about 200 ms between steps. I expect the measured rate of `D1_c_k3` and `D2_four_k3` between the gated and the raw prediction.
+5. At K = 1 the gated prediction is within 20 percent for the middle stage configs. `D1_n1_k1` and `D1_c_k3` have the head on the Surface, which no calibration run had, so their error may be larger in either direction.
+6. G3 holds clearly: about 16 to 18 tokens per second without the Surface against 9 to 12 with it.
+7. In the D2 sweep the best is 0 layers, and each layer on the Surface costs about 15 to 25 percent of the rate.
+8. In D1 the order of 1, 2 and 3 layers is not safe to call: the predictions are 2.62, 2.96 and 2.52, and the head term is an assumption.
+9. D3 works. The coordinator shares the 4 cores of the Surface with its rank, so I expect it 10 to 30 percent under the prediction of 3.63.
+10. D4: shipping 0.93 GB to the Surface takes 50 to 70 s at the measured 16.6 MB/s. The rate of a cold run is inside the range of the warm runs.
+11. `Q5_f32_k1` is slower than `D2_s1_k1`, by 10 to 20 percent. Its decode step is longer and its prefill is shorter.
+12. Residency, if run: dense is at least 5 times faster than chunked for the whole workload.
+13. D5 is skipped: with default budgets the M5 and gtx hold 32B (session 12, C4), the rule allows only groups of two hosts with the requester, and the Surface cannot hold what the M5 leaves.
+14. D6, if run: the mixed group runs, the tokens meet the criterion, and the rate is under 1 token per second.
+15. No run is throttled. The CPU of the Surface stays near its nominal frequency.
