@@ -43,7 +43,9 @@ nocturne/     Python package (O5): requester/ (stub)
   dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
                          regview (pure: the registry badges of the Workers and New run pages)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
-                         timeline (phases, device states), probe, runconfig, card (run card), report (across runs), palette
+                         timeline (phases, device states, critical compute, bytes at both ends), probe, runconfig, card (run card), report (across runs),
+                         palette (every color of every page and chart) and palette_check, lanes.js (two lanes per device: timeline.html, the dashboard run page,
+                         the explorer export), explorer, tpcost (the parts of one all-reduce), arfloor (the all-reduce floor with no model)
                          Planner (docs/PLANNER.md): profile (compute benchmark, cached; --share), linkprofile, autoplan (plan --auto, hybrid_run --auto),
                          regplan (profiles and links of a plan from the registry by default, the checks at request time, run observations back)
                          Hosts with no discrete GPU (docs/BACKENDS_TORCH.md): devices (sync, memory, dtype and residency per device kind), hostprobe (RAM, power, frequency)

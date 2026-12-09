@@ -583,3 +583,51 @@ One round is `count` exchanges. In an exchange each side sends one frame of `hid
 Ports: 50077 for our transport, 50078 for the gloo rendezvous. On loopback both bind 127.0.0.1. The peers of the gloo half open further ports that torch picks itself. Security is deferred by ADR-009.
 
 Limits. Loopback has no wire, so the number is the cost of the system calls, the copies and the wake-ups of two processes. Between hosts the link adds its round trip. The gloo half adds the tensors on the CPU, so it also holds one add of `hidden` values that our half does not.
+
+## 23. The timeline: two lanes per device (session 14)
+
+Chen asked to see compute and communication apart, so that overlap can be seen and not only counted. Three views draw the same picture with the same code (`nocturne/engines/torch_tp/lanes.js`) from the same data (`timeline.lanes_data`):
+
+| view | where | what it covers |
+|---|---|---|
+| `timeline.html` | the run folder, written by a run with `--timeline` | the request of the picked window when it has at most 12,000 spans, else the window of steps (`--steps`, 3 by default) |
+| the run page of the dashboard | section "Timeline" | the whole inference window when the run has at most 150,000 spans, else one request, chosen on the page |
+| the explorer export | `python -m nocturne.engines.torch_tp.explorer RUN_DIR [RUN_DIR ...] --out FILE.html [--req N]` | one page with no network for one or more runs; the whole window up to 400,000 spans per run, else one request |
+
+**The two lanes.** Every device has a compute lane above a communication lane. A device with several ranks (a loopback run, a TP group on one GPU) has one row per rank in each lane. Idle is empty space. So a compute block above a communication block is overlap, and a column with nothing in either lane is a device that waits for nobody and does nothing.
+
+**What a block is.**
+
+| block | lane | from | to |
+|---|---|---|---|
+| compute | compute | the start of a `compute` span | its end (the device sync of section 21 is part of it) |
+| copy | communication, an outlined box | the start of a `host_copy` span | its end |
+| send | communication, upper half | the start of the send call | its return |
+| wait | communication, lower half, hatched | the start of the wait span | the start of the read (`r0`, section 21) |
+| receive | communication, lower half, solid | the start of the read | the end of the wait span |
+| in flight | a thin line between the rows of the sender and the receiver | the end of the send call | the start of the read |
+
+A send block is narrow. The send call hands the bytes to the kernel and returns; it does not wait for the peer. The receive side is wider, because it holds the wait. The line "in flight" carries its duration. Time a frame spends in the buffer of a receiver that is still computing counts as in flight: the receiver had not started to read.
+
+**The wait is split in two** where the split of its device can be read (section 10): "peer has not started to send" up to the start of the peer's send call, "data in flight" after it. On a device whose split cannot be read at the clock bound of the run, the wait is one block with the label of section 10. The legend lists only the kinds the view holds.
+
+**A run from before session 14** has no read start in its files. Its wait and its read are one block, a frame is in flight until that block ends, and the page says so.
+
+**The bytes of both ends.** The tooltip of a send block, of its receive block and of the line between them shows the frame number on its socket, the bytes the sender recorded and the bytes the receiver recorded (section 19). They are the same frame by the order of the frames on one socket.
+
+**One lane per device.** A button switches to the view of before: one lane per device, every instant in one of the five states of section 10, idle drawn as a block. It is the picture of the run card and of the explorer prototype of 2026-12-03, kept so that old screenshots can be matched. The rows per rank of the old `timeline.html` are gone; a rank is now a row inside the lanes of its device.
+
+**Too many frames.** A view that holds more than 400 frames in flight draws no line and says how many there are. A block narrower than a pixel is drawn as a column whose strength is the share of the pixel it covers, so a zoomed out lane is paler where the device was busy for less of the time. Nothing is widened to be seen.
+
+**The table under the timeline (C4).** `timeline.table_page`: per device the seconds of the five states with their shares (section 18) and the seconds it held the critical path (section 17); a row for the sum over the devices with the critical compute beside it; per directed link the frames checked, the frames that differ and the bytes at both ends (section 19). The table is always the whole run, also when the picture shows one request. The run card has the same numbers in its own tables.
+
+### 23.1 Colors
+
+Every color of every page and chart is defined in `nocturne/engines/torch_tp/palette.py`. A test reads every `.py`, `.html`, `.js` and `.css` under `nocturne/` and `scripts/` and fails on a hex or `rgb()` color anywhere else. Two files are exempt: the live bench pages of sessions 5 and 6 (`nocturne/bench/live/page.html`, `hybrid_page.html`), which are not charts of a recorded run.
+
+- **States** keep their colors (section 12). A lane uses them: compute blue, send, receive and copy in the transfer orange, the waits hatched.
+- **Requests** take the eight colors of Okabe and Ito. No order of the eight keeps every pair of neighbours apart for protanopia (orange and bluish green stay at 11.4). So the color is a thin strip on the block and a band at the top, and every block also carries its request number. A request can be followed in grayscale by the number.
+- **A peer is never a color.** The old `timeline.html` colored a send by the rank it went to. Now the line between two rows says who, and the tooltip names the rank.
+- **The page colors** of the dashboard, the timeline page, the explorer page and the tracker page (`palette.PAGE`, light and dark) are served or filled in from the same file. A chart is always drawn on the white surface it was checked on, in a dark page too.
+
+`python -m nocturne.engines.torch_tp.palette_check` simulates protanopia, deuteranopia and tritanopia (the matrices of Machado, Oliveira and Fernandes 2009 on linear RGB) and prints, per palette, the smallest difference between two neighbours in OKLab times 100. The bar is 14 for the three and 16 for full color vision. A pair under the bar passes only when `palette.py` names what else tells the two apart: a hatch, a pattern, a number or a text label. The table of the current palettes is in `experiments/session14_trust/VERIFY.md`.

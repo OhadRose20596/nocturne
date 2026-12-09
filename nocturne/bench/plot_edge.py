@@ -9,6 +9,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from ..engines.torch_tp import palette  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "experiments" / "session5_memory_edge"
 STEPS = [("qwen2.5-7b-q4km", "7B Q4_K_M"), ("qwen2.5-14b-q4km", "14B Q4_K_M"), ("qwen2.5-32b-q4km", "32B Q4_K_M"),
@@ -19,14 +21,15 @@ LABEL = {"local M5": "M5 alone", "local Air": "Air alone", "PP default": "Layer 
          "PP balanced": "Layer split (1:1)", "TP": "In-layer split (1:1)", "TP 3:2": "In-layer split (3:2)"}
 SHORT = {"qwen2.5-7b-q4km": "7B\nQ4", "qwen2.5-14b-q4km": "14B\nQ4", "qwen2.5-32b-q4km": "32B\nQ4",
          "qwen2.5-32b-q5km": "32B\nQ5", "qwen2.5-32b-q6k": "32B\nQ6", "qwen2.5-32b-q8": "32B\nQ8"}
-KIND = [("model", "Weights", "#2a78d6"), ("kv", "KV cache", "#eb6834"), ("compute", "Compute buffers", "#1baf7a")]
-GOOD, BAD, NA = "#0ca30c", "#d03b3b", "#e4e3df"
-INK, INK2, SURF = "#0b0b0b", "#52514e", "#fcfcfb"
+PAGE = palette.PAGE["light"]             # every color comes from palette.py (session 14)
+KIND = [("model", "Weights", PAGE["s1"]), ("kv", "KV cache", PAGE["s2"]), ("compute", "Compute buffers", PAGE["s3"])]
+GOOD, BAD, NA = PAGE["good"], PAGE["critical"], PAGE["grid"]
+INK, INK2, SURF = PAGE["text"], PAGE["text2"], PAGE["surface"]
 LINE = {"m5": 18186 / 1024, "air": 12124 / 1024}
 
 plt.rcParams.update({"font.size": 10, "axes.edgecolor": INK2, "axes.labelcolor": INK, "xtick.color": INK2,
                      "ytick.color": INK2, "figure.facecolor": SURF, "axes.facecolor": SURF, "axes.spines.top": False,
-                     "axes.spines.right": False, "axes.grid": True, "grid.color": "#e8e7e3", "grid.linewidth": 0.6})
+                     "axes.spines.right": False, "axes.grid": True, "grid.color": PAGE["grid"], "grid.linewidth": 0.6})
 
 
 def load(path: Path) -> list[dict]:
@@ -115,7 +118,7 @@ def fig_fitmap(rows, out: Path):
 
 
 def fig_kv(rows, out: Path, model="qwen2.5-32b-q4km"):
-    parts = [("PP default", "#2a78d6", "o"), ("PP balanced", "#eb6834", "s"), ("TP", "#1baf7a", "^")]
+    parts = [("PP default", PAGE["s1"], "o"), ("PP balanced", PAGE["s2"], "s"), ("TP", PAGE["s3"], "^")]
     fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
     for ax, node in zip(axes, ("m5", "air")):
         for p, c, mk in parts:

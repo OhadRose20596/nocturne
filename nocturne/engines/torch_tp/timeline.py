@@ -1,7 +1,7 @@
 """Timeline of one recorded run (session 10, A3): reads timeline_<rank>.jsonl.gz and samples_rank_<rank>.jsonl.gz of a run
 folder, puts every time on the coordinator's monotonic clock (clock.py), and writes trace.json.gz (Trace Event Format,
 opens in ui.perfetto.dev as it is), breakdown.csv (per step and rank: ms per kind, bytes per peer), samples_<host>.jsonl (aligned), and
-timeline.html (per rank one compute row and one communication row, colors by peer; bytes per link).
+timeline.html (per device a compute lane and a communication lane, drawn by lanes.js; bytes per link).
 Overlap (session 10 part 3): a frame is in flight from the start of its send until the receiver has read it; the k-th
 send on a socket belongs to the k-th receive on it (two ranks can share two sockets, told apart by the channel column). Per rank and per device: the busy share (computing) and
 the overlap share (computing while a frame it sent, or one addressed to it, is in flight). docs/MEASUREMENT.md.
@@ -18,8 +18,8 @@ import json
 import sys
 from pathlib import Path
 
-from . import clock
-from .recorder import ASYNC_KINDS, COLS, KINDS
+from . import clock, palette
+from .recorder import ASYNC_KINDS, CH_SYNC, COLS, KINDS
 from .runconfig import device_key
 
 WAITS = ("recv_wait", "allreduce_wait")
@@ -28,6 +28,7 @@ SENDS = ("send", "tx_send")            # a frame leaves: on the compute thread, 
 ASYNC_MARK = "tx_wait"                 # only the sender thread of --async-send records it, and only when it waits for a copy
 ALL_KINDS = KINDS + ASYNC_KINDS
 TEMPLATE = Path(__file__).with_name("timeline_page.html")
+LANES_JS = Path(__file__).with_name("lanes.js")
 
 
 # ---- loading and alignment -----------------------------------------------------------------------------------------------
@@ -889,6 +890,122 @@ def trace(run: dict) -> dict:
     return {"traceEvents": ev, "displayTimeUnit": "ms"}
 
 
+# ---- two lanes per device (session 14, C1 to C4; docs/MEASUREMENT.md section 23) ---------------------------------------------
+LANE_KINDS = ("copy", "send", "read", "wait", "net_wait", "peer_wait")      # the order lanes.js knows
+LANES_MAX = 12000           # spans a timeline.html embeds; a longer request is shown by its window of steps
+
+
+def lanes_data(run: dict, part: dict | None, requests: list[dict] | None = None, window: tuple | None = None, origin: str | None = None,
+               presets: list | None = None) -> dict | None:
+    """What lanes.js draws, in ms from the start of `window` ((t0, t1) on the coordinator clock; default the inference
+    window). `part` is partition(..., intervals=True) of the same run, so the waits carry the start of their send.
+      compute  [rank, t0, t1, request, step, 1 for the wait for the device before an all-reduce]
+      comm     [rank, kind, t0, t1, request, peer rank or -1, bytes, bytes at the other end, frame number, step], kind in LANE_KINDS:
+               a send block is the send call, a read block runs from the start of the read to its end, the wait before
+               it is split in two where the split of its device can be read (split_reliable), else it is one block
+      flights  [from rank, to rank, end of the send call, start of the read, bytes sent, request, frame number, bytes received]
+      states   [device, state, t0, t1] for the one lane view: 0 to 4 in the order of STATES, 5 the two waits as one
+      requests [request, t0, t1, 1 for a warm-up request, slot]
+    A run recorded before the start of a read was recorded has no read block: the wait and the read are one block, and
+    a frame is in flight until that block ends."""
+    if not part or not run["ranks"]:
+        return None
+    frame_numbers(run)
+    w0, w1 = window or (part["window"]["start_ns"], part["window"]["end_ns"])
+    ms = lambda v: round((min(max(v, w0), w1) - w0) / 1e6, 4)
+    names = [rk["meta"]["rank"] for rk in run["ranks"]]
+    devices, split_of = [], {}
+    for name, row in part["per_device"].items():
+        ok = split_reliable(row["window"])
+        devices.append({"name": name, "host": row["host"], "ranks": list(row["ranks"]), "split": ok,
+                        "aligned": all(rk["aligned"] for rk in run["ranks"] if rk["meta"]["rank"] in row["ranks"])})
+        split_of.update({r: ok for r in row["ranks"]})
+    compute, comm, reads, waits = [], [], 0, 0
+    for i, rk in enumerate(run["ranks"]):
+        for e in rk["events"]:
+            if e["t1"] <= w0 or e["t0"] >= w1 or e["t1"] <= e["t0"]:
+                continue
+            k = e["kind"]
+            if k == "compute":
+                compute.append([i, ms(e["t0"]), ms(e["t1"]), e["req"], e["step"], 1 if e.get("ch") == CH_SYNC else 0])
+                continue
+            tail = [e["req"], names.index(e["peer"]) if e["peer"] in names else -1, e["bytes"] or None, e.get("far_bytes"), e.get("frame"), e["step"]]
+            if k in TRANSFER_KINDS:
+                comm.append([i, 1 if k in SENDS else 0, ms(e["t0"]), ms(e["t1"])] + tail)
+            elif k in WAITS:
+                waits += 1
+                r0 = e.get("r0")
+                end = e["t1"] if r0 is None else r0
+                if split_of.get(names[i]) and "s0" in e:
+                    cut = min(max(e["s0"], e["t0"]), end)
+                    comm += [[i, kind, ms(a), ms(b)] + tail for kind, a, b in ((5, e["t0"], cut), (4, cut, end)) if min(b, w1) > max(a, w0)]
+                elif min(end, w1) > max(e["t0"], w0):
+                    comm.append([i, 3, ms(e["t0"]), ms(end)] + tail)
+                if r0 is not None:
+                    reads += 1
+                    if min(e["t1"], w1) > max(r0, w0):
+                        comm.append([i, 2, ms(r0), ms(e["t1"])] + tail)
+    flights = []
+    for (a, b, ch), (sends, got) in socket_pairs(run).items():
+        if a not in names or b not in names:
+            continue
+        for k, (x, y) in enumerate(zip(sends, got)):
+            f0 = x["t1"]
+            f1 = max(f0, y["t1"] if y.get("r0") is None else y["r0"])
+            if f1 >= w0 and f0 <= w1:
+                flights.append([names.index(a), names.index(b), ms(f0), ms(f1), x["bytes"], x["req"], k, y["bytes"]])
+    flights.sort(key=lambda f: f[2])
+    states = []
+    for di, d in enumerate(devices):
+        iv = part["per_device"][d["name"]].get("intervals") or {}
+        for si, st in enumerate(STATES):
+            code = 5 if st in ("net_wait", "peer_wait") and not d["split"] else si
+            states += [[di, code, ms(a), ms(b)] for a, b in iv.get(st, []) if min(b, w1) > max(a, w0)]
+    warm, slot = warmup_reqs(requests), {r["req"]: r.get("slot", 0) for r in requests or []}
+    reqs = []
+    for q, iv in sorted(request_intervals(run, requests).items()):
+        ends = [v for v in (iv.get("prefill"), iv.get("decode")) if v]
+        if ends and max(v[1] for v in ends) > w0 and min(v[0] for v in ends) < w1:
+            reqs.append([q, ms(min(v[0] for v in ends)), ms(max(v[1] for v in ends)), 1 if q in warm else 0, slot.get(q, 0)])
+    notes = []
+    if waits and not reads:
+        notes.append("This run was recorded before the start of a read was recorded (session 14): a wait and its read are one block, and a frame is "
+                     "in flight until that block ends.")
+    bad = [d["name"] for d in devices if not d["split"]]
+    if bad:
+        notes.append(f"On {', '.join(bad)} the two kinds of wait cannot be told apart at the clock bound of the run (docs/MEASUREMENT.md section 10): "
+                     f"one wait block.")
+    if part.get("unmatched_links"):
+        notes.append("Sends and receives do not match on: " + ", ".join(part["unmatched_links"]) + ". The waits on these links are one block.")
+    return {"domain": [0, round((w1 - w0) / 1e6, 4)], "origin": origin or "time since the start of the inference window", "ranks": names,
+            "devices": devices, "kinds": list(LANE_KINDS), "compute": compute, "comm": comm, "flights": flights, "states": states, "requests": reqs,
+            "presets": presets or [], "notes": notes, "has_read": bool(reads), "blocks": len(compute) + len(comm), "colors": palette.js_colors()}
+
+
+def lanes_scope(run: dict, requests: list[dict] | None, req: int | None, limit: int) -> tuple | None:
+    """(t0, t1, words): the whole interval of request `req` when the run has at most `limit` spans in it, else None
+    (the caller then shows fewer steps)."""
+    iv = request_intervals(run, requests).get(req) if req is not None else None
+    ends = [v for v in (iv or {}).values() if v]
+    if not ends:
+        return None
+    t0, t1 = min(v[0] for v in ends), max(v[1] for v in ends)
+    n = sum(1 for rk in run["ranks"] for e in rk["events"] if e["t1"] > t0 and e["t0"] < t1)
+    return (t0, t1, f"time since the start of request {req}") if n <= limit else None
+
+
+def table_page(tab: dict | None) -> dict | None:
+    """The table under a timeline (C4), as text cells: per device the seconds of the five states and the seconds on the
+    critical path, per directed link the frames checked and the bytes at both ends, and the two lines above them."""
+    if not tab:
+        return None
+    links = [["link, sender to receiver", "frames checked", "differ", "one end only", "bytes sent", "bytes received"]] + \
+            [[l["link"].replace(" -> ", " to "), f"{l['checked']:,}", f"{l['differ']:,}", f"{l['unpaired']:,}", f"{l['bytes_sent']:,}", f"{l['bytes_received']:,}"]
+             for l in tab["links"]]
+    lines = [x for x in (critical_words(tab.get("critical"), tab["totals"]["seconds"]["compute"]), frames_words(tab.get("frames"))) if x]
+    return {"rows": table_text(tab), "links": links, "lines": lines}
+
+
 # ---- timeline.html -----------------------------------------------------------------------------------------------------------
 def pick_window(rows: list[dict], req: int | None, from_step: int | None, steps: int) -> tuple[int, int] | None:
     """(first step, last step) of `steps` consecutive decode steps: by default from the request with the most decode
@@ -910,10 +1027,12 @@ def pick_window(rows: list[dict], req: int | None, from_step: int | None, steps:
 
 
 def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict, info: dict, window: tuple[int, int] | None,
-              flights: dict | None = None, over: dict | None = None) -> dict:
+              over: dict | None = None, part: dict | None = None, requests: list[dict] | None = None, table: dict | None = None) -> dict:
+    """The data of timeline.html. The timeline itself is the two lanes per device of lanes_data: the whole request of
+    the window when it has at most LANES_MAX spans, with the window of steps as a zoom, else that window alone."""
     names = [rk["meta"]["rank"] for rk in run["ranks"]]
     ranks = [{"name": rk["meta"]["rank"], "host": rk["meta"]["host"], "device": rk["meta"]["device"], "aligned": rk["aligned"]} for rk in run["ranks"]]
-    spans, fl, w = [], [], None
+    w, lanes = None, None
     if window:
         co = run["ranks"][0]
         in_win = [e for e in co["events"] if window[0] <= e["step"] <= window[1]]
@@ -921,20 +1040,17 @@ def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict
         w = {"first_step": window[0], "last_step": window[1], "ms": (t1 - t0) / 1e6, "req": in_win[0]["req"]}
         marks = sorted({min(e["t0"] for e in in_win if e["step"] == s) for s in range(window[0], window[1] + 1)})
         w["step_starts_ms"] = [(m - t0) / 1e6 for m in marks]
-        for i, rk in enumerate(run["ranks"]):
-            for e in rk["events"]:
-                if e["t1"] <= t0 or e["t0"] >= t1 or e["kind"] == "other":
-                    continue
-                a, b = max(e["t0"], t0), min(e["t1"], t1)
-                spans.append([i, ALL_KINDS.index(e["kind"]), names.index(e["peer"]) if e["peer"] in names else -1,
-                              round((a - t0) / 1e6, 4), round((b - t0) / 1e6, 4), e["bytes"], e["step"], e["req"], e.get("slot", 0)])
-        for l in (flights or {}).values():
-            if l["from"] not in names or l["to"] not in names:
-                continue
-            for a, b, nb, rq, sl in l["frames"]:
-                if b > t0 and a < t1:
-                    fl.append([names.index(l["from"]), names.index(l["to"]), round((max(a, t0) - t0) / 1e6, 4),
-                               round((min(b, t1) - t0) / 1e6, 4), nb, rq, sl])
+        scope = lanes_scope(run, requests, w["req"], LANES_MAX)
+        if scope:
+            ms = lambda v: round((v - scope[0]) / 1e6, 4)
+            presets = [[f"steps {window[0]} to {window[1]}", ms(t0), ms(t1)]] + \
+                      [[f"step {window[0] + k}", ms(a), ms(b)] for k, (a, b) in enumerate(zip(marks, marks[1:] + [t1]))]
+            lanes = lanes_data(run, part, requests, scope[:2], scope[2], presets)
+            w["scope"] = f"request {w['req']}"
+        else:
+            presets = [[f"step {window[0] + k}", (a - t0) / 1e6, (b - t0) / 1e6] for k, (a, b) in enumerate(zip(marks, marks[1:] + [t1]))]
+            lanes = lanes_data(run, part, requests, (t0, t1), f"time since the start of step {window[0]}", presets)
+            w["scope"] = f"decode steps {window[0]} to {window[1]} of request {w['req']}"
     per_step = []
     dec = [r for r in rows if r["phase"] == "decode" and not r.get("warmup")]
     warm = {r["req"] for r in rows if r.get("warmup")}
@@ -950,16 +1066,21 @@ def page_data(run: dict, rows: list[dict], summ: dict, clocks: dict, hosts: dict
                     seg[side][e["peer"]] = seg[side].get(e["peer"], 0.0) + (e["t1"] - e["t0"]) / k / 1e6
         per_step.append(seg)
     links = [{"from": l["from"], "to": l["to"], "bytes_per_step": l["bytes_per_step"], "bytes": l["bytes"]} for l in summ["links"].values()]
-    return {"info": info, "ranks": ranks, "kinds": list(ALL_KINDS), "window": w, "spans": spans, "flights": fl, "overlap": over,
+    return {"info": info, "ranks": ranks, "window": w, "lanes": lanes, "table": table, "overlap": over,
             "per_step": per_step, "links": links,
             "decode_steps": summ["decode_steps"], "decode_bytes_per_step": summ["decode_bytes_per_step"],
             "decode_bytes_total": summ["decode_bytes_total"], "all_bytes": all_bytes(run, warm), "clock": clocks, "hosts": hosts}
 
 
-def write_html(data: dict, path: Path) -> None:
-    page = TEMPLATE.read_text()
+def fill_page(template: str, data) -> str:
+    """A page template with the colors of palette.py, the lanes renderer and the data in their places."""
     blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
-    path.write_text(page.replace("/*DATA*/null", blob))
+    return (template.replace("/*PALETTE*/", palette.page_css()).replace("/*PATTERNS*/", palette.svg_patterns())
+            .replace("/*LANES*/", LANES_JS.read_text()).replace("/*DATA*/null", blob))
+
+
+def write_html(data: dict, path: Path) -> None:
+    path.write_text(fill_page(TEMPLATE.read_text(), data))
 
 
 # ---- entry -------------------------------------------------------------------------------------------------------------------
@@ -980,13 +1101,16 @@ def build(run_dir: str | Path, clocks: dict | None = None, requests: list[dict] 
     window = pick_window(rows, req, from_step, steps)
     flights = in_flight(run)
     over = overlap(run, requests, flights, async_send)
-    write_html(page_data(run, rows, summ, clocks or {}, hosts, info or {}, window, flights, over), d / "timeline.html")
     summ["overlap"] = over
     summ["phases"] = phases(run, requests)
-    summ["partition"] = partition(run, requests, clocks, flights, async_send=async_send)
+    part = partition(run, requests, clocks, flights, intervals=True, async_send=async_send)
     summ["critical"] = critical_compute(run, requests)                 # session 14: sections 17 to 19 of docs/MEASUREMENT.md
     summ["frames"] = frame_check(run)
-    summ["table"] = device_table(summ["partition"], summ["critical"], summ["frames"])
+    summ["table"] = device_table(part, summ["critical"], summ["frames"])
+    write_html(page_data(run, rows, summ, clocks or {}, hosts, info or {}, window, over, part, requests, table_page(summ["table"])), d / "timeline.html")
+    for row in (part or {}).get("per_device", {}).values():            # the interval lists are for the page, not for the record
+        row.pop("intervals", None)
+    summ["partition"] = part
     summ.update({"hosts": hosts, "events": {rk["meta"]["rank"]: len(rk["events"]) for rk in run["ranks"]},
                  "all_bytes": all_bytes(run, warmup_reqs(requests)),
                  "files": ["trace.json.gz", "breakdown.csv", "timeline.html"] + sorted(p.name for p in d.glob("timeline_*.jsonl*")) +

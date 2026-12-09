@@ -89,7 +89,8 @@ def public_run(b: dict) -> dict:
 def add_routes(app, st) -> None:
     @app.get("/", response_class=HTMLResponse)
     async def page():
-        return (HERE / "page.html").read_text()
+        from ..engines.torch_tp import palette          # every color of a page lives there; pure, no torch
+        return (HERE / "page.html").read_text().replace("/*PALETTE*/", palette.page_css())
 
     @app.get("/join", response_class=PlainTextResponse)
     async def join(request: Request):

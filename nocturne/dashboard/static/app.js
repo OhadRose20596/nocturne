@@ -735,6 +735,23 @@ async function pageRuns(main) {
   draw();
 }
 
+// The timeline of one run: two lanes per device, drawn by /lanes.js (the renderer of timeline.html), and the table under it.
+function lanesCard(session, runId) {
+  const box = h("div", null, h("p", { class: "muted small" }, "Reading the recorded timeline. A long TP run takes some seconds.")), tbl = h("div", { class: "scroll" });
+  const sub = h("p", null, ""), pick = h("div", { class: "row" });
+  async function load(req) {
+    const d = await api.get(`/api/runs/${encodeURIComponent(session)}/${encodeURIComponent(runId)}/lanes` + (req != null && req !== "" ? `?req=${req}` : ""));
+    if (d.error) { put(box, h("div", { class: "empty" }, String(d.error))); return; }
+    sub.textContent = `Shown: ${d.scope}. Compute in the upper lane of each device, communication in the lower one, idle is empty space.` +
+      (d.spans > d.limit ? ` The run has ${int(d.spans)} recorded spans, so it is drawn one request at a time.` : "");
+    put(pick, select([...(d.spans > d.limit ? [] : [["", "Whole run"]]), ...d.requests.map(q => [String(q), "Request " + q])], d.req == null ? "" : String(d.req), v => load(v), { "aria-label": "Request" }));
+    box.replaceChildren(); Lanes.mount(box, d.lanes); Lanes.table(tbl, d.table);
+  }
+  load(null);
+  return h("section", { class: "card stack" }, h("header", null, h("div", null, h("h2", null, "Timeline"), sub), pick), box,
+    h("h3", { class: "small" }, "Seconds per device, and bytes at both ends of every link (the whole run)"), tbl);
+}
+
 async function pageRunDetail(main, session, runId) {
   const r = await api.get(`/api/runs/${encodeURIComponent(session)}/${encodeURIComponent(runId)}`);
   if (r.error) { main.append(head("Run not found", `${session}/${runId} has no record yet. A run in flight appears here when it ends.`, h("a", { class: "btn", href: "#/runs" }, "All runs")), liveArea()); return; }
@@ -774,6 +791,7 @@ async function pageRunDetail(main, session, runId) {
         draw: w => stackedRows(w, stateRows, stateSeries, { fmt: ms, labelW: 130 }),
         table: { cols: [{ label: "Device", get: x => x.label }, ...stateSeries.map((p, i) => ({ label: p.label, num: true, get: x => ms(x.parts[i]) })),
           { label: "Wait split", get: x => x.split }], rows: stateRows } }) : null,
+      r.has_timeline ? lanesCard(session, runId) : null,
       chartCard({ title: "Time per decode step, by rank", legend: PARTS,
         note: "Each rank's step, split into what it did. Wait for input is mostly the time the other stages compute, so it is not network time alone.",
         empty: rankRows.length ? null : (r.timeline_error ? "The timeline failed: " + r.timeline_error : "This run was recorded without a timeline."),

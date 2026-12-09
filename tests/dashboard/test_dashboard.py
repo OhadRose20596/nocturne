@@ -712,3 +712,57 @@ def test_the_registry_routes_of_the_page(tmp_path):
         assert call(url + "api/registry/enroll", data={"peer": "m5"})[0] == 403                    # the same guard as every POST
     finally:
         srv.shutdown()
+
+
+# ---- session 14, C1 to C4: the timeline of the run page -------------------------------------------------------------------------
+def timeline_file(d, rank, gid, host, device, events):
+    """One timeline_<rank>.jsonl.gz as the recorder writes it: a head line, then one array per span in the order of COLS."""
+    import gzip
+    with gzip.open(d / f"timeline_{rank.replace('/', '_')}.jsonl.gz", "wt") as f:
+        f.write(json.dumps({"rank": rank, "gid": gid, "host": host, "device": device}) + "\n")
+        for e in events:
+            f.write(json.dumps(e) + "\n")
+
+
+def test_the_run_page_gets_two_lanes_per_device_the_table_and_every_color_from_palette_py(tmp_path):
+    from nocturne.engines.torch_tp import palette
+    ms = 1_000_000
+    exp = tmp_path / "experiments"
+    d = exp / "sess" / "runs" / "L1"
+    d.mkdir(parents=True)
+    reqs = [{"req": 1, "rid": "p1", "slot": 0, "t0_mono_ns": 0, "t1_mono_ns": 40 * ms, "first_token_mono_ns": None, "n_gen": 2, "prompt_n": 4}]
+    (d / "record.json").write_text(json.dumps(record(run_id="L1", requests=reqs)))
+    # kind, t0, t1, step, req, peer, bytes, tokens, slot, channel, start of the read
+    timeline_file(d, "s0/0", 0, "m5", "mps", [["compute", 0, 10 * ms, 0, 1, None, 0, 1, 0, None, None], ["send", 10 * ms, 10.2 * ms, 0, 1, "s1/0", 64, 1, 0, "p", None],
+                                              ["recv_wait", 10.2 * ms, 40 * ms, 0, 1, "s1/0", 16, 1, 0, "p", 39 * ms]])
+    timeline_file(d, "s1/0", 1, "air", "mps", [["recv_wait", 0, 12 * ms, 0, 1, "s0/0", 64, 1, 0, "p", 11 * ms], ["compute", 12 * ms, 30 * ms, 0, 1, None, 0, 1, 0, None, None],
+                                               ["send", 30 * ms, 30.1 * ms, 0, 1, "s0/0", 16, 1, 0, "p", None]])
+    (exp / "sess" / "runs" / "L2").mkdir()
+    (exp / "sess" / "runs" / "L2" / "record.json").write_text(json.dumps(record(run_id="L2")))
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers: {}\n")
+    app = App(Store(tmp_path / "s.sqlite"), str(peers), probe_interval=0)
+    app.index = runs.RunIndex(exp)
+    srv, url = serve(app, port=0)
+    try:
+        url = url.rstrip("/")
+        code, body = call(url + "/api/runs/sess/L1/lanes")
+        got = json.loads(body)
+        assert code == 200 and got["scope"] == "the inference window of the run" and got["requests"] == [1] and got["req"] is None
+        L = got["lanes"]
+        assert [x["name"] for x in L["devices"]] == ["m5 mps", "air mps"] and L["has_read"] and L["flights"][0][2:4] == [10.2, 11.0]
+        assert L["colors"]["request"] == list(palette.REQUEST_COLORS)
+        assert got["table"]["rows"][1][0] == "m5 mps" and got["table"]["links"][1] == ["s0/0 to s1/0", "1", "0", "0", "64", "64"]
+        one = json.loads(call(url + "/api/runs/sess/L1/lanes?req=1")[1])
+        assert one["scope"] == "request 1" and one["lanes"]["origin"] == "time since the start of request 1"
+        assert call(url + "/api/runs/sess/L1/lanes?req=x")[0] == 400 and call(url + "/api/runs/sess/nope/lanes")[0] == 404
+        assert json.loads(call(url + "/api/runs/sess/L2/lanes")[1]) == {"error": "This run was recorded without a timeline."}
+        assert "No request 7" in json.loads(call(url + "/api/runs/sess/L1/lanes?req=7")[1])["error"]
+        js = call(url + "/lanes.js")
+        assert js[0] == 200 and b"const Lanes = " in js[1] and b"/lanes.js" in call(url + "/")[1]
+        css = call(url + "/palette.css")[1].decode()
+        assert "--plane:" in css and "prefers-color-scheme: dark" in css and "--req-0:" in css and "--shadow:" in css
+        own = call(url + "/app.css")[1].decode()
+        assert not __import__("re").search(r"#[0-9a-fA-F]{6}\b|rgba?\(", own), "the page colors come from /palette.css"
+    finally:
+        srv.shutdown()

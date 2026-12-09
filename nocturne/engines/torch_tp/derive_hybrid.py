@@ -8,17 +8,19 @@ from pathlib import Path
 
 import yaml
 
+from . import palette
 from .plan import Dims, frames_per_step, placement_from_dict, plan
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "experiments" / "session6_hybrid"
 RUNS, PLACEMENTS, FIG = OUT / "runs", OUT / "placements", OUT / "fig"
-HOST = {"m5": "#2a78d6", "air": "#eb6834"}
+PAGE = palette.PAGE["light"]             # every color comes from palette.py (session 14)
+HOST = {"m5": PAGE["s1"], "air": PAGE["s2"]}
 HOST_NAME = {"m5": "M5", "air": "Air"}
-INK, INK2, GRID, SURFACE = "#1f1f1e", "#6b6a64", "#e4e3df", "#fcfcfb"
-MEASURE = [("planned", "planned (weights + KV + workspace)", "#2a78d6", "o"),
-           ("current", "MPS tensors allocated", "#eb6834", "s"),
-           ("footprint", "process footprint", "#1baf7a", "D")]
+INK, INK2, GRID, SURFACE = PAGE["text"], PAGE["text2"], PAGE["grid"], PAGE["surface"]
+MEASURE = [("planned", "planned (weights + KV + workspace)", PAGE["s1"], "o"),
+           ("current", "MPS tensors allocated", PAGE["s2"], "s"),
+           ("footprint", "process footprint", PAGE["s3"], "D")]
 
 
 def dims_of(model_key: str) -> Dims:
@@ -206,8 +208,8 @@ def frames_figure(recs: list[dict]) -> None:
     _style(ax)
     for i, r in enumerate(done):
         p, m = r["frames"]["predicted"]["total"], r["frames"]["measured_per_step"]
-        ax.scatter(p, i, s=60, facecolors="none", edgecolors="#2a78d6", linewidths=1.5, zorder=3)
-        ax.scatter(m, i, s=14, color="#eb6834", marker="s", zorder=4)
+        ax.scatter(p, i, s=60, facecolors="none", edgecolors=PAGE["s1"], linewidths=1.5, zorder=3)
+        ax.scatter(m, i, s=14, color=PAGE["s2"], marker="s", zorder=4)
     ax.set_yticks(range(len(done)))
     ax.set_yticklabels([r["run_id"] for r in done], fontsize=6, color=INK2)
     ax.invert_yaxis()
@@ -215,8 +217,8 @@ def frames_figure(recs: list[dict]) -> None:
     ax.grid(axis="x", color=GRID, linewidth=0.6)
     ax.set_xlabel("frames per decode step, all processes (log scale)", fontsize=8, color=INK2)
     from matplotlib.lines import Line2D
-    ax.legend([Line2D([0], [0], marker="o", color="none", markeredgecolor="#2a78d6", markerfacecolor="none", markersize=7),
-               Line2D([0], [0], marker="s", color="none", markerfacecolor="#eb6834", markersize=5)],
+    ax.legend([Line2D([0], [0], marker="o", color="none", markeredgecolor=PAGE["s1"], markerfacecolor="none", markersize=7),
+               Line2D([0], [0], marker="s", color="none", markerfacecolor=PAGE["s2"], markersize=5)],
               ["formula (written before the runs)", "measured"], loc="lower right", fontsize=7, frameon=False)
     ax.set_title("Frames per decode step: formula against measured", fontsize=9, color=INK, loc="left")
     fig.tight_layout()

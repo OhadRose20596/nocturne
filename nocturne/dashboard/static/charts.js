@@ -152,7 +152,7 @@ export function stackedRows(width, rows, series, { share = false, fmt = v => v, 
         g.append(j === live.length - 1 ? s("path", { class: "mark", d: rightRound(x, by, w, bh, Math.min(4, w)), fill: sr.color })
           : s("rect", { class: "mark", x, y: by, width: w, height: bh, fill: sr.color }));
         const pct = Math.round(100 * d.v / tot) + "%";
-        if (share && w > 40) g.append(s("text", { x: x + 6, y: by + 13, style: `fill:${sr.ink || "#fff"};font-size:11px` }, pct));
+        if (share && w > 40) g.append(s("text", { x: x + 6, y: by + 13, style: `fill:${sr.ink || "var(--on-series)"};font-size:11px` }, pct));
       }
       x += full;
     });

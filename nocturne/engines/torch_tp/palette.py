@@ -90,12 +90,14 @@ PAGE = {"light": {"plane": "#f9f9f7", "surface": "#fcfcfb", "raised": "#f1f0ec",
                   "grid": "#e1e0d9", "axis": "#c3c2b7", "border": "rgba(11, 11, 11, .10)", "border2": "rgba(11, 11, 11, .18)",
                   "s1": "#2a78d6", "s2": "#eb6834", "s3": "#6250d6", "s1-soft": "#b7d3f6", "idle": "#c3c2b7", "idle-ink": "#0b0b0b",
                   "good": "#0ca30c", "warn": "#fab219", "serious": "#ec835a", "critical": "#d03b3b", "good-text": "#006300", "warn-text": "#b26a00",
-                  "critical-text": "#a32a2a", "accent": "#1c5cab", "accent-ink": "#ffffff", "focus": "#2a78d6", "track": "#cde2fb", "on-series": "#ffffff"},
+                  "critical-text": "#a32a2a", "accent": "#1c5cab", "accent-ink": "#ffffff", "focus": "#2a78d6", "track": "#cde2fb", "on-series": "#ffffff",
+                  "shadow": "rgba(0, 0, 0, .14)"},
         "dark": {"plane": "#0d0d0d", "surface": "#1a1a19", "raised": "#242423", "text": "#f0efec", "text2": "#c3c2b7", "muted": "#898781",
                  "grid": "#2c2c2a", "axis": "#383835", "border": "rgba(255, 255, 255, .10)", "border2": "rgba(255, 255, 255, .20)",
                  "s1": "#3987e5", "s2": "#d95926", "s3": "#9085e9", "s1-soft": "#184f95", "idle": "#5c5b55", "idle-ink": "#f0efec",
                  "good": "#0ca30c", "warn": "#fab219", "serious": "#ec835a", "critical": "#d03b3b", "good-text": "#0ca30c", "warn-text": "#fab219",
-                 "critical-text": "#e66767", "accent": "#3987e5", "accent-ink": "#0d0d0d", "focus": "#6da7ec", "track": "#1b2f49", "on-series": "#ffffff"}}
+                 "critical-text": "#e66767", "accent": "#3987e5", "accent-ink": "#0d0d0d", "focus": "#6da7ec", "track": "#1b2f49", "on-series": "#ffffff",
+                 "shadow": "rgba(0, 0, 0, .5)"}}
 SERIES = ("s1", "s2", "s3", "idle")       # the stack of the dashboard's per rank bar: compute, transfer, wait for the group, wait for input
 STATUS = ("good", "warn", "serious", "critical")
 

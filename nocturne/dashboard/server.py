@@ -1,7 +1,8 @@
 """HTTP layer of the dashboard: static pages, a JSON API over runs, peers, placements and the join tool, run files.
 Standard library only. Every request must carry the Host the server was started on; a POST also needs the header
 X-Nocturne-Dashboard, which a page of another site cannot send. No authentication (ADR-009): bind it on purpose.
-Session 11: /palette.css (the colors of palette.py), POST /api/compare (the report tool over the ticked runs, written
+Session 11: /palette.css (every color of the page, from palette.py; session 14: the page colors too), /lanes.js and
+GET /api/runs/<session>/<run>/lanes (session 14: two lanes per device), POST /api/compare (the report tool over the ticked runs, written
 under experiments/dashboard/compare/<id>/) and /compare/<id>/<file>."""
 import hashlib
 import http.server
@@ -18,9 +19,11 @@ from pathlib import Path
 from ..engines.torch_tp import palette, report
 from . import autoplace, jobs, join, peers, planner, regview
 from .runs import RunIndex, brief
+from .runs import lanes as lanes_of
 from .store import Store
 
 STATIC = Path(__file__).with_name("static")
+LANES_JS = Path(palette.__file__).with_name("lanes.js")      # one renderer for the timeline page, this page and the explorer export
 FILE_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json", ".log": "text/plain; charset=utf-8",
               ".csv": "text/csv; charset=utf-8", ".yaml": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8"}
 COMPARE_FILES = {"compare.html": "text/html; charset=utf-8", "report.json": "application/json", "report.csv": "text/csv; charset=utf-8",
@@ -53,6 +56,7 @@ class App:
         self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
                                        if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
         self.listener = join.Listener()
+        self._lanes, self._lanes_lock = [], threading.Lock()
         self.prober = peers.Prober(store, peers_path, probe_interval or 60.0, after=self.enroller.tick)
         self.probing = bool(probe_interval)
         if self.probing:
@@ -66,6 +70,8 @@ class App:
             return {"runs": [brief(s) for s in self.index.all()], "jobs": self.store.jobs()}
         if path.startswith("/api/runs/"):
             parts = path.split("/")
+            if len(parts) == 6 and parts[5] == "lanes":
+                return self.lanes(parts[3], parts[4], q.get("req"))
             s = self.index.get(parts[3], parts[4]) if len(parts) == 5 else None
             return s or (404, {"error": "no such run"})
         if path == "/api/peers":
@@ -86,6 +92,22 @@ class App:
             return {"invite": join.invite() if q.get("invite") else None, "listener": self.listener.status(),
                     "inbox": join.inbox(self.peers_path), "peers": sorted(peers.load_peers(self.peers_path)["peers"])}
         return 404, {"error": "not found"}
+
+    def lanes(self, session: str, run_id: str, req: str | None):
+        """The timeline of one run for the run page. Reading a long run takes seconds, so the last three answers are kept."""
+        d = self.index.run_dir(session, run_id)
+        if not d or not (d / "record.json").is_file():
+            return 404, {"error": "no such run"}
+        if req is not None and not req.isdigit():
+            return 400, {"error": "req must be a request number"}
+        key = (str(d), (d / "record.json").stat().st_mtime_ns, req)
+        with self._lanes_lock:
+            hit = next((v for k, v in self._lanes if k == key), None)
+        if hit is None:
+            hit = lanes_of(d, int(req) if req is not None else None)
+            with self._lanes_lock:
+                self._lanes = ([(key, hit)] + [x for x in self._lanes if x[0] != key])[:3]
+        return hit
 
     # ---- POST ------------------------------------------------------------------------------------------------------------
     def post(self, path: str, body: dict):
@@ -223,7 +245,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self._json((404, {"error": "no such file"}))
                 return self._send(200, f.read_bytes(), COMPARE_FILES[f.name])
             if path == "/palette.css":
-                return self._send(200, f":root {{ {palette.css_vars()} }}\n".encode(), "text/css; charset=utf-8")
+                return self._send(200, palette.page_css().encode(), "text/css; charset=utf-8")
+            if path == "/lanes.js":
+                return self._send(200, LANES_JS.read_bytes(), "text/javascript; charset=utf-8")
             name = "index.html" if path == "/" else path.lstrip("/")
             f = (STATIC / name).resolve()
             if f.parent != STATIC.resolve() or not f.is_file():

@@ -300,7 +300,7 @@ def test_build_writes_trace_breakdown_samples_and_html(tiny, tmp_path):
     html = (tmp_path / "timeline.html").read_text()
     assert "/*DATA*/null" not in html and '"first_step"' in html and "mean time per decode step (ms)" in html
     data = json.loads(html.split("const D = ", 1)[1].split(";\nconst $", 1)[0])
-    assert data["window"]["last_step"] - data["window"]["first_step"] == 2 and len(data["ranks"]) == 4 and data["spans"]
+    assert data["window"]["last_step"] - data["window"]["first_step"] == 2 and len(data["ranks"]) == 4 and data["lanes"]["compute"] and data["table"]["rows"]
     assert (tmp_path / "samples_h.jsonl").exists() and "h" in s["hosts"] and s["hosts"]["h"]["ranks"]
     head, _ = timeline.read_jsonl(tmp_path / "samples_rank_s0_0.jsonl.gz")
     assert head["host_level"] is True

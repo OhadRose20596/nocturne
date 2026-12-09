@@ -177,6 +177,38 @@ def device_states(part: dict | None) -> list[dict]:
     return out
 
 
+LANES_LIMIT = 150000        # spans the run page draws at once; a longer run is shown one request at a time
+
+
+def lanes(run_dir: Path, req: int | None = None) -> dict:
+    """The two lanes per device of one run and the table under them (timeline.lanes_data, timeline.table_page): the
+    whole inference window when the run has at most LANES_LIMIT spans, else one request, by default the one with the
+    longest decode. The table is always the whole run."""
+    rec = json.loads((run_dir / "record.json").read_text())
+    clocks, requests = rec.get("clock"), rec.get("requests")
+    run = timeline.load(run_dir, clocks)
+    if not run["ranks"]:
+        return {"error": "This run was recorded without a timeline."}
+    asyn = bool((rec.get("overlap") or {}).get("async_send") or (rec.get("args") or {}).get("async_send"))
+    part = timeline.partition(run, requests, clocks, intervals=True, async_send=asyn)
+    if not part:
+        return {"error": "The run has no inference window."}
+    tab = timeline.device_table(part, timeline.critical_compute(run, requests), timeline.frame_check(run))
+    spans = sum(len(rk["events"]) for rk in run["ranks"])
+    iv, warm = timeline.request_intervals(run, requests), timeline.warmup_reqs(requests)
+    reqs = sorted(q for q in iv if q not in warm)
+    if req is None and spans <= LANES_LIMIT:
+        data, scope = timeline.lanes_data(run, part, requests), "the inference window of the run"
+    else:
+        if req is None:
+            req = max(reqs, key=lambda q: (iv[q]["decode"][1] - iv[q]["decode"][0]) if iv[q].get("decode") else 0, default=None)
+        sc = timeline.lanes_scope(run, requests, req, 10 ** 12)
+        if not sc:
+            return {"error": f"No request {req} in this run."}
+        data, scope = timeline.lanes_data(run, part, requests, sc[:2], sc[2]), f"request {req}"
+    return {"lanes": data, "table": timeline.table_page(tab), "scope": scope, "requests": reqs, "req": req, "spans": spans, "limit": LANES_LIMIT}
+
+
 def brief(s: dict) -> dict:
     """The list row: the summary without prompt texts and file names."""
     return {k: v for k, v in s.items() if k not in ("prompts", "files", "args")}
