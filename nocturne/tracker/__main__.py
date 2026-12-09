@@ -2,6 +2,7 @@
 Usage: .venv/bin/python -m nocturne.tracker --bind ADDR --port P [--public HOST:PORT] [--poll-s 25] [--gone-s 90] [--relay-cap-gib 64]"""
 import argparse
 import asyncio
+import ipaddress
 import json
 import os
 import socket
@@ -18,7 +19,15 @@ from .pages import torch_pin
 
 
 def is_wildcard(bind: str) -> bool:
-    return str(bind).strip() in ("", "0.0.0.0", "::", "0", "*")
+    """True for every spelling of "all addresses": the text is resolved as a number and each result is looked at."""
+    b = str(bind).strip()
+    if b in ("", "*"):
+        return True
+    try:
+        infos = socket.getaddrinfo(b, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return True                         # not a numeric address: the address must be chosen on purpose, as a number
+    return any(ipaddress.ip_address(i[4][0].split("%")[0]).is_unspecified for i in infos)
 
 
 def coordinator_torch(a) -> str:
@@ -34,17 +43,21 @@ def coordinator_torch(a) -> str:
     return torch_pin(r.stdout.strip())
 
 
-async def serve(a, log=print) -> None:
+async def serve(a, log=print, ready=None) -> None:
     relay = Relay(cap_bytes=int(a.relay_cap_gib * (1 << 30)), pair_s=a.pair_s, log=log)
     inner = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     inner.bind(("127.0.0.1", 0))                    # the HTTP server itself listens on loopback only; the front passes HTTP to it
     front = Front(relay, inner.getsockname(), log=log)
     catalog = json.loads(open(os.path.expanduser(a.catalog)).read()) if a.catalog else []
     st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log,
-               torch=coordinator_torch(a))
+               torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json")
+    if ready is not None:
+        ready(st)
     app = build_app(st)
     # an agent's order poll is a request held open: at SIGTERM the server waits 1 s for such requests, then ends them
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", timeout_graceful_shutdown=1))
+    # proxy_headers off: the front passes bytes as they came, so a Forwarded or X-Forwarded-For header is the caller's own text
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", timeout_graceful_shutdown=1,
+                                           proxy_headers=False, server_header=False))
     binds = [a.bind] + ([] if a.bind.startswith("127.") else ["127.0.0.1"])     # the operator on this host always reaches it on loopback
     for b in binds:
         await front.start(b, a.port)

@@ -17,6 +17,7 @@ PKG = Path(__file__).resolve().parents[1]           # the nocturne package folde
 HERE = Path(__file__).resolve().parent
 HOSTPORT = re.compile(r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]{1,253}):\d{1,5}")
 PLAIN = re.compile(r"[A-Za-z0-9._-]{1,128}")
+RUN_PAGES = ("run_card.html", "timeline.html")       # the pages this code generates; nothing else of a run folder is served
 SKIP_DIRS = ("__pycache__", "results", "static", "live", "prompts", "schema")
 EXTRA_FILES = ("placement/fit.json",)
 _dist: dict = {"key": None, "data": b""}
@@ -81,7 +82,7 @@ PUBLIC_RUN = ("run_id", "session", "date", "ts", "outcome", "model", "mode", "ho
 def public_run(b: dict) -> dict:
     """What the public page shows of one run: a fixed list of fields and the names of its pages. No path, no error text, no log."""
     out = {k: b.get(k) for k in PUBLIC_RUN}
-    out["pages"] = [n for n, has in (("run_card.html", b.get("has_card")), ("timeline.html", b.get("has_timeline"))) if has]
+    out["pages"] = [n for n, has in zip(RUN_PAGES, (b.get("has_card"), b.get("has_timeline"))) if has]
     return out
 
 
@@ -130,10 +131,10 @@ def add_routes(app, st) -> None:
     @app.get("/view/files/{session}/{run_id}/{name}")
     async def run_file(session: str, run_id: str, name: str):
         r = _runs()
-        if r is None or not all(PLAIN.fullmatch(x) for x in (session, run_id, name)) or not name.endswith(".html"):
+        if r is None or not all(PLAIN.fullmatch(x) for x in (session, run_id)) or name not in RUN_PAGES:
             raise HTTPException(404, "no such page")
         d = r[0].run_dir(session, run_id)
         f = d / name if d else None
-        if f is None or not f.is_file():
+        if f is None or f.is_symlink() or not f.is_file() or f.resolve().parent != Path(d).resolve():
             raise HTTPException(404, "no such page")
         return HTMLResponse(f.read_text(errors="replace"))

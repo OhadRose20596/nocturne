@@ -72,16 +72,57 @@ def kill_argv(tag: str, force: bool = False) -> list[str]:
     return ["pkill"] + (["-9"] if force else []) + ["-f", "--", f"--tag {re.escape(tag)}( |$)"]
 
 
-def safe_extract(data: bytes, dest: Path) -> list[str]:
-    """Unpack a tar stream of plain files into dest. Names with a path, links and devices are skipped."""
-    out = []
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
-        for m in tf.getmembers():
+EXTRACT_MEMBERS = 4096
+EXTRACT_BYTES = 2 << 30
+
+
+def rank_files(names: list) -> set:
+    """The files a rank writes into its run folder: its log, its timeline, its sampler rows."""
+    safe = [n.replace("/", "_") for n in names]
+    return {f for n in safe for f in (f"rank_{n}.log", f"timeline_{n}.jsonl.gz", f"samples_rank_{n}.jsonl.gz")}
+
+
+def safe_extract(data: bytes, dest: Path, allow: set | None = None, overwrite: bool = True, extras: Path | None = None,
+                 max_members: int = EXTRACT_MEMBERS, max_bytes: int = EXTRACT_BYTES, refused: list | None = None) -> list[str]:
+    """Unpack a plain tar stream of plain files into dest. Names with a path, links, devices and sparse files are skipped;
+    a compressed stream is not read. The whole archive is checked before a byte is written: more members than max_members,
+    or more bytes after unpacking than max_bytes, and nothing is written (ValueError).
+    `allow`: the only names that go into dest (the files of one host's ranks); every other plain file goes into `extras`
+    (a folder of that host alone) or is skipped. `overwrite` False: a file that exists is kept, in dest and in extras.
+    `refused`: gets (name, reason) for what was not written. Returns the names written into dest."""
+    out, refused = [], refused if refused is not None else []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+        members = tf.getmembers()
+        if len(members) > max_members:
+            raise ValueError(f"the archive holds {len(members)} members, more than {max_members}: nothing was unpacked")
+        plain = []
+        for m in members:
             name = m.name[2:] if m.name.startswith("./") else m.name
-            if not m.isfile() or not name or "/" in name or name.startswith("."):
+            if not m.isfile() or m.type == tarfile.GNUTYPE_SPARSE or getattr(m, "sparse", None) or not name or "/" in name or name.startswith("."):
+                if name not in ("", "."):
+                    refused.append((m.name, "not a plain file with a plain name"))
                 continue
-            (dest / name).write_bytes(tf.extractfile(m).read())
-            out.append(name)
+            plain.append((m, name))
+        total = sum(m.size for m, _ in plain)
+        if total > max_bytes:
+            raise ValueError(f"the archive unpacks to {total} bytes, more than {max_bytes}: nothing was unpacked")
+        for m, name in plain:
+            where = dest if allow is None or name in allow else extras
+            if where is None:
+                refused.append((name, "not a file of this host's ranks"))
+                continue
+            f = where / name
+            if not overwrite and (f.exists() or f.is_symlink()):
+                refused.append((name, "a file of that name exists and is kept"))
+                continue
+            body = tf.extractfile(m).read(m.size + 1)
+            if len(body) != m.size:
+                refused.append((name, "its size is not the size its header names"))
+                continue
+            where.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(body)
+            if where is dest:
+                out.append(name)
     return sorted(out)
 
 
@@ -325,7 +366,7 @@ class Operator:
                 if r.returncode:      # GNU tar ends with 1 when a file changed while it was read; keep what arrived and say so
                     self.log(f"[run] tar on {host} ended with rc {r.returncode}: {r.stderr.decode(errors='replace').strip()[-200:]}")
                 got[host] = safe_extract(r.stdout, self.run_dir)
-            except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:      # a host that fails here must not lose the others
+            except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:      # a host that fails here must not lose the others
                 self.log(f"[run] collecting the run files of {host} failed: {type(e).__name__}: {e}")
                 got[host] = []
         return got

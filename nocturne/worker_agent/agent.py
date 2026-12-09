@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -27,6 +28,7 @@ BACKOFF_MAX_S = 60.0
 START_WAIT_S = 60.0
 PORT_RANGE = (50070, 50078)
 MAP_GRACE_S = 1800.0
+CLOSED_S = 600.0
 NAME_OK = re.compile(r"[^A-Za-z0-9._-]")
 
 
@@ -84,6 +86,30 @@ def tail(path: Path, n: int) -> list:
         return []
 
 
+def worker_key(folder: Path, name: str | None = None) -> str:
+    """The key that binds this worker's name at the tracker: made once, kept in a file only its user can read."""
+    f = Path(folder) / "worker.json"
+    try:
+        v = json.loads(f.read_text())
+        if isinstance(v.get("key"), str) and re.fullmatch(r"[0-9a-f]{64}", v["key"]):
+            if name and v.get("name") != name:
+                _write_private(f, json.dumps(dict(v, name=name)))
+            return v["key"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    key = secrets.token_hex(32)
+    _write_private(f, json.dumps({"key": key, "name": name}))
+    return key
+
+
+def _write_private(f: Path, text: str) -> None:
+    f.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(text)
+
+
 class Agent:
     def __init__(self, tracker: tuple, name: str | None = None, engine_python: str | None = None, root: Path = ROOT, log=print,
                  mapper: PortMapper | None = None, src: str | None = None, map_ports: bool = True):
@@ -91,14 +117,16 @@ class Agent:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cfg = read_config(self.dir / "config.json")
         self.tracker_addr = tracker
-        self.tracker = Tracker(*tracker)
         self.name = NAME_OK.sub("-", name or self.cfg.get("name") or socket.gethostname().split(".")[0])[:64]
+        self.tracker = Tracker(*tracker, key=worker_key(self.dir, self.name))
         self.python = engine_python or self.cfg.get("engine_python") or sys.executable
         self.src = src or str(Path(__file__).resolve().parents[2])         # the folder that holds the nocturne package
         self.log = log
         self.lan = own_addresses(tracker)
         self.observed: str | None = None
-        self.mapper = mapper or PortMapper(str(self.dir / "mappings.json"), manual=self.cfg.get("mapped"), lan=(self.lan or [None])[0], log=log)
+        self.mapper = mapper or PortMapper(str(self.dir / "mappings.json"), manual=self.cfg.get("mapped"), lan=(self.lan or [None])[0], log=log,
+                                           ports=self.port_range())
+        self.closed: dict[str, float] = {}          # job -> when its mappings were removed here: a late mapping order of it is refused
         self.map_ports = bool(map_ports and self.cfg.get("map_ports", True))     # --no-map: this host never asks its router for a mapping
         self.ranks: dict[str, dict] = {}            # tag -> {name: {"proc", "log", "net"}}
         self.bench: subprocess.Popen | None = None
@@ -184,6 +212,7 @@ class Agent:
         os.chmod(d, 0o700)
         p = d / f"{name}.json"
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(net, f)
         return p
@@ -220,17 +249,25 @@ class Agent:
     def do_map_ports(self, a: dict) -> dict:
         if not self.map_ports:
             man = self.mapper.manual
-            return dict(self.mapper.info(), why="port mapping is off on this host",
+            return dict(self.mapper.info(), why="port mapping is off on this host", asked=False,
                         ports={str(p): {"port": p, "public": man.get(p), "backend": "manual" if p in man else None,
                                         "why": None if p in man else "no mapping: port mapping is off on this host (--no-map)"} for p in a["ports"]})
         lo, hi = self.port_range()
-        other = [p for p in a["ports"] if not lo <= p <= hi]
+        other = [p for p in a["ports"] if not lo <= int(p) <= hi]
         if other:               # run ports only: the router is never asked for another port of this host
             raise RuntimeError(f"map_ports: {other} are not run ports of this host ({lo} to {hi}); nothing was mapped")
-        with self.lock:
+        with self.lock:         # the same lock as stop(): an order that waited here while the agent stopped maps nothing
+            if self.stopping.is_set():
+                raise RuntimeError("map_ports: the agent is stopping; nothing was mapped")
+            ago = time.time() - self.closed.get(a["job"], -CLOSED_S)
+            if ago < CLOSED_S:
+                raise RuntimeError(f"map_ports: the mappings of {a['job']} were removed here {ago:.0f} s ago, so this order came late; nothing was mapped")
+            old = self.ranks.get(a["job"]) or {}
+            if old and all(r["proc"].poll() is not None for r in old.values()):
+                self.ranks.pop(a["job"])            # a run of the same name ended here before: its ranks do not end this one's mappings
             self.mapper.observed = self.observed
             got = [self.mapper.add(p, a["job"]) for p in a["ports"]]
-        return dict(self.mapper.info(), ports={str(g["port"]): g for g in got})
+            return dict(self.mapper.info(), ports={str(g["port"]): g for g in got}, router=self.mapper.router_list(a["ports"]))
 
     def port_range(self) -> tuple:
         lo, hi = self.cfg.get("port_range") or PORT_RANGE
@@ -248,20 +285,32 @@ class Agent:
                 else:
                     over, why = self.mapper.clock() - m["t"] > MAP_GRACE_S, f"no rank of its run started within {MAP_GRACE_S:.0f} s"
                 if over:
-                    self.mapper.remove(port)
-                    gone.append(port)
-                    self.log(f"[map] port {port} of {m['job']}: {why}; the mapping is removed")
+                    ok = self.mapper.remove(port)
+                    gone += [port] if ok else []
+                    self.log(f"[map] port {port} of {m['job']}: {why}; the mapping is " + ("removed" if ok else "NOT removed, and is tried again"))
         return gone
 
-    def do_list_ports(self, a: dict) -> dict:      # noqa: ARG002 - reads the router's table, changes nothing
+    def do_list_ports(self, a: dict) -> dict:      # reads the router's table, changes nothing
         if not self.map_ports:
-            return {"backend": None, "list": None, "ours": None, "held": [], "why": "port mapping is off on this host (--no-map): the router is not asked"}
+            return {"backend": None, "list": None, "status": "unavailable", "ours": None, "held": [], "unresolved": [], "ports": {}, "asked": False,
+                    "why": "port mapping is off on this host (--no-map): the router is not asked"}
+        lo, hi = self.port_range()
         with self.lock:
-            return self.mapper.router_list()
+            return self.mapper.router_list([int(p) for p in a.get("ports") or [] if lo <= int(p) <= hi])
+
+    def _close_job(self, job: str) -> None:
+        now = time.time()
+        self.closed = {j: t for j, t in self.closed.items() if now - t < CLOSED_S}
+        self.closed[job] = now
 
     def do_unmap_ports(self, a: dict) -> dict:
+        """Remove the mappings of one job. A port that is mapped for another job is not touched."""
         with self.lock:
-            return {"removed": [p for p in a["ports"] if self.mapper.remove(p)]}
+            job = a.get("job")
+            removed = [p for p in a["ports"] if self.mapper.remove(p, job)]
+            if job:
+                self._close_job(job)
+            return {"removed": removed, "outstanding": self.mapper.outstanding(job) if job else self.mapper.outstanding()}
 
     def do_start_rank(self, a: dict) -> dict:
         self.listen_ok(a["listen"])
@@ -271,6 +320,10 @@ class Agent:
                 os.killpg(self.bench.pid, signal.SIGTERM)
             except OSError:
                 pass
+        lo, hi = self.port_range()
+        if not lo <= int(a["port"]) <= hi or int(((a.get("net") or {}).get("me") or {}).get("port", -1)) != int(a["port"]):
+            raise RuntimeError(f"start_rank: port {a['port']} is not a run port of this host ({lo} to {hi}), or is not the port the rank's "
+                               f"own candidate names; no rank was started")
         d = self.run_dir(a["tag"])
         d.mkdir(parents=True, exist_ok=True)
         net = dict(a["net"], tracker=list(self.tracker_addr))       # the agent's own tracker, whatever the order names
@@ -279,10 +332,14 @@ class Agent:
                 "--device", a["device"], "--name", a["name"], "--tag", a["tag"], "--run-dir", str(d), "--net", str(f)]
         argv += ["--cache-dir", str(self.root / "cache_cold" / a["cold"]) if a.get("cold") else str(self.root / "cache")]
         logp = d / f"rank_{a['name'].replace('/', '_')}.log"
-        out = open(logp, "ab")
-        p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=self.env(), start_new_session=True)
-        out.close()
-        self.ranks.setdefault(a["tag"], {})[a["name"]] = {"proc": p, "log": logp, "net": f}
+        with self.lock:         # the same lock as stop(): a rank is on the list before stop() reads it, or it is not started
+            if self.stopping.is_set():
+                f.unlink(missing_ok=True)
+                raise RuntimeError("start_rank: the agent is stopping; no rank was started")
+            out = open(logp, "ab")
+            p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=self.env(), start_new_session=True)
+            out.close()
+            self.ranks.setdefault(a["tag"], {})[a["name"]] = {"proc": p, "log": logp, "net": f}
         t0 = time.time()
         while time.time() - t0 < START_WAIT_S:
             if p.poll() is not None:
@@ -318,7 +375,8 @@ class Agent:
         ended = self._end_run(a["tag"])
         with self.lock:
             unmapped = self.mapper.remove_job(a["tag"])
-        return {"ended": ended, "unmapped": unmapped}
+            self._close_job(a["tag"])
+            return {"ended": ended, "unmapped": unmapped, "outstanding": self.mapper.outstanding(a["tag"])}
 
     def do_collect(self, a: dict) -> dict:
         """The plain files of the run folder as one tar, sent to the tracker with the job token."""
@@ -349,6 +407,11 @@ class Agent:
             self.log(f"[agent] no inventory from the engine Python {self.python}: {(r.stderr or r.stdout)[-300:]}")
             inv = {"error": "the engine Python did not answer"}
         inv["engine_python"] = self.python
+        try:                # the code this host runs, by hash: the operator refuses a host whose code differs before it maps a port
+            from ..net import code_hashes
+            inv["code"] = code_hashes(Path(self.src) / "nocturne")
+        except OSError as e:
+            inv["code"] = {"error": str(e)}
         return inv
 
     def announce(self) -> dict:
@@ -365,6 +428,8 @@ class Agent:
     def _order(self, o: dict) -> None:
         t0 = time.time()
         try:
+            if self.stopping.is_set():
+                raise RuntimeError("the agent is stopping; the order was not run")
             res, ok = self.execute(o["op"], o.get("args") or {}), True
         except Exception as e:      # noqa: BLE001 - whatever fails is the order's answer
             res, ok = f"{type(e).__name__}: {e}", False
@@ -418,9 +483,14 @@ class Agent:
     def stop(self) -> None:
         """End every rank this agent started and remove every mapping it made."""
         self.stopping.set()
-        for tag in list(self.ranks):
+        with self.lock:             # an order that holds the lock finishes first; one that takes it later sees the flag
+            tags = list(self.ranks)
+        for tag in tags:
             self._end_run(tag, 3.0)
         with self.lock:
-            gone = self.mapper.remove_all()
+            gone, left = self.mapper.remove_all(), self.mapper.outstanding()
         if gone:
             self.log(f"[agent] removed the port mappings of {gone}")
+        if left:
+            self.log(f"[agent] the router did not confirm the removal of {left}: they are on record in {self.mapper.state_path} "
+                     f"and the next start tries again; they end with their lease at the latest")

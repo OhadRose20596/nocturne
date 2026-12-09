@@ -150,9 +150,10 @@ PP 2 of 1.5B bf16, both ranks on the M5, two runs per configuration, mean ms per
 What this shows:
 
 - Tokens are equal in all six runs. Frames and bytes per decode step are 2.0 and 3112 in all six.
-- The relay adds about 0.25 ms to a round trip on loopback and halves the loopback rate. It is one Python process copying bytes.
-- The relayed runs are 2.9 ms per step slower in the mean. Two runs of one configuration differ by up to 2.4 ms, so two runs do not establish the size. The probe predicts about 0.5 ms for the two frames of a step.
-- On a real home link of a few MB/s and tens of ms the relay's own cost is small against the link. What a relayed pair pays there is the second crossing of the tracker host's link. That is for section 3 to measure.
+- The relay adds about 0.25 ms to a round trip on loopback. A relayed probe kept about 62 to 67 percent of the direct rate outbound and about 50 to 55 percent on the return. It is one Python process copying bytes.
+- Against the runs with no tracker, the relayed runs are 2.9 ms per step slower in the mean (2.95 from the unrounded means). Against the runs of the same tracker setup that ended on `lan`, they are 1.5 ms slower. Two runs of one configuration differ by up to 2.4 ms, so two runs do not establish either size. The probe predicts about 0.5 ms for the two frames of a step.
+- These are loopback figures: no byte crossed a physical link. The cost of the relay on a home link is a prediction, not a measurement. A relayed pair with both ends away from the tracker host crosses that host's link twice; a pair with one end on the tracker host crosses it once. That is for section 3 to measure.
+- The second, third and fourth points were reworded on 2026-12-09 after the review (L4). The table is unchanged.
 
 ## 6. A host that only the tracker knows, and the one line join (B2, B8)
 
@@ -256,3 +257,62 @@ Totals on the final code of this section, 2026-12-09 (engine hash `e839b2e4d3824
 No test asks a real router for anything, and none leaves the loopback interface. A run without `--tracker` is untouched: the new code in the engine runs only when the job carries `net`, and the tests of the old gate pass.
 
 Not tested by a test: the tracker option `--engine-python` (checked by hand on the M5, section 8.2). The guard in the coordinator is tested by taking the control link's record away from a rank.
+
+## 9. After the Codex review of `a17024d` (2026-12-09)
+
+The review is `REVIEW_INTERNET.md`: 11 high, 15 medium and 4 low findings. The answer to each finding, with the name of its test, is at the end of that file. This section records the state of the code after the fixes.
+
+**Section 3 has not started and is on hold.** No real router was asked for anything in this work. Every router in the tests is a fake, and the loopback run below asked no router.
+
+### 9.1 What changed in how a run behaves
+
+- **Who may give orders.** The inner HTTP server ignores forwarding headers. A request that the front has no record of is nobody's, never local.
+- **Worker key.** A host name belongs to the first worker key that announced it. Orders, results, heartbeats and uploads of a name need that key. The key is sent in clear text: it is not a sign in (ADR-009).
+- **Run ports.** The whole placement is checked against ports 50070 to 50078 before the job opens and before any router is asked, on the operator's host as on an agent's. A mapper refuses any other port by itself. An outside port that a router grants outside the range is released and declined.
+- **A mapping stays on record until its removal is proven.** The journal is written before the request. A removal that the router does not confirm stays in the journal and is tried again. A renewal that fails keeps the record until the lease ends. No journal file means nothing is outstanding.
+- **Every way out releases.** `hybrid_run` has one guard around the whole run. An error, an interrupt and a normal end all close the job, remove the token files, remove the mappings here and on the agent hosts, read the routers again and write the record. The release runs once, and a step that fails does not stop the others.
+- **The cleanup verdict has three answers.** Clean, not clean, not proven. A table that could not be read whole proves nothing. The table during the run is the control: it must show the mapping, or an empty table after the run proves nothing. A mapping is matched by outside port, protocol, LAN address and inside port, not by its description.
+- **A mapping order that lost its answer.** The operator still unmaps that host and reads its router again. The agent refuses a mapping order for a job that it has unmapped in the last 10 minutes.
+- **The agent and its stop.** A mapping order and the stop take one lock. An order that waited while the agent stopped maps nothing. A rank starts only on the port that its own candidate names.
+- **The link probe** unmaps always, reads the routers after it, keeps the evidence, and exits with code 2 when a mapping is left. It now asks for a mapping for `reverse` as a run does.
+- **Collection.** The operator takes from an agent host only the files of that host's ranks, never replaces a file, and puts anything else under `from_<host>/` or refuses it. Extraction has a budget. The tracker serves `run_card.html` and `timeline.html` of a run and nothing else.
+- **Join and leave.** Leave removes only what the join recorded that it made. With no record it removes nothing. A pid is signalled only when it is the agent. The agent runs with the interpreter that the join checked.
+- **Finality.** A link needs a path record from both of its ends, data links included. Its moment is the later of the two.
+- **Code check.** An agent announces a hash of its engine and of its networking code. The operator refuses a host with other hashes before any port is mapped. **Every guest and agent must join again after this commit.**
+- **The log** of a run holds a summary of each mapping. The router's table and outside address are in `record.json` only.
+
+### 9.2 Deferred, with the reason in the review answers
+
+M1 (handshake deadline, admission limit), M2 (a waiting half of a closed job), M3 (an order can run twice after an agent restart), the rest of M10 (blob quota and expiry), M11 (a budget for benchmark shapes), and the heartbeat half of M5. They are listed as limits in `docs/INTERNET.md` section 12. None of them gives out a job token.
+One of them touches a mapping. With M3 open, an agent that restarts while a `map_ports` order is marked sent can get that order again and map the port a second time, after the run has ended. The agent's sweep removes such a mapping when no rank of its job starts within 30 minutes, and the lease ends it within two hours. For section 3 this means: do not restart an agent during a run, and read the router's table again 30 minutes after a run in which an agent restarted.
+
+### 9.3 The loopback figures of section 5, restated (L4)
+
+- Relay against no tracker: 2.9 ms per decode step in the mean of two runs (2.95 from the unrounded means).
+- Relay against the same tracker setup ending on `lan`: 1.5 ms.
+- A relayed probe kept about 62 to 67 percent of the direct rate outbound and about 50 to 55 percent on the return.
+- All of it is loopback. The cost on a home link is a prediction until section 3 measures it.
+
+### 9.4 Tests after the fixes
+
+Totals on the final code, 2026-12-09, on the M5 (engine hash `5759dbf49612d7bf21199a304c0843dec608b4dc279ef8c19c255ef928f4ac67`, networking code hash `3caecb20a2225e36dfdb31f64075afffe2712aef340e1f826bebe21efd4b972d`):
+
+- `.venv/bin/python -m pytest tests/dashboard tests/placement tests/net tests/tracker tests/bench/test_session11_report.py`: 298 passed (260 before the review).
+- `~/dev/nocturne-torch/bin/python -m pytest tests/bench tests/placement tests/net`: 808 passed, 11 skipped (765 before; the skips are the same ones).
+- `bash -n nocturne/tracker/join.sh` and `bash -n scripts/*.sh`: ok.
+
+Mutation checks, each on a scratch copy that was restored after it:
+
+- H1: with `proxy_headers` on in the inner server, `test_forwarding_headers_do_not_make_an_outside_request_local` fails.
+- H5: with the guard of `hybrid_run.main` switched off, both cases of `test_an_exit_after_mapping_that_no_block_guards_still_releases_everything` fail.
+
+What only a fake has shown, and section 3 must show on a real router: the three answers of the cleanup verdict against a real table, the control read during the run, a removal that a real router confirms, the lifetime a real NAT-PMP router grants, and the answer of a real router to a port that is not mapped.
+
+### 9.5 Two loopback runs on the fixed code
+
+Both on the M5, 2026-12-09, qwen2.5-1.5b-bf16, PP 2, both ranks on mps, working tree on commit `a17024d` with the fixes. Function checks, not result rows. No router was asked: the first run has no tracker, and the second ran with `--paths lan,relay` and an agent started with `--no-map`.
+
+- **`G0_gate_review_r1`, the old gate again.** No tracker, the arguments of `G0_gate_new_r1` (`--subset 4 --tokens 16 --long 1 --fixed 64`). Against `G0_gate_new_r1`: tokens equal (5 prompts, 79 tokens), the frames object equal, 74 decode steps, 2.0 frames and 3112 bytes per decode step, `job.json` and `plan.json` equal apart from the run id. 36 of 40 link counters are equal. The four that differ are the two directions of the one control link, each seen from both ends: 52,609 against 52,612 bytes from the coordinator (the run id in the PLAN frame is 3 characters longer), and 1,524,814 against 1,524,816 from the rank (READY and METRICS_REPLY, JSON text of measured values, as in section 3).
+- **`I0_review_guest_r1`, a host that only the tracker knows.** A scratch tracker on `127.0.0.1:50181` and a scratch agent named `guest`. Completed, 264 tokens, identical to the R0 reference on 2 of 2 prompts and on the long prompt, 2.0 frames and 3112 bytes per decode step. The two prompts it shares with `I0_guest_cold_r1` have equal tokens. Both links stayed on the relay (`lan` failed after 3.01 s, the firewall of section 7). Every link was on its final path 5.68 s before the first request, with a record from both ends of both links. 1.777 GB of weights went through the relay. Three run files of the guest's rank came back through the tracker, and nothing went to `from_guest/`.
+- **On the live tracker of that run:** a poll for the orders of `guest` with no worker key got 403, and so did a poll with another key. The agent announced both code hashes and the operator accepted them. After the run `~/.nocturne/net` on the operator's side was empty (no token file, no peer list). The worker key is in no file of the run folder. The 64 hex strings in `record.json` are hashes of the model, of the engine and of the workload.
+- Not shown by these runs: any mapping, since none was asked. The mapping paths are covered by the tests with fake routers only (section 9.4).

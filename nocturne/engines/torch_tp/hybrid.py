@@ -955,6 +955,18 @@ def net_links(rt: RankRuntime, ep, paths: list) -> dict[int, transport.Link]:
     return net_open(ep, [(g, f"d{min(me, g)}.{max(me, g)}", me > g) for g in sorted(rt.peers())], rt.phase, paths)
 
 
+def missing_link_ends(specs, paths: dict) -> list:
+    """Net mode: the link ends that sent no path record. Every rank reports its end of its control link and of every data
+    link it holds; the coordinator's rank reports its end of every control link."""
+    out = []
+    for s in specs:
+        have = {r.get("link") for r in paths.get(s.name) or []}
+        want = [f"c{g.gid}" for g in specs[1:]] if s.gid == 0 else [f"c{s.gid}"]
+        want += [f"d{min(s.gid, g)}.{max(s.gid, g)}" for g in sorted(needed_peers(s, specs))]
+        out += [f"{s.name} ({link})" for link in want if link not in have]
+    return out
+
+
 RUN_TAG = re.compile(r"[A-Za-z0-9._-]+")
 
 
@@ -1254,7 +1266,7 @@ class Coordinator:
         if errors:
             raise RankFailed("; ".join(errors))
         if self.net:                        # no request before every rank has said which path each of its links took
-            silent = [s.name for s in specs[1:] if not any(r.get("link") == f"c{s.gid}" for r in self.paths.get(s.name) or [])]
+            silent = missing_link_ends(specs, self.paths)      # both ends of every control and data link of the plan
             if silent:
                 raise RankFailed(f"net mode: no path record from {', '.join(silent)}; requests would run on links whose path is unknown")
             log(f"[net] all {sum(len(v) for v in self.paths.values())} link ends are on their final path; no link moves after this")

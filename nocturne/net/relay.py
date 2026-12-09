@@ -5,6 +5,7 @@ Relay: two connections that carry the same job, link id and that job's token are
 pressure and counted per link and direction. A job has a byte cap. The relay never parses what it copies.
 Security: any peer that knows a job token is accepted; deferred by ADR-009. The caller chooses the bind address."""
 import asyncio
+import ipaddress
 import socket
 import time
 
@@ -142,6 +143,17 @@ class Relay:
             w.close()
 
 
+def _wild(bind) -> bool:
+    b = str(bind).strip()
+    if b in ("", "*", "0"):
+        return True
+    try:
+        infos = socket.getaddrinfo(b, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return True
+    return any(ipaddress.ip_address(i[4][0].split("%")[0]).is_unspecified for i in infos)
+
+
 class Front:
     """The one listening port. `http`: (host, port) of the HTTP server behind it, or None for a relay alone.
     `peers` maps the local port of every proxied HTTP connection to the real peer address, for the HTTP application."""
@@ -154,7 +166,7 @@ class Front:
 
     async def start(self, bind: str, port: int):
         """Listen on one more address. Call it once per address chosen on purpose."""
-        if str(bind).strip() in ("", "0.0.0.0", "::", "0"):
+        if _wild(bind):
             raise ValueError("refusing to bind every address: choose the address on purpose (CLAUDE.md rule 7)")
         self.servers.append(await asyncio.start_server(self._on, bind, port, limit=1 << 20))
         return self.servers[-1]

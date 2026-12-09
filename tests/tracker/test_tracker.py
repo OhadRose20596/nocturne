@@ -26,6 +26,7 @@ from ..net.util import free_port
 from .util import TrackerThread
 
 TOKEN = "ab" * 32
+KEY = "cd" * 32                # the worker key of the test's agent side
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -38,7 +39,7 @@ def tt(tmp_path):
 
 @pytest.fixture()
 def tr(tt):
-    c = Tracker("127.0.0.1", tt.port)
+    c = Tracker("127.0.0.1", tt.port, key=KEY)
     yield c
     c.close()
 
@@ -63,13 +64,13 @@ def test_announce_list_and_a_gone_host_stays_listed(tt, tr):
 
 def test_a_host_of_the_registry_is_listed_as_gone_after_a_tracker_restart(tmp_path):
     t = TrackerThread(tmp_path)
-    c = Tracker("127.0.0.1", t.port)
+    c = Tracker("127.0.0.1", t.port, key=KEY)
     announce(c)
     announce(c)                                         # the same inventory again writes no second row
     assert len(c.call("GET", "/api/registry/history/w1")["rows"]) == 1
     t.stop()
     t2 = TrackerThread(tmp_path)
-    c2 = Tracker("127.0.0.1", t2.port)
+    c2 = Tracker("127.0.0.1", t2.port, key=KEY)
     h = c2.hosts()["hosts"]
     assert [(x["host"], x["state"]) for x in h] == [("w1", "gone")] and h[0]["last_seen"] is not None
     assert c2.poll("w1", 0)["announce"] is True         # the agent is told to announce again
@@ -93,7 +94,8 @@ def test_local_means_a_loopback_peer_or_the_bind_address():
     req = lambda host, port: SimpleNamespace(client=SimpleNamespace(host=host, port=port))      # noqa: E731
     assert st.peer(req("127.0.0.1", 4242)) == "84.1.2.3" and not st.is_local(req("127.0.0.1", 4242))     # through the front, from outside
     assert st.is_local(req("127.0.0.1", 4243))                                                          # through the front, from this host's own address
-    assert st.is_local(req("127.0.0.1", 9999))                                                          # straight to the inner server: only this host can
+    assert st.peer(req("127.0.0.1", 9999)) == "unknown" and not st.is_local(req("127.0.0.1", 9999))    # no record at the front: never local
+    assert State(None, None, None).is_local(req("127.0.0.1", 9999))                                     # without a front the transport peer is the peer
     assert not st.is_local(req("10.0.0.7", 1))
 
 
@@ -110,7 +112,14 @@ def test_an_outside_peer_cannot_give_orders_open_jobs_or_read_blobs(tmp_path):
     from nocturne.tracker.app import build_app
     st = State(Registry(str(tmp_path / "r.sqlite")), Relay(), None, blob_dir=str(tmp_path / "b"))
     c = TestClient(build_app(st))                       # its peer is not a loopback address
-    assert c.post("/api/announce", json={"host": "w1"}).status_code == 200
+    assert c.post("/api/announce", json={"host": "w1"}).status_code == 403            # no worker key
+    assert c.post("/api/announce", json={"host": "w1"}, headers={"X-Nocturne-Worker": KEY}).status_code == 200
+    assert c.get("/api/jobs/j").status_code == 403
+    prof = {"host": "w1", "shape_key": "s", "profile": {"x": 1}}
+    assert c.post("/api/registry/profile", json=prof).status_code == 403                  # a profile of a host comes from that host's worker
+    assert c.post("/api/registry/profile", json=prof, headers={"X-Nocturne-Worker": "ef" * 32}).status_code == 403
+    assert c.post("/api/registry/profile", json=prof, headers={"X-Nocturne-Worker": KEY}).status_code == 200
+    assert c.post("/api/registry/link", json={"a": "w1", "b": "w2", "path": "lan", "link": {}}).status_code == 403
     assert c.post("/api/orders", json={"host": "w1", "op": "status", "args": {"tag": "t"}}).status_code == 403
     assert c.post("/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 403
     assert c.delete("/api/jobs/j").status_code == 403
@@ -119,12 +128,97 @@ def test_an_outside_peer_cannot_give_orders_open_jobs_or_read_blobs(tmp_path):
     assert c.get("/api/hosts").status_code == 200       # reading stays open: no sign in (ADR-009)
 
 
+class Outside(dict):
+    """The front's table of real peers, with every proxied connection recorded as one from another network."""
+
+    def __setitem__(self, port, peer):
+        super().__setitem__(port, ("203.0.113.9", peer[1]))
+
+
+FORGED = {"X-Forwarded-For": "127.0.0.1", "X-Forwarded-Port": "50080", "Forwarded": "for=127.0.0.1;proto=http", "X-Real-IP": "127.0.0.1"}
+
+
+def test_forwarding_headers_do_not_make_an_outside_request_local(tt):
+    """The server as `python -m nocturne.tracker` configures it, with a caller that is not on the tracker host."""
+    tt.st.front.peers = Outside()
+    with httpx.Client(trust_env=False, headers=FORGED) as c:
+        for _ in range(2):                              # the second request rides the same connection
+            who = c.get(tt.url + "/api/whoami").json()
+            assert who["observed"] == "203.0.113.9" and who["local"] is False and "bind" not in who
+            assert c.post(tt.url + "/api/orders", json={"host": "w1", "op": "status", "args": {"tag": "t"}}).status_code == 403
+            assert c.post(tt.url + "/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 403
+            assert c.get(tt.url + "/api/jobs/j").status_code == 403
+            assert c.delete(tt.url + "/api/hosts/w1/key").status_code == 403
+            assert c.get(tt.url + "/api/blobs/j/w1").status_code == 403
+
+
+def test_a_request_the_front_has_no_record_of_is_not_local(tt):
+    class Forgetful(dict):
+        def __setitem__(self, port, peer):
+            pass
+
+    tt.st.front.peers = Forgetful()
+    with httpx.Client(trust_env=False, headers=FORGED) as c:
+        who = c.get(tt.url + "/api/whoami").json()
+        assert who["observed"] == "unknown" and who["local"] is False
+        assert c.post(tt.url + "/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 403
+
+
+def test_every_spelling_of_all_addresses_is_refused():
+    for bind in ("0.0.0.0", "::", "0", "", "*", "0x0.0.0.0", "0.0", "::0", "0:0:0:0:0:0:0:0", "000.000.000.000", "localhost", "tracker.example"):
+        assert tracker_main.is_wildcard(bind), bind
+    for bind in ("127.0.0.1", "192.168.1.242", "::1", "fe80::1"):
+        assert not tracker_main.is_wildcard(bind), bind
+
+
+# ---- a worker name belongs to one worker key ---------------------------------------------------------------------------
+def test_a_stranger_who_knows_a_worker_name_gets_no_orders_and_no_job_token(tt, tr):
+    announce(tr)
+    stranger, nokey = Tracker("127.0.0.1", tt.port, key="ef" * 32), httpx.Client(trust_env=False)
+    oid = tr.order("w1", "start_rank", {"tag": "run1", "name": "s1/0", "port": 50071, "device": "cpu", "listen": ["127.0.0.1"], "net": net_block(50071)})
+    for call in (lambda: stranger.poll("w1", 0), lambda: stranger.announce({"host": "w1"}),
+                 lambda: stranger.call("POST", "/api/heartbeat", json={"host": "w1"})):
+        with pytest.raises(TrackerError, match="403"):
+            call()
+    for path, body in (("/api/orders/poll", {"host": "w1", "wait": 0}), ("/api/announce", {"host": "w1"})):
+        r = nokey.post(tt.url + path, json=body)
+        assert r.status_code == 403 and TOKEN not in r.text
+    assert tr.call("GET", f"/api/orders/{oid}")["state"] == "queued"            # nobody but the enrolled worker took it
+    got = tr.poll("w1", 0)["orders"]
+    assert [o["id"] for o in got] == [oid] and got[0]["args"]["net"]["token"] == TOKEN
+    with pytest.raises(TrackerError, match="403"):
+        stranger.result(oid, True, {"pid": 1})                                  # nor can a stranger answer for it
+    assert nokey.post(tt.url + f"/api/orders/{oid}/result", json={"ok": True}).status_code == 403
+    assert tr.result(oid, True, {"pid": 7})["ok"] and tr.call("GET", f"/api/orders/{oid}")["result"] == {"pid": 7}
+
+
+def test_the_name_binding_survives_a_tracker_restart_and_can_be_released(tmp_path):
+    t = TrackerThread(tmp_path)
+    c = Tracker("127.0.0.1", t.port, key=KEY)
+    announce(c)
+    mode = (tmp_path / "registry.sqlite.workers.json").stat().st_mode & 0o777
+    assert mode == 0o600 and KEY not in (tmp_path / "registry.sqlite.workers.json").read_text()        # a digest, not the key
+    t.stop()
+    t2 = TrackerThread(tmp_path)
+    c2, stranger = Tracker("127.0.0.1", t2.port, key=KEY), Tracker("127.0.0.1", t2.port, key="ef" * 32)
+    with pytest.raises(TrackerError, match="403.*another worker"):
+        announce(stranger)                              # the restart did not open the name to the first caller
+    assert announce(c2)["ok"]
+    with pytest.raises(TrackerError, match="403"):
+        stranger.leave("w1")
+    assert c2.leave("w1") == {"ok": True, "released": True} and c2.hosts()["hosts"][0]["state"] == "gone"
+    assert announce(stranger)["ok"]                     # the name is free again
+    assert c2.release_name("w1")["released"] is True    # the operator on the tracker host can free a name too
+    assert announce(c2)["ok"]
+    t2.stop()
+
+
 # ---- the order channel -----------------------------------------------------------------------------------------------
 def test_an_order_reaches_the_poll_at_once_and_its_result_comes_back(tt, tr):
     announce(tr)
     got = {}
     t = threading.Thread(target=lambda: got.update(r=tr2.poll("w1", 5.0)))
-    tr2 = Tracker("127.0.0.1", tt.port)
+    tr2 = Tracker("127.0.0.1", tt.port, key=KEY)
     t0 = time.time()
     t.start()
     time.sleep(0.3)
@@ -165,7 +259,7 @@ def test_only_the_newest_poll_takes_orders_and_a_lost_order_is_sent_again(tt, tr
     from nocturne.tracker import app
     monkeypatch.setattr(app, "REDELIVER_S", 0.3)
     announce(tr)
-    old, new = Tracker("127.0.0.1", tt.port), Tracker("127.0.0.1", tt.port)
+    old, new = Tracker("127.0.0.1", tt.port, key=KEY), Tracker("127.0.0.1", tt.port, key=KEY)
     got = {}
     t1 = threading.Thread(target=lambda: got.update(old=old.poll("w1", 4.0)))
     t1.start()
@@ -202,7 +296,13 @@ def test_job_relay_and_blob_on_one_port(tt, tr):
         got += halves[1].recv(8192)
     st = tr.job("job1")
     assert st["bytes"] == 5000 and st["links"]["d0.1"]["sides"] == ["x", "y"] and "token" not in json.dumps(st)
+    with pytest.raises(TrackerError, match="403.*announce first"):
+        tr.put_blob("job1", "w1", TOKEN, b"tar bytes")          # the job token alone is not enough: the name must be this worker's
+    announce(tr)
     assert tr.put_blob("job1", "w1", TOKEN, b"tar bytes")["bytes"] == 9
+    other = Tracker("127.0.0.1", tt.port, key="ef" * 32)
+    with pytest.raises(TrackerError, match="403.*another worker"):
+        other.put_blob("job1", "w1", TOKEN, b"replaced")       # another worker cannot replace this one's files
     with pytest.raises(TrackerError, match="403"):
         tr.put_blob("job1", "w1", "00" * 32, b"x")
     with pytest.raises(TrackerError, match="403"):
@@ -215,6 +315,9 @@ def test_job_relay_and_blob_on_one_port(tt, tr):
     assert halves[1].recv(16) == b""                    # closing the job closes its links
     for s in halves:
         s.close()
+    with pytest.raises(TrackerError, match="403.*closed"):
+        tr.put_blob("job1", "w1", TOKEN, b"late")               # a closed job takes no more files
+    assert tr.get_blob("job1", "w1") == b"tar bytes"
     assert tr.add_job("job1", TOKEN)["ok"]              # a closed job id can be opened again
 
 
@@ -240,7 +343,7 @@ def test_the_catalog_is_what_a_new_host_is_asked_for(tmp_path):
     cat = tmp_path / "catalog.json"
     cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8}}]))
     t = TrackerThread(tmp_path, catalog=str(cat))
-    c = Tracker("127.0.0.1", t.port)
+    c = Tracker("127.0.0.1", t.port, key=KEY)
     assert [i["shape_key"] for i in announce(c)["want"]] == ["shapeA"]
     c.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default", "profile": {"decode_ms": 1.0}})
     assert announce(c)["want"] == []                    # the record is there and fresh: nothing to measure
@@ -383,7 +486,7 @@ def test_agent_reconnects_after_the_tracker_restarts(tmp_path, monkeypatch):
     a.inventory = {"os": "Test"}
     th = threading.Thread(target=a.serve, daemon=True)
     th.start()
-    c = Tracker("127.0.0.1", port)
+    c = Tracker("127.0.0.1", port, key=KEY)
     end = time.time() + 5
     while not c.hosts()["hosts"] and time.time() < end:
         time.sleep(0.05)
@@ -422,7 +525,7 @@ def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(
     fake.write_text('#!/bin/sh\necho "$@" >> "%s"\necho \'PROFILE_JSON {"decode_ms": 1.5, "device": "cpu"}\'\n' % (tmp_path / "calls"))
     fake.chmod(0o755)
     t = TrackerThread(tmp_path, catalog=str(cat))
-    c = Tracker("127.0.0.1", t.port)
+    c = Tracker("127.0.0.1", t.port, key=KEY)
 
     def start():
         logs = []
@@ -447,3 +550,28 @@ def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(
     assert len((tmp_path / "calls").read_text().splitlines()) == 1
     a2.stop(), th2.join(5)
     t.stop()
+
+
+def test_only_the_two_generated_pages_of_a_run_are_served(tt, tmp_path, monkeypatch):
+    """The review of a17024d, H9: an HTML file that a worker put into a run folder, and a link in the place of a page."""
+    from nocturne.tracker import pages
+    run = tmp_path / "exp" / "runs" / "r1"
+    run.mkdir(parents=True)
+    (run / "run_card.html").write_text("<p>card</p>")
+    (run / "extra.html").write_text("<script>alert(1)</script>")
+    (run / "from_guest").mkdir()
+    (run / "from_guest" / "run_card.html").write_text("<p>theirs</p>")
+    (tmp_path / "secret.html").write_text("<p>elsewhere</p>")
+    (run / "timeline.html").symlink_to(tmp_path / "secret.html")
+
+    class Index:
+        def run_dir(self, session, run_id):
+            return run if (session, run_id) == ("s", "r1") else None
+
+    monkeypatch.setitem(pages._index, "v", (Index(), None, None))
+    with httpx.Client(trust_env=False) as c:
+        ok = c.get(tt.url + "/view/files/s/r1/run_card.html")
+        assert ok.status_code == 200 and ok.text == "<p>card</p>"
+        for name in ("extra.html", "timeline.html", "from_guest", "record.json", "from_guest%2Frun_card.html"):
+            assert c.get(tt.url + f"/view/files/s/r1/{name}").status_code == 404, name
+        assert c.get(tt.url + "/view/files/s/r2/run_card.html").status_code == 404

@@ -96,8 +96,11 @@ def text(pairs: list, ship: list) -> list:
                        f"(nothing when its slice cache holds them)")
     relayed = [p for p in pairs if p["path"] == "relay"]
     if relayed:
-        out.append(f"warning: {len(relayed)} of {len(pairs)} pairs are relayed through the tracker host: every byte of them crosses "
-                   f"the tracker host's own link twice, and the rate above is that link's, not the pair's")
+        far = [p for p in relayed if not p.get("relay_local")]
+        out.append(f"warning: {len(relayed)} of {len(pairs)} pairs are relayed through the tracker host: the rate above is that host's "
+                   f"link, not the pair's own. "
+                   + (f"{len(far)} of them have both ends away from the tracker host: every byte of those crosses its link twice"
+                      if far else "Each has one end on the tracker host itself: its bytes cross that host's link once, as on a direct path"))
     slow = [s for s in ship if s["path"] == "relay" and s["bytes"] >= 5e8]
     if slow:
         out.append("warning: weights go through the relay to " + ", ".join(s["host"] for s in slow)

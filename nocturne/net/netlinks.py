@@ -2,7 +2,8 @@
 pair and each ladder step asked, both ends run linkprobe with only that step on; the result goes to the tracker's
 registry, and --out writes the file `plan --auto --links FILE` reads, with the path a run would take for each pair.
 Run it on the tracker host. Agent hosts get the order probe_link; the others are reached over a shell as before.
-With the step `mapped` on, every host asks its router for a port mapping for the time of the probe (ADR-009).
+With the step `mapped` or `reverse` on, every host asks its router for a port mapping for the time of the probe, as a
+run does (ADR-009). The probe removes it, reads the router again and reports the check; a mapping that is left gives exit code 2.
 Usage: python -m nocturne.net.netlinks --tracker HOST:PORT --hosts a,b[,c] [--paths lan,mapped,reverse,relay] [--mib 2] [--peers FILE] [--out FILE]"""
 import argparse
 import json
@@ -14,6 +15,7 @@ import threading
 import time
 
 from .ladder import STEPS
+from .pathrec import cleanup_text
 
 PORTS = (50077, 50078)      # inside the run port range of an agent (worker_agent.PORT_RANGE): an agent maps no other port
 MARK = "LINK_JSON "
@@ -68,6 +70,7 @@ class Prober:
         from .client import Tracker
         from .netrun import merged_peers
         self.tr, self.log, self.hosts = Tracker(*tracker), log, list(hosts)
+        self.cleanup: list = []     # per probe that asked a router: host, job, ports, the router before, during and after, the check
         self.who = self.tr.whoami()
         if not self.who.get("local"):
             raise RuntimeError(f"run this on the tracker host: {self.tr.base} sees this machine as {self.who.get('observed')}")
@@ -118,21 +121,25 @@ class Prober:
         raise RuntimeError(f"the link probe on {host} gave no result: {(r.stderr or r.stdout).strip()[-300:]}")
 
     def pair(self, a: str, b: str, step: str, mib: int) -> dict:
-        """One pair on one path type: a dials, b accepts. Returns the dialing end's result; raises when the step gives no link."""
-        from .client import TrackerError
+        """One pair on one path type: a dials, b accepts. Returns the dialing end's result; raises when the step gives no link.
+        A probe that asked a router for a mapping removes it, reads the router again and records the check in self.cleanup,
+        whatever the probe itself gave."""
+        from .netrun import mapping_line, operator_leftovers, routers_after, unmap_agents
         job, token, link = f"lp-{secrets.token_hex(4)}", secrets.token_hex(32), f"p{secrets.token_hex(4)}"
+        want_map = step in ("mapped", "reverse")        # the steps for which a run asks its routers (netrun.open_job)
+        if want_map:
+            operator_leftovers(self.log)
         self.tr.add_job(job, token)
-        mappers, mapped_agents = [], []
+        mappers, mapping = {}, {}
         try:
             nets = {}
             for host, port in ((a, PORTS[0]), (b, PORTS[1])):
-                me, note, mapper = self.candidate(host, port, job, step == "mapped")
+                me, note, mapper = self.candidate(host, port, job, want_map)
                 if mapper is not None:
-                    mappers.append(mapper)
-                if step == "mapped" and self.agent(host):
-                    mapped_agents.append((host, port))
+                    mappers[host] = mapper
                 if note:
-                    self.log(f"[links] port mapping on {host}: {json.dumps(note)}")
+                    mapping[host] = note
+                    self.log(f"[links] port mapping on {host}: {mapping_line(note)}")
                 nets[host] = {"job": job, "token": token, "tracker": self.tracker_for(host), "steps": [step], "me": me, "wait_s": 60.0}
             got: dict = {}
 
@@ -151,14 +158,22 @@ class Prober:
                 t.join(120)
             return res
         finally:
-            for host, port in mapped_agents:
+            for fn in (lambda: [mapping[h].update(unmap={"removed": m.remove_all(), "outstanding": m.outstanding()}) for h, m in mappers.items()],
+                       lambda: unmap_agents(mapping, {h for h in mapping if self.agent(h)}, self.tr, job, self.log),
+                       lambda: routers_after(mapping, mappers, self.tr),
+                       lambda: self.tr.close_job(job)):
                 try:
-                    self.tr.run(host, "unmap_ports", {"ports": [port], "job": job}, 60.0)
-                except TrackerError:
-                    pass
-            for m in mappers:
-                m.remove_all()
-            self.tr.close_job(job)
+                    fn()
+                except Exception as e:      # noqa: BLE001 - every step of the end runs
+                    self.log(f"[links] the end of the probe {job}: {type(e).__name__}: {e}")
+            for host, note in sorted(mapping.items()):
+                if "router_before" in note:
+                    c = note.get("cleanup") or {"clean": None, "why": "the router was not read after the probe"}
+                    self.cleanup.append({"host": host, "job": job, "pair": [a, b], "step": step, "ports": note.get("run_ports"), "unmap": note.get("unmap"),
+                                         "error": note.get("error"), "router_before": note.get("router_before"), "router_during": note.get("router_during"),
+                                         "router_after": note.get("router_after"), "cleanup": c})
+                    line = cleanup_text(host, c)
+                    self.log(f"[links] {job}: {line}")
 
     def run(self, steps: list, mib: int = 2) -> dict:
         from .linkprobe import directed
@@ -183,7 +198,8 @@ class Prober:
                 p = res["probe"]
                 self.log(f"[links] {a} - {b} on {step}: round trip {p['rtt_median_ns'] / 1e6:.2f} ms, {p['out']['mb_per_s']:.2f} MB/s out, "
                          f"{p['back']['mb_per_s']:.2f} MB/s back")
-        return {"by_path": by_path, "failed": failed, "s": time.time() - t0, "time": time.time(), "mib": mib, "steps": steps}
+        return {"by_path": by_path, "failed": failed, "s": time.time() - t0, "time": time.time(), "mib": mib, "steps": steps,
+                "cleanup": self.cleanup, "left": [c for c in self.cleanup if c["cleanup"].get("clean") is False]}
 
 
 def main(argv=None) -> int:
@@ -197,6 +213,8 @@ def main(argv=None) -> int:
     ap.add_argument("--mib", type=int, default=2)
     ap.add_argument("--peers", default=str(PEERS))
     ap.add_argument("--out", default=None, help="write the links file for plan --auto --links")
+    ap.add_argument("--cleanup-out", default=None, help="write what every probe that asked a router left: the router's table before, during "
+                                                        "and after, and the check (private: it holds the router's table)")
     ap.add_argument("--peers-out", default=None, help="write peers.yaml merged with the tracker's hosts, for plan --auto --peers")
     ap.add_argument("--profiles-out", default=None, help="write the compute profiles the registry holds, for plan --auto --profiles")
     ap.add_argument("--shape-key", default=None, help="with --profiles-out: the model shape key of the profiles (profile.shape_key)")
@@ -224,9 +242,17 @@ def main(argv=None) -> int:
         note = (f"nocturne.net.netlinks on {time.strftime('%Y-%m-%d %H:%M')}, {a.mib} MiB each way, steps {','.join(steps)}; "
                 f"a relayed link is the tracker host's link, not the pair's own")
         with open(a.out, "w") as f:
-            json.dump(links_file(res["by_path"], steps, note), f, indent=1)
+            json.dump(dict(links_file(res["by_path"], steps, note),
+                           cleanup=[{k: c[k] for k in ("host", "job", "pair", "step", "ports", "cleanup")} for c in res["cleanup"]]), f, indent=1)
         print(f"wrote {a.out}")
-    return 0 if res["by_path"] else 1
+    if a.cleanup_out:
+        with open(a.cleanup_out, "w") as f:
+            json.dump(res["cleanup"], f, indent=1)
+        print(f"wrote {a.cleanup_out}")
+    for c in res["left"]:
+        print(f"warning: the probe {c['job']} ({c['pair'][0]} - {c['pair'][1]} on {c['step']}) left a port mapping on the router of {c['host']} "
+              f"(ports {c['ports']}): remove it by hand; it ends with its lease")
+    return 2 if res["left"] else 0 if res["by_path"] else 1
 
 
 if __name__ == "__main__":

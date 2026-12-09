@@ -76,6 +76,10 @@ class Clock:
         return self.t
 
 
+def state(tmp_path) -> dict:
+    return json.loads((tmp_path / "agent" / "mappings.json").read_text())
+
+
 def mapper(tmp_path, backends, **kw):
     logs = []
     m = PortMapper(str(tmp_path / "agent" / "mappings.json"), backends=backends, lan="192.168.1.9", log=logs.append, **kw)
@@ -122,8 +126,7 @@ def test_add_writes_state_renews_at_half_lease_and_removes(router, tmp_path):
     got = m.add(50071, "job1")
     assert got == {"port": 50071, "public": ["84.228.10.20", 50071], "backend": "natpmp", "why": None}
     assert any("accepts any peer with the job token (ADR-009)" in line for line in m.logs)
-    state = json.loads((tmp_path / "agent" / "mappings.json").read_text())["mappings"]
-    assert [(s["port"], s["outer"], s["backend"], s["job"]) for s in state] == [(50071, 50071, "natpmp", "job1")]
+    assert [(s["port"], s["outer"], s["backend"], s["job"]) for s in state(tmp_path)["mappings"]] == [(50071, 50071, "natpmp", "job1")]
     n = len(router.requests)
     assert m.add(50071, "job2")["public"] == ["84.228.10.20", 50071] and len(router.requests) == n     # known port: the router is not asked again
     assert m.info()["nat"] == "nat" and m.info()["mapped"] == {"50071": ["84.228.10.20", 50071]}
@@ -134,17 +137,47 @@ def test_add_writes_state_renews_at_half_lease_and_removes(router, tmp_path):
     assert m.renew_due() == []                                  # the lease starts again
     m.add(50072, "job2")
     assert m.remove_job("job2") == [50071, 50072] and router.maps == {} and m.active == {}
-    assert json.loads((tmp_path / "agent" / "mappings.json").read_text())["mappings"] == []
+    assert not (tmp_path / "agent" / "mappings.json").exists()         # no file: nothing mapped, nothing unresolved
 
 
-def test_a_failed_renewal_drops_the_mapping(router, tmp_path):
+def test_a_failed_renewal_keeps_the_mapping_on_record_until_its_lease_ends(router, tmp_path):
     clock = Clock()
     m = mapper(tmp_path, [natpmp(router)], clock=clock)
     m.add(50071, "job1")
     router.refuse = 3
     clock.t += 4000
     r = m.renew_due()
-    assert r[0]["renewed"] is False and "result code 3" in r[0]["why"] and m.active == {} and m.info()["mapped"] == {}
+    assert r == [{"port": 50071, "renewed": False, "why": "NAT-PMP: the router refused (result code 3)", "until": 8200.0}]
+    assert m.outstanding() == [50071] and state(tmp_path)["mappings"][0]["port"] == 50071      # the old lease still runs
+    n = len(router.requests)
+    assert m.renew_due() == [] and len(router.requests) == n            # not asked again within a minute
+    clock.t += 61
+    assert m.renew_due()[0]["renewed"] is False and len(router.requests) == n + 1
+    router.refuse = 0
+    clock.t += 61
+    assert m.renew_due() == [{"port": 50071, "renewed": True}] and m.active[50071]["until"] == clock.t + 7200
+    router.refuse = 3
+    clock.t += 7300                                                     # past the end of the lease: the router dropped it
+    assert m.renew_due()[0].get("expired") is True and m.outstanding() == [] and not (tmp_path / "agent" / "mappings.json").exists()
+
+
+def test_a_lost_renewal_answer_may_have_renewed_the_lease(tmp_path):
+    r = FakeNatPmpRouter()
+    clock = Clock()
+    try:
+        m = mapper(tmp_path, [natpmp(r, tries=1)], clock=clock)
+        m.add(50071, "job1")
+        r.silent = True
+        clock.t += 4000
+        got = m.renew_due()
+        assert got[0]["renewed"] is False and got[0]["until"] == clock.t + 7200     # the request may have arrived
+        assert m.remove_job("job1") == [] and m.outstanding("job1") == [50071]      # the release is not confirmed either
+        assert state(tmp_path)["unresolved"][0]["port"] == 50071 and "release failed" in state(tmp_path)["unresolved"][0]["why"]
+        r.silent = False
+        clock.t += 61
+        assert m.settle_unresolved() == [50071] and r.maps == {} and m.outstanding() == []
+    finally:
+        r.stop()
 
 
 def test_a_start_after_a_crash_removes_what_was_left(router, tmp_path):
@@ -156,20 +189,41 @@ def test_a_start_after_a_crash_removes_what_was_left(router, tmp_path):
     assert second.cleanup_stale() == [{"port": 50071, "removed": True}, {"port": 50072, "removed": True}]
     assert router.maps == {} and not (tmp_path / "agent" / "mappings.json").exists()
     assert second.cleanup_stale() == []                         # nothing left to do
-    assert sum("left by an earlier agent" in line for line in second.logs) == 2
+    assert sum("left by an earlier process" in line for line in second.logs) == 2
 
 
 def test_cleanup_reports_a_router_that_is_gone(tmp_path):
     r = FakeNatPmpRouter()
-    m = mapper(tmp_path, [natpmp(r, tries=1)])
+    m = mapper(tmp_path, [natpmp(r, tries=1)], clock=Clock())
     m.add(50071, "job1")
     r.silent = True
     try:
-        out = mapper(tmp_path, [natpmp(r, tries=1)]).cleanup_stale()
+        out = mapper(tmp_path, [natpmp(r, tries=1)], clock=Clock()).cleanup_stale()
     finally:
         r.stop()
-    assert out[0]["removed"] is False and "did not answer" in out[0]["why"]
-    assert not (tmp_path / "agent" / "mappings.json").exists()  # it ends with its lease; the file does not grow old
+    assert out[0]["removed"] is False and "did not answer" in out[0]["why"] and out[0]["until"] == 1000.0 + 7200
+    assert [u["port"] for u in state(tmp_path)["unresolved"]] == [50071]         # the record stays: the next start tries again
+    back = FakeNatPmpRouter()
+    try:
+        again = mapper(tmp_path, [natpmp(back, tries=1)], clock=Clock())
+        assert again.cleanup_stale() == [{"port": 50071, "removed": True}] and back.requests[-1] == ("map", 50071, 0, 0)
+    finally:
+        back.stop()
+    assert not (tmp_path / "agent" / "mappings.json").exists()
+
+
+def test_cleanup_forgets_a_mapping_only_when_its_lease_has_ended(tmp_path):
+    r = FakeNatPmpRouter()
+    clock = Clock()
+    m = mapper(tmp_path, [natpmp(r, tries=1)], clock=clock)
+    m.add(50071, "job1")
+    r.silent = True
+    clock.t += 7201
+    try:
+        out = mapper(tmp_path, [natpmp(r, tries=1)], clock=clock).cleanup_stale()
+    finally:
+        r.stop()
+    assert out[0]["removed"] is False and out[0]["expired"] is True and not (tmp_path / "agent" / "mappings.json").exists()
 
 
 def test_remove_all_at_agent_stop(router, tmp_path):
@@ -251,17 +305,35 @@ class FakeIgd:
 
     def deleteportmapping(self, *a):
         self.calls.append(("del",) + a)
+        if self.delete == "boom":
+            raise Exception("Miniupnpc HTTP error")
+        if not any(e[0] == a[0] and e[1] == a[1] for e in self.table) and self.delete == "strict":
+            raise Exception("NoSuchEntryInArray")
+        if self.delete is False:
+            return False
         self.table = [e for e in self.table if not (e[0] == a[0] and e[1] == a[1])]
         return True
 
     table: list = []
     end = "none"
+    delete = True               # False: a negative answer. "boom": no answer. "strict": error 714 for a port that is not mapped
+    broken_at = None            # the index at which reading the table fails
 
     def getgenericportmapping(self, i):
+        if self.broken_at is not None and i >= self.broken_at:
+            raise Exception("Miniupnpc HTTP error")
         if i < len(self.table):
             return self.table[i]
         if self.end == "raise":
             raise Exception("SpecifiedArrayIndexInvalid")
+        return None
+
+    def getspecificportmapping(self, outer, proto):
+        if self.broken_at is not None:
+            raise Exception("Miniupnpc HTTP error")
+        for e in self.table:
+            if len(e) > 2 and e[0] == outer and e[1] == proto:
+                return (e[2][0], e[2][1], e[3], "1", e[6])
         return None
 
 
@@ -298,7 +370,8 @@ def test_an_odd_table_entry_is_kept_as_text_and_the_list_is_bounded(tmp_path):
     igd = TableIgd()
     igd.table = [("x",)] + [(1000 + i, "TCP", ("192.168.1.2", 1000 + i), "other", "1", "", 0) for i in range(400)]
     got = Upnp(client=igd).list()
-    assert got[0] == {"raw": "('x',)"} and len(got) == 256
+    assert got["list"][0] == {"raw": "('x',)"} and len(got["list"]) == 256
+    assert got["status"] == "partial" and "longer than 256" in got["why"]         # a clipped table is never called complete
 
 
 def test_natpmp_has_no_list_and_says_so(router, tmp_path):
@@ -359,3 +432,174 @@ def test_upnp_is_tried_first_and_natpmp_second(router, tmp_path):
 
     m = mapper(tmp_path, [Dead(), natpmp(router)])
     assert m.add(50071, "job1")["backend"] == "natpmp"
+
+
+# ---- the review of a17024d: run ports only (H3), an honest table (H6), no lost record (H7) ----------------------------
+def test_a_port_outside_the_run_range_never_reaches_the_router(router, tmp_path):
+    m = mapper(tmp_path, [natpmp(router)])
+    for port in (50079, 50069, 22, 8095):
+        got = m.add(port, "job1")
+        assert got["public"] is None and got["backend"] is None and "is not a run port (50070 to 50078); the router was not asked" in got["why"]
+    assert router.requests == [] and m.outstanding() == [] and not (tmp_path / "agent" / "mappings.json").exists()
+    assert m.add(50078, "job1")["public"] == ["84.228.10.20", 50078]
+    narrow = mapper(tmp_path, [natpmp(router)], ports=(50071, 50071))
+    assert narrow.add(50072, "job1")["public"] is None and narrow.add(50071, "job1")["public"]
+
+
+def test_an_outside_port_the_router_offers_outside_the_range_is_released_and_declined():
+    import tempfile
+    from pathlib import Path
+    r = FakeNatPmpRouter(shift=1000)
+    try:
+        m = mapper(Path(tempfile.mkdtemp()), [natpmp(r)])
+        got = m.add(50071, "job1")
+        assert got["public"] is None and "outside port 51071, which is not a run port" in got["why"] and "it was released" in got["why"]
+        assert r.maps == {} and r.requests[-1] == ("map", 50071, 0, 0) and m.outstanding() == [] and m.info()["mapped"] == {}
+    finally:
+        r.stop()
+
+
+def test_the_lifetime_the_router_gives_sets_the_renewal(tmp_path):
+    class Short(FakeNatPmpRouter):
+        def _run(self):
+            while not self.stopping:
+                try:
+                    data, addr = self.s.recvfrom(64)
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    return
+                if data[1] == 0:
+                    self.s.sendto(struct.pack("!BBHI", 0, 128, 0, 1) + socket.inet_aton(self.external), addr)
+                    continue
+                _, inner, outer, life = struct.unpack("!HHHI", data[2:12])
+                self.requests.append(("map", inner, outer, life))
+                self.s.sendto(struct.pack("!BBHIHHI", 0, 130, 0, 1, inner, inner if life else 0, min(life, 600)), addr)
+
+    r, clock = Short(), Clock()
+    try:
+        m = mapper(tmp_path, [natpmp(r)], clock=clock)
+        m.add(50071, "job1")
+        assert m.active[50071]["lease_s"] == 600 and m.active[50071]["until"] == 1600.0
+        clock.t += 299
+        assert m.renew_due() == []
+        clock.t += 2
+        assert m.renew_due() == [{"port": 50071, "renewed": True}]          # at half of the 600 s the router gave, not of 7200
+    finally:
+        r.stop()
+
+
+def test_natpmp_removal_needs_the_routers_confirmation():
+    class Liar(FakeNatPmpRouter):
+        def _run(self):
+            while not self.stopping:
+                try:
+                    data, addr = self.s.recvfrom(64)
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    return
+                _, inner, outer, life = struct.unpack("!HHHI", data[2:12])
+                self.s.sendto(struct.pack("!BBHIHHI", 0, 130, 0, 1, inner, inner, 7200), addr)      # answers a removal with a mapping
+
+    r = Liar()
+    try:
+        with pytest.raises(MapError, match="does not confirm the removal of port 50071"):
+            natpmp(r).remove(50071)
+    finally:
+        r.stop()
+
+
+@pytest.mark.parametrize("delete", [False, "boom"])
+def test_a_failed_upnp_removal_is_reported_kept_and_tried_again(tmp_path, delete):
+    igd, clock = TableIgd(), Clock()
+    m = mapper(tmp_path, [Upnp(client=igd)], clock=clock)
+    m.add(50071, "job1")
+    igd.delete = delete
+    assert m.remove_job("job1") == [] and m.outstanding("job1") == [50071] and m.active == {}       # not reported as removed
+    assert any("port 50071: NOT removed at the router" in line for line in m.logs)
+    lst = m.router_list([50071])
+    assert lst["held"] == [] and [u["port"] for u in lst["unresolved"]] == [50071] and lst["ports"]["50071"]["entry"]["lan"] == "192.168.1.9"
+    assert [u["port"] for u in state(tmp_path)["unresolved"]] == [50071]
+    assert m.remove_all() == []                                                                     # still failing: still on record
+    igd.delete = True
+    second = mapper(tmp_path, [Upnp(client=igd)], clock=clock)                                      # a later start retries from the journal
+    assert second.cleanup_stale() == [{"port": 50071, "removed": True}]
+    assert not [e for e in igd.table if e[0] == 50071] and not (tmp_path / "agent" / "mappings.json").exists()
+
+
+def test_a_mapping_that_is_already_gone_counts_as_removed(tmp_path):
+    igd = TableIgd()
+    igd.delete = "strict"
+    m = mapper(tmp_path, [Upnp(client=igd)])
+    m.add(50071, "job1")
+    igd.table = igd.table[:1]                                   # the router dropped it by itself
+    assert m.remove(50071) is True and m.outstanding() == []
+
+
+def test_a_request_with_no_clear_answer_is_on_record_and_settled(tmp_path):
+    class Lossy(TableIgd):
+        """The mapping is made, and the answer is lost."""
+        def addportmapping(self, *a):
+            super().addportmapping(*a)
+            raise Exception("Miniupnpc HTTP error")
+
+    igd = Lossy()
+    m = mapper(tmp_path, [Upnp(client=igd)])
+    got = m.add(50071, "job1")
+    assert got["public"] is None and not [e for e in igd.table if e[0] == 50071]            # found at the router and removed
+    assert m.outstanding() == [] and not (tmp_path / "agent" / "mappings.json").exists()
+    igd.table.append((50072, "TCP", ("192.168.1.30", 50072), "other", "1", "", 0))          # another host's mapping on a run port
+    assert m.add(50072, "job1")["public"] is None and [e for e in igd.table if e[0] == 50072 and e[2][0] == "192.168.1.30"]
+    igd.delete = "boom"
+    assert m.add(50073, "job1")["public"] is None and m.outstanding() == [50073]             # made, not removable: kept on record
+    assert "not known to be removed" in state(tmp_path)["unresolved"][0]["why"]
+
+
+def test_a_crash_between_the_request_and_the_answer_leaves_a_name(tmp_path):
+    class Dies(TableIgd):
+        def addportmapping(self, *a):
+            super().addportmapping(*a)
+            raise KeyboardInterrupt
+
+    igd = Dies()
+    m = mapper(tmp_path, [Upnp(client=igd)])
+    with pytest.raises(KeyboardInterrupt):
+        m.add(50071, "job1")
+    assert [u["port"] for u in state(tmp_path)["unresolved"]] == [50071]
+    igd.__class__ = TableIgd
+    assert mapper(tmp_path, [Upnp(client=igd)]).cleanup_stale() == [{"port": 50071, "removed": True}] and len(igd.table) == 1
+
+
+def test_a_table_that_could_not_be_read_is_not_an_empty_table(tmp_path):
+    igd = TableIgd()
+    igd.broken_at = 0
+    m = mapper(tmp_path, [Upnp(client=igd)])
+    got = m.router_list([50071])
+    assert got["status"] == "unavailable" and got["list"] == [] and "reading entry 0 failed" in got["why"]
+    assert got["ports"]["50071"]["entry"] is None and "HTTP error" in got["ports"]["50071"]["why"]
+    igd.broken_at = 1
+    assert m.router_list()["status"] == "partial"
+    igd.broken_at = None
+    assert m.router_list([50071])["status"] == "complete" and m.router_list([50071])["ports"]["50071"] == {"outer": 50071, "entry": None, "why": None}
+
+
+def test_a_table_that_hides_a_held_mapping_is_partial(tmp_path):
+    class Blind(TableIgd):
+        """The router answers "no more entries" where its table goes on (a timeout looks the same to miniupnpc)."""
+        def getgenericportmapping(self, i):
+            return self.table[i] if i < 1 else None
+
+    m = mapper(tmp_path, [Upnp(client=Blind())])
+    m.add(50071, "job1")
+    got = m.router_list([50071])
+    assert got["status"] == "partial" and "does not show the mapping of [50071]" in got["why"] and got["held"] == [50071]
+    assert got["ports"]["50071"]["entry"]["desc"] == "nocturne"                 # the call for the one port still sees it
+
+
+def test_removal_by_job_leaves_another_jobs_mapping(router, tmp_path):
+    m = mapper(tmp_path, [natpmp(router)])
+    m.add(50071, "job1")
+    assert m.remove(50071, "job0") is False and m.outstanding() == [50071] and 50071 in router.maps
+    assert m.add(50071, "job2")["public"] and any("job2 takes the mapping over" in line for line in m.logs)
+    assert m.remove(50071, "job1") is False and m.remove(50071, "job2") is True and router.maps == {}

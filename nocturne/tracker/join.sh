@@ -23,48 +23,69 @@ while [ $# -gt 0 ]; do
 done
 say() { printf '%s\n' "[nocturne] $*"; }
 size_of() { if [ -e "$1" ]; then du -sh "$1" 2>/dev/null | cut -f1; else echo "0"; fi; }
+made() { [ -f "$MARK" ] && { grep -q "^made_$1=1\$" "$MARK" || grep -q '^made_root=1$' "$MARK"; }; }
+flag() { if [ -e "$2" ]; then echo "made_$1=0"; else echo "made_$1=1"; fi; }
+started() { ps -p "$1" -o lstart= 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; }
+is_agent() {
+  if [ -f "$AGENT/agent.start" ]; then [ -n "$(started "$1")" ] && [ "$(started "$1")" = "$(cat "$AGENT/agent.start")" ]
+  else ps -p "$1" -o command= 2>/dev/null | grep -q 'nocturne\.worker_agent'; fi
+}
 stop_agent() {
   if [ -f "$AGENT/agent.pid" ]; then
     pid="$(cat "$AGENT/agent.pid")"
     case "$pid" in ''|*[!0-9]*) pid="" ;; esac
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      n=0
-      while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 40 ]; do sleep 0.5; n=$((n + 1)); done
-      if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
-      say "stopped the worker agent (pid $pid)"
+      if is_agent "$pid"; then
+        kill "$pid" 2>/dev/null || true
+        n=0
+        while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 40 ]; do sleep 0.5; n=$((n + 1)); done
+        if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+        say "stopped the worker agent (pid $pid)"
+      else
+        say "pid $pid of an old pid file is another process now, not the worker agent: it is left alone"
+      fi
     fi
-    rm -f "$AGENT/agent.pid"
+    rm -f "$AGENT/agent.pid" "$AGENT/agent.start"
   fi
+}
+drop() {
+  if [ ! -e "$2" ] && [ ! -L "$2" ]; then return 0; fi
+  if made "$1"; then say "removing $3$2 ($(size_of "$2"))"; rm -rf "$2"; else say "kept $2: it was here before the join"; fi
 }
 
 if [ "$MODE" = leave ]; then
-  if [ ! -d "$ROOT" ]; then say "nothing to remove: $ROOT does not exist"; exit 0; fi
+  if [ ! -f "$MARK" ]; then
+    say "nothing to remove: there is no record of a join on this machine ($MARK)."
+    say "this script removes only what its own join made, so it removes nothing here"
+    exit 0
+  fi
   stop_agent
   if [ -x "$PY" ] && [ -d "$ROOT/src/nocturne" ]; then
-    PYTHONPATH="$ROOT/src" "$PY" -m nocturne.worker_agent --cleanup 2>&1 | sed 's/^/[nocturne] /' || true
-  fi
-  made_cache=0; made_runs=0
-  if [ -f "$MARK" ]; then
-    if grep -q '^made_cache=1$' "$MARK"; then made_cache=1; fi
-    if grep -q '^made_runs=1$' "$MARK"; then made_runs=1; fi
-  fi
-  for d in venv src uv bin net; do
-    if [ -e "$ROOT/$d" ]; then say "removing $ROOT/$d ($(size_of "$ROOT/$d"))"; rm -rf "${ROOT:?}/$d"; fi
-  done
-  for d in cache cache_cold; do
-    if [ -e "$ROOT/$d" ]; then
-      if [ "$made_cache" = 1 ]; then say "removing the slice cache $ROOT/$d ($(size_of "$ROOT/$d"))"; rm -rf "${ROOT:?}/$d"
-      else say "kept $ROOT/$d: it was here before the join"; fi
+    PYTHONPATH="$ROOT/src" "$PY" -m nocturne.worker_agent --cleanup --tracker "$TRACKER" 2>&1 | sed 's/^/[nocturne] /' || true
+    if [ -f "$AGENT/mappings.json" ] && grep -q '"port"' "$AGENT/mappings.json"; then
+      say "your router did not confirm that a port mapping of a run is gone ($AGENT/mappings.json names the port)."
+      say "nothing else is removed yet, so that this line can try again: run it once more in a few minutes."
+      say "the mapping ends by itself within two hours at the latest, and the line then removes everything"
+      exit 1
     fi
-  done
-  if [ -e "$ROOT/runs" ]; then
-    if [ "$made_runs" = 1 ]; then say "removing the run files $ROOT/runs ($(size_of "$ROOT/runs"))"; rm -rf "${ROOT:?}/runs"
-    else say "kept $ROOT/runs: it was here before the join"; fi
   fi
-  if [ -e "$AGENT" ]; then say "removing $AGENT"; rm -rf "$AGENT"; fi
+  drop venv "${ROOT:?}/venv" ""
+  drop uv "${ROOT:?}/uv" ""
+  drop net "${ROOT:?}/net" ""
+  if made src; then drop src "${ROOT:?}/src" ""; else drop src_nocturne "${ROOT:?}/src/nocturne" ""; fi
+  if made bin; then drop bin "${ROOT:?}/bin" ""
+  elif made bin_uv; then say "removing $ROOT/bin/uv"; rm -f "${ROOT:?}/bin/uv" "${ROOT:?}/bin/uvx"
+  elif [ -e "$ROOT/bin" ]; then say "kept $ROOT/bin: it was here before the join"; fi
+  drop cache "${ROOT:?}/cache" "the slice cache "
+  drop cache_cold "${ROOT:?}/cache_cold" "the slice cache "
+  drop runs "${ROOT:?}/runs" "the run files "
+  if made agent; then say "removing $AGENT"; rm -rf "${AGENT:?}"
+  else
+    rm -f "$AGENT/agent.pid" "$AGENT/agent.start" "$AGENT/agent.out" "$AGENT/agent.log" "$AGENT/worker.json" "$AGENT/mappings.json" "$AGENT/mappings.json.tmp" "$MARK"
+    say "kept $AGENT: it was here before the join (the join's own files in it are removed)"
+  fi
   if rmdir "$ROOT" 2>/dev/null; then say "removed $ROOT: nothing of Nocturne is left on this machine"
-  else say "left in $ROOT (it was here before the join): $(ls -A "$ROOT" | tr '\n' ' ')"; fi
+  else say "left in $ROOT: $(ls -A "$ROOT" | tr '\n' ' ')"; fi
   exit 0
 fi
 
@@ -83,15 +104,20 @@ if [ -z "$TORCH" ]; then
 fi
 say "tracker: http://$TRACKER   install folder: $ROOT   no sudo, no Remote Login, no ssh key"
 if ! curl -fsS --max-time 15 "http://$TRACKER/healthz" >/dev/null; then say "the tracker at $TRACKER does not answer"; exit 1; fi
-had_root=0; had_cache=0; had_runs=0
-if [ -d "$ROOT" ]; then had_root=1; fi
-if [ -d "$ROOT/cache" ]; then had_cache=1; fi
-if [ -d "$ROOT/runs" ]; then had_runs=1; fi
-mkdir -p "$AGENT" "$ROOT/bin" "$ROOT/src"
-chmod 700 "$AGENT"
 if [ ! -f "$MARK" ]; then
-  { echo "made_root=$((1 - had_root))"; echo "made_cache=$((1 - had_cache))"; echo "made_runs=$((1 - had_runs))"; echo "tracker=$TRACKER"; } > "$MARK"
+  if [ -e "$ROOT/src/nocturne" ] || [ -e "$ROOT/venv" ]; then
+    say "$ROOT/src/nocturne or $ROOT/venv is here already and no join of this script made it: nothing is replaced."
+    say "move it away, then join again"
+    exit 1
+  fi
+  NEW="$(flag root "$ROOT"; for d in venv src uv bin net cache cache_cold runs agent; do flag "$d" "$ROOT/$d"; done; echo "made_src_nocturne=1"; echo "tracker=$TRACKER")"
+  mkdir -p "$AGENT"
+  if printf '%s\n' "$NEW" | grep -q '^made_agent=1$'; then chmod 700 "$AGENT"; fi
+  printf '%s\n' "$NEW" > "$MARK"
+elif ! grep -q '^made_venv=' "$MARK" && ! grep -q '^made_src_nocturne=' "$MARK"; then
+  echo "made_src_nocturne=1" >> "$MARK"
 fi
+mkdir -p "$ROOT/bin" "$ROOT/src"
 stop_agent
 export UV_PYTHON_INSTALL_DIR="$ROOT/uv/python" UV_CACHE_DIR="$ROOT/uv/cache" UV_NO_PROGRESS=1
 UV="$(command -v uv 2>/dev/null || true)"
@@ -100,6 +126,7 @@ if [ -z "$UV" ]; then
   say "downloading uv (the Python installer) into $ROOT/bin; no shell profile is changed"
   curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$ROOT/bin" sh >/dev/null
   UV="$ROOT/bin/uv"
+  if ! grep -q '^made_bin_uv=1$' "$MARK"; then echo "made_bin_uv=1" >> "$MARK"; fi
 fi
 T0="$(date +%s)"
 if [ ! -x "$PY" ]; then
@@ -113,14 +140,16 @@ HAVE="$("$PY" -c 'import torch; print(torch.__version__.split("+")[0])' 2>/dev/n
 if [ "$HAVE" != "$TORCH" ]; then say "torch ${HAVE:-none} is installed, the coordinator runs $TORCH: not joining"; exit 1; fi
 say "torch $HAVE: the same version as the coordinator"
 say "fetching the engine and the agent from the tracker"
-rm -rf "$ROOT/src/nocturne"
+if made src_nocturne; then rm -rf "${ROOT:?}/src/nocturne"
+elif [ -e "$ROOT/src/nocturne" ]; then say "$ROOT/src/nocturne was here before the join and is not replaced: move it away, then join again"; exit 1; fi
 curl -fsS --max-time 120 "http://$TRACKER/dist/nocturne.tar.gz" | tar -xzf - -C "$ROOT/src"
-set -- --tracker "$TRACKER"
+set -- --tracker "$TRACKER" --engine-python "$PY"
 if [ -n "$NAME" ]; then set -- "$@" --name "$NAME"; fi
 if [ -n "$NOMAP" ]; then set -- "$@" --no-map; fi
 PYTHONPATH="$ROOT/src" nohup "$PY" -u -m nocturne.worker_agent "$@" >> "$AGENT/agent.out" 2>&1 &
 PID=$!
 echo "$PID" > "$AGENT/agent.pid"
+started "$PID" > "$AGENT/agent.start"
 if [ "$OS" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
   nohup caffeinate -dimsu -w "$PID" >/dev/null 2>&1 &
   say "this Mac stays awake while the agent runs (caffeinate, it ends with the agent)"

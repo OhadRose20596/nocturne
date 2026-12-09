@@ -34,7 +34,7 @@ class TrackerThread:
 
     def _run(self):
         asyncio.set_event_loop(self.loop)
-        self.task = self.loop.create_task(tracker_main.serve(self.a, log=lambda *_: None))
+        self.task = self.loop.create_task(tracker_main.serve(self.a, log=lambda *_: None, ready=lambda st: setattr(self, "st", st)))
         try:
             self.loop.run_until_complete(self.task)
         except (asyncio.CancelledError, Exception):      # noqa: BLE001

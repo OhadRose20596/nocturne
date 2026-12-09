@@ -2,6 +2,9 @@
 No sign in: any peer may announce, poll and post results; security is deferred by ADR-009. Giving orders, opening a job
 and reading a collected file are possible only from the tracker host itself (a loopback peer, or the bind address)."""
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import secrets
 import time
@@ -25,7 +28,7 @@ TRACKER_VERSION = 1
 class State:
     def __init__(self, reg: Registry, relay, front=None, poll_s: float = POLL_S, gone_s: float = GONE_S, blob_dir: str = "~/.nocturne/tracker/blobs",
                  catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print,
-                 torch: str | None = None):
+                 torch: str | None = None, keys_path: str | None = None):
         self.reg, self.relay, self.front, self.log = reg, relay, front, log
         self.poll_s, self.gone_s = float(poll_s), float(gone_s)
         self.blob_dir = Path(os.path.expanduser(blob_dir))
@@ -40,6 +43,52 @@ class State:
         self.poll_gen: dict[str, int] = {}
         self.done: dict[str, asyncio.Event] = {}
         self.t0 = time.time()
+        self.keys_path = Path(os.path.expanduser(keys_path)) if keys_path else None
+        self.keys: dict[str, str] = self._load_keys()       # host name -> sha256 of the key of the worker that holds the name
+
+    # ---- which worker is asking --------------------------------------------------------------------------------------
+    def _load_keys(self) -> dict:
+        try:
+            v = json.loads(self.keys_path.read_text()) if self.keys_path else {}
+        except (OSError, ValueError):
+            v = {}
+        return {str(k): str(h) for k, h in v.items()} if isinstance(v, dict) else {}
+
+    def _save_keys(self) -> None:
+        if self.keys_path is None:
+            return
+        self.keys_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.keys_path.with_name(self.keys_path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.keys, f)
+        os.replace(tmp, self.keys_path)
+
+    def need_worker(self, request: Request, host: str, enroll: bool = False) -> None:
+        """A host name belongs to the first worker key that announced it. Orders, results, heartbeats and uploads of
+        that name are open to that key alone. The key travels in clear text: this is not a sign in (ADR-009), it keeps
+        a stranger who only knows a name away from the name's orders and from the job token inside them."""
+        key = str(request.headers.get("x-nocturne-worker") or "")
+        if order_rules.TOKEN.fullmatch(key) is None:
+            raise HTTPException(403, "a worker key is needed (header X-Nocturne-Worker, 64 hex digits)")
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        have = self.keys.get(host)
+        if have is None:
+            if not enroll:
+                raise HTTPException(403, f"no worker is enrolled under the name {host}: announce first")
+            self.keys[host] = digest
+            self._save_keys()
+            self.log(f"[tracker] the name {host} now belongs to one worker key")
+        elif not hmac.compare_digest(have, digest):
+            raise HTTPException(403, f"the name {host} belongs to another worker: join under another name (--name), or have the operator "
+                                     f"release it on the tracker host")
+
+    def forget(self, host: str) -> bool:
+        had = self.keys.pop(host, None) is not None
+        if had:
+            self._save_keys()
+        self.live.pop(host, None)
+        return had
 
     # ---- who is asking -----------------------------------------------------------------------------------------------
     def peer(self, request: Request) -> str:
@@ -48,8 +97,10 @@ class State:
         c = request.client
         if c is None:
             return "unknown"
-        if self.front is not None and address_kind(c.host) == "loopback" and c.port in self.front.peers:
-            return self.front.peers[c.port][0]
+        if self.front is not None:      # every request comes through the front; one it has no record of is nobody's, never local
+            if address_kind(c.host) == "loopback" and c.port in self.front.peers:
+                return self.front.peers[c.port][0]
+            return "unknown"
         return c.host
 
     def is_local(self, request: Request) -> bool:
@@ -138,7 +189,6 @@ async def _body(request: Request, limit: int) -> bytes:
 async def _json(request: Request, limit: int = MAX_BODY) -> dict:
     body = await _body(request, limit)
     try:
-        import json
         v = json.loads(body or b"{}")
     except ValueError as e:
         raise HTTPException(400, f"not JSON: {e}") from e
@@ -172,6 +222,7 @@ def build_app(st: State) -> FastAPI:
     async def announce(request: Request):
         b = await _json(request)
         host, observed, now = _host(b.get("host")), st.peer(request), time.time()
+        st.need_worker(request, host, enroll=True)
         addrs = b.get("addrs") if isinstance(b.get("addrs"), dict) else {}
         inv = dict(b.get("inventory") if isinstance(b.get("inventory"), dict) else {}, host=host, agent_version=b.get("agent_version"),
                    addrs=addrs, observed=observed)
@@ -191,6 +242,7 @@ def build_app(st: State) -> FastAPI:
         host = _host(b.get("host"))
         if host not in st.live:
             return {"ok": False, "announce": True}
+        st.need_worker(request, host)
         st.seen(host)
         if isinstance(b.get("state"), dict):
             st.live[host]["state"] = b["state"]
@@ -203,6 +255,7 @@ def build_app(st: State) -> FastAPI:
         host = _host(b.get("host"))
         if host not in st.live:
             return {"announce": True, "orders": []}
+        st.need_worker(request, host)
         st.seen(host)
         if isinstance(b.get("state"), dict):
             st.live[host]["state"] = b["state"]
@@ -237,10 +290,26 @@ def build_app(st: State) -> FastAPI:
         o = st.orders.get(oid)
         if o is None or o["state"] != "sent":
             raise HTTPException(404, "no such order waiting for a result")
+        st.need_worker(request, o["host"])
         o["state"], o["result"], o["t_done"] = ("done" if b.get("ok") else "failed"), b.get("result"), time.time()
         st.seen(o["host"])
         st.done[oid].set()
         return {"ok": True}
+
+    @app.post("/api/leave")
+    async def leave(request: Request):
+        """A worker gives its name back (the leave half of the join script)."""
+        b = await _json(request)
+        host = _host(b.get("host"))
+        if host not in st.keys:
+            return {"ok": True, "released": False}
+        st.need_worker(request, host)
+        return {"ok": True, "released": st.forget(host)}
+
+    @app.delete("/api/hosts/{host}/key")
+    async def release_name(host: str, request: Request):
+        st.need_local(request)
+        return {"ok": True, "released": st.forget(_host(host))}
 
     @app.get("/api/hosts")
     async def hosts():
@@ -288,7 +357,8 @@ def build_app(st: State) -> FastAPI:
         return {"ok": True, "cap_bytes": st.relay.jobs[job]["cap"]}
 
     @app.get("/api/jobs/{job}")
-    async def job_stats(job: str):
+    async def job_stats(job: str, request: Request):
+        st.need_local(request)
         s = st.relay.stats(job)
         if s is None:
             raise HTTPException(404, "no such job")
@@ -307,10 +377,14 @@ def build_app(st: State) -> FastAPI:
     async def put_blob(job: str, host: str, request: Request):
         order_rules.tag(job, "job"), _host(host)
         j = st.relay.jobs.get(job)
-        import hmac
         if j is None or not hmac.compare_digest(str(request.headers.get("x-nocturne-token") or "").encode(), j["token"].encode()):
             raise HTTPException(403, "no such job, or the wrong token")
+        if j["closed"]:
+            raise HTTPException(403, "the job is closed")
+        st.need_worker(request, host)
         data = await _body(request, MAX_BLOB)
+        if st.relay.jobs.get(job) is not j or j["closed"]:      # closed while the upload was on its way
+            raise HTTPException(403, "the job is closed")
         d = st.blob_dir / job
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{host}.tar").write_bytes(data)
@@ -331,6 +405,8 @@ def build_app(st: State) -> FastAPI:
         b = await _json(request)
         if not isinstance(b.get("profile"), dict):
             raise HTTPException(400, "profile: a dict is needed")
+        if not st.is_local(request):
+            st.need_worker(request, _host(b.get("host")))
         rid = st.reg.put_profile(_host(b.get("host")), order_rules.tag(b.get("shape_key"), "shape key"), str(b.get("mode") or "default")[:64],
                                  b["profile"], source=f"agent@{st.peer(request)}")
         return {"ok": True, "id": rid}
@@ -340,6 +416,8 @@ def build_app(st: State) -> FastAPI:
         b = await _json(request)
         if not isinstance(b.get("summary"), dict):
             raise HTTPException(400, "summary: a dict is needed")
+        if not st.is_local(request):
+            st.need_worker(request, _host(b.get("host")))
         return {"ok": True, "id": st.reg.put_device_summary(_host(b.get("host")), b["summary"], source=f"agent@{st.peer(request)}")}
 
     @app.post("/api/registry/link")
@@ -347,6 +425,7 @@ def build_app(st: State) -> FastAPI:
         b = await _json(request)
         if b.get("path") not in PATHS or not isinstance(b.get("link"), dict):
             raise HTTPException(400, f"path: one of {PATHS}; link: a dict")
+        st.need_local(request)          # links are measured by the operator's prober
         return {"ok": True, "id": st.reg.put_link(_host(b.get("a")), _host(b.get("b")), b["link"], path=b["path"], source=f"agent@{st.peer(request)}")}
 
     @app.get("/api/registry/profiles")

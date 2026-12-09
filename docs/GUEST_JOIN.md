@@ -48,6 +48,7 @@ Everything is inside one folder, `~/.nocturne`. Nothing else is touched. No shel
 | Model weights, when a run uses your machine | `~/.nocturne/cache` | the size of the model part you hold |
 
 One process runs: the worker agent. It makes outbound connections to the tracker only. It opens no port by itself.
+On its first start it makes a random key (`~/.nocturne/agent/worker.json`). The tracker gives orders for your machine's name only to the holder of that key.
 It does three kinds of things when the tracker asks: measure your machine (a short benchmark), start and stop the model process of a run, and send back the log files of that run.
 It cannot run a shell command. The list of things it can do is fixed in the code you installed.
 
@@ -61,7 +62,8 @@ During a run macOS may show: "Do you want the application Python to accept incom
 ## Your router
 
 During a run, the agent asks your home router to forward one port to your machine (UPnP or NAT-PMP, the way a BitTorrent client does).
-It removes the forward when the run ends, when the agent stops, and on its next start after a crash.
+It asks only for the ports of a run (50070 to 50078), never for another port of your machine.
+It removes the forward when the run ends, when the agent stops, and on its next start after a crash. A forward your router does not confirm as removed stays written in `~/.nocturne/agent/mappings.json` and is tried again.
 Many routers refuse, and that is fine: the run then uses another path.
 If you do not want your router to be asked at all, join with `--no-map`.
 
@@ -76,8 +78,10 @@ It is read only. Your machine appears under "Workers" a few seconds after you jo
 curl -fsSL http://TRACKER:PORT/join | bash -s -- --leave
 ```
 
-It stops the agent, removes any port forward the agent made, and deletes `~/.nocturne` with the weights. It prints every folder it removes.
-After it, nothing of Nocturne is left on your machine. If the tracker is off, the line cannot fetch the script. Then stop the agent by hand and delete the folder:
+It stops the agent, removes any port forward the agent made, gives your machine's name back to the tracker, and deletes what the join made, with the weights. It prints every folder it removes.
+It removes only what the join made. The join writes down which folders it created (`~/.nocturne/agent/joined.env`). A folder that was in `~/.nocturne` before you joined stays, with everything in it. On a machine that never joined, the line removes nothing.
+If your router did not confirm that a port forward is gone, the line says so and stops before it deletes anything. Run it again a few minutes later. A forward ends by itself within two hours.
+After it, nothing of Nocturne is left on your machine. If the tracker is off, the line cannot fetch the script. Then stop the agent by hand and delete the folder (only if the whole folder is the join's):
 
 ```bash
 kill "$(cat ~/.nocturne/agent/agent.pid)"

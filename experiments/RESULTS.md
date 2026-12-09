@@ -1036,3 +1036,10 @@ Function checks after Ohad's answers before section 3 (2026-12-09, M5, loopback,
 |---|---|---|---|---|---|---|---|
 | I0_final_r1 | `--tracker --paths lan,relay` | lan, lan | 0.0014, 0.0012 | 5.23 | 472, 471 | yes, 4 of 4 | 2.0, 3112 |
 | I0_final_relay_r1 | `--tracker --paths relay` | relay, relay | stayed, stayed | 3.59 | 1,582,988, 1,226,742 | yes, 4 of 4 | 2.0, 3112 |
+
+Function checks after the fixes for the Codex review of `a17024d` (2026-12-09, M5, loopback, torch engine, working tree on commit `a17024d`, engine hash `5759dbf49612`; qwen2.5-1.5b-bf16, PP 2, both ranks on mps). Not result rows. No router was asked. Record: `experiments/session14_trust/VERIFY_INTERNET.md` section 9.
+
+| run | options | what it checks | outcome |
+|---|---|---|---|
+| G0_gate_review_r1 | no tracker, `--subset 4 --tokens 16 --long 1 --fixed 64` | The old gate against `G0_gate_new_r1` | completed; tokens equal (79), 2.0 frames and 3112 bytes per decode step, 36 of 40 link counters equal; the four that differ are the control link (the run id is 3 characters longer; READY and METRICS_REPLY text differ by 2 bytes) |
+| I0_review_guest_r1 | `--tracker 127.0.0.1:50181 --paths lan,relay --cold-cache --timeline --subset 2 --tokens 16 --fixed 256` | The second rank on a host known only to the tracker, with the worker key and the code hash check | completed; 264 tokens, identical to the R0 reference; both links on the relay, final 5.68 s before the first request; 1.777 GB shipped through the relay; a poll for the guest's orders without its key got 403 |

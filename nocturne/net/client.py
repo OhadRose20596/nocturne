@@ -22,10 +22,11 @@ def parse(addr: str) -> tuple:
 
 
 class Tracker:
-    def __init__(self, host: str, port: int, timeout: float = 20.0):
+    def __init__(self, host: str, port: int, timeout: float = 20.0, key: str | None = None):
+        """`key`: the worker key of an agent; it rides on every request and binds the agent's name to it at the tracker."""
         self.host, self.port = host, int(port)
         self.base = f"http://{'[' + host + ']' if ':' in host else host}:{self.port}"
-        self.http = httpx.Client(base_url=self.base, timeout=timeout, trust_env=False)
+        self.http = httpx.Client(base_url=self.base, timeout=timeout, trust_env=False, headers={"X-Nocturne-Worker": key} if key else None)
 
     def call(self, method: str, path: str, timeout: float | None = None, **kw):
         try:
@@ -46,6 +47,9 @@ class Tracker:
 
     def result(self, order_id: str, ok: bool, result) -> dict:
         return self.call("POST", f"/api/orders/{order_id}/result", json={"ok": ok, "result": result})
+
+    def leave(self, host: str) -> dict:
+        return self.call("POST", "/api/leave", json={"host": host})
 
     def put_blob(self, job: str, host: str, token: str, data: bytes) -> dict:
         return self.call("PUT", f"/api/blobs/{job}/{host}", timeout=600.0, content=data, headers={"X-Nocturne-Token": token})
@@ -77,6 +81,10 @@ class Tracker:
         if o["state"] != "done":
             raise TrackerError(f"order {op} on {host}: {o['state']}: {str(o.get('result'))[:400]}")
         return o["result"]
+
+    def release_name(self, host: str) -> dict:
+        """Tracker host only: free a worker name, so that another worker key may announce under it."""
+        return self.call("DELETE", f"/api/hosts/{host}/key")
 
     def add_job(self, job: str, token: str, cap_bytes: int | None = None) -> dict:
         return self.call("POST", "/api/jobs", json={"job": job, "token": token, "cap_bytes": cap_bytes})

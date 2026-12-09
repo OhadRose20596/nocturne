@@ -209,37 +209,152 @@ def _entry(port, desc="nocturne"):
     return {"outer": port, "proto": "TCP", "lan": "192.168.1.9", "inner": port, "desc": desc, "lease_s": 7200}
 
 
-def _note(after, held=(), before=None, why=None):
-    return {"backend": "upnp", "run_ports": [50071, 50072],
-            "router_before": {"list": before if before is not None else [_entry(6881, "console")], "ours": [], "held": []},
-            "router_after": {"list": after, "ours": None if after is None else [e for e in after if e["desc"] == "nocturne"], "held": list(held), "why": why}}
+def _table(lst, held=(), why=None, status=None, ports=None, unresolved=()):
+    return {"list": lst, "ours": None if lst is None else [e for e in lst if e.get("desc") == "nocturne"], "held": list(held), "why": why,
+            "status": status or ("complete" if lst is not None else "unavailable"), "ports": ports or {}, "unresolved": list(unresolved)}
+
+
+def _note(after, held=(), before=None, why=None, mapped=(50071, 50072), during="shown", **kw):
+    """A host that mapped `mapped` and whose table showed them during the run (the control), unless `during` says otherwise."""
+    before = before if before is not None else [_entry(6881, "console")]
+    n = {"backend": "upnp", "run_ports": [50071, 50072], "router_before": _table(before),
+         "ports": {str(p): (["84.228.10.20", p] if p in mapped else "no mapping: the router refused") for p in (50071, 50072)},
+         "router_after": _table(after, held, why, **kw)}
+    if during == "shown":
+        n["router_during"] = _table(before + [_entry(p) for p in mapped], held=mapped)
+    elif during is not None:
+        n["router_during"] = during
+    return n
 
 
 def test_cleanup_check_passes_only_when_no_port_of_the_run_is_left():
     from nocturne.net.pathrec import cleanup_check
     ok = cleanup_check(_note([_entry(6881, "console")]))
     assert ok["clean"] is True and ok["left"] == [] and (ok["entries_before"], ok["entries_after"], ok["ours_after"]) == (1, 1, 0)
+    assert ok["control"] is True and ok["mapped"] == [50071, 50072] and ok["status_after"] == "complete"
     left = cleanup_check(_note([_entry(6881, "console"), _entry(50072)]))
     assert left["clean"] is False and left["left"] == [50072]
     assert cleanup_check(_note([_entry(6881, "console")], held=[50071]))["clean"] is False          # the process still holds one
     other = cleanup_check(_note([_entry(50099)]))                # a mapping of another job on this router is not this run's
     assert other["clean"] is True and other["ours_after"] == 1
-    nolist = cleanup_check(_note(None, why="NAT-PMP has no call that lists the router's mappings (RFC 6886)"))
-    assert nolist["clean"] is None and nolist["left"] is None and nolist["why"].startswith("NAT-PMP")
+    nolist = cleanup_check(_note(None, why="NAT-PMP has no call that lists the router's mappings (RFC 6886)", during=None))
+    assert nolist["clean"] is None and nolist["left"] == [] and nolist["why"].startswith("NAT-PMP")
+
+
+def test_an_incomplete_table_never_certifies_a_cleanup():
+    """The review of a17024d, H6: a timeout on the first entry, a clipped table, a rewritten description, a held port."""
+    from nocturne.net.pathrec import cleanup_check, cleanup_text
+    timeout = cleanup_check(_note([], status="unavailable", why="UPnP: reading entry 0 failed (timeout)"))
+    assert timeout["clean"] is None and "reading entry 0 failed" in timeout["why"] and cleanup_text("a", timeout).startswith("warning: ")
+    clipped = cleanup_check(_note([_entry(6881, "console")], status="partial", why="the table is longer than 256 entries: the rest was not read"))
+    assert clipped["clean"] is None and "longer than 256" in clipped["why"]
+    renamed = cleanup_check(_note([_entry(6881, "console"), _entry(50071, "router-renamed-it")]))        # known by its port and address, not its text
+    assert renamed["clean"] is False and renamed["left"] == [50071]
+    held = cleanup_check(_note(None, held=[50071], why="NAT-PMP has no call that lists the router's mappings (RFC 6886)", during=None))
+    assert held["clean"] is False and held["held_after"] == [50071]                    # a held port fails the cleanup with no table at all
+    text = cleanup_text("a", held)
+    assert text.startswith("warning: host a still has a port mapping of this run on its router (ports [50071])") and "holds no mapping" not in text
+    unresolved = cleanup_check(_note([_entry(6881, "console")], unresolved=[{"port": 50072, "outer": 50072, "why": "release failed", "until": 9.0}]))
+    assert unresolved["clean"] is False and unresolved["unresolved_after"] == [50072]
+    blind = cleanup_check(_note([_entry(6881, "console")], during=_table([_entry(6881, "console")], held=(50071, 50072))))
+    assert blind["clean"] is None and blind["control"] is False and "did not show this run's mappings while the run held them" in blind["why"]
+    nothing = cleanup_check(_note([_entry(6881, "console")], mapped=(), during=None))
+    assert nothing["clean"] is True and nothing["mapped"] == [] and "(nothing was mapped)" in cleanup_text("a", nothing)
+
+
+def test_one_call_per_port_can_stand_in_for_a_table_that_is_not_complete():
+    from nocturne.net.pathrec import cleanup_check
+    q = lambda e=None, why=None: {"outer": 50071, "entry": e, "why": why}      # noqa: E731
+    each = {"50071": q(), "50072": dict(q(), outer=50072)}
+    during = _table([_entry(6881, "console")], held=(50071, 50072), status="partial",
+                    ports={"50071": q(_entry(50071)), "50072": dict(q(_entry(50072)), outer=50072)})
+    ok = cleanup_check(_note([], status="partial", why="reading entry 3 failed", ports=each, during=during))
+    assert ok["clean"] is True and ok["control"] is True
+    one = cleanup_check(_note([], status="partial", why="reading entry 3 failed", ports=dict(each, **{"50072": q(why="timeout")}), during=during))
+    assert one["clean"] is None
+    still = cleanup_check(_note([], status="partial", why="x", ports=dict(each, **{"50071": q(_entry(50071))}), during=during))
+    assert still["clean"] is False and still["left"] == [50071]
+
+
+def test_a_request_without_an_answer_keeps_the_duty_and_is_never_called_clean():
+    """H4: the operator never learned what was mapped. Every run port is watched, and absence proves nothing."""
+    from nocturne.net.pathrec import cleanup_check
+    n = {"run_ports": [50071, 50072], "error": "map_ports: no result within 90 s", "router_before": _table([_entry(6881, "console")]),
+         "router_after": _table([_entry(6881, "console")])}
+    c = cleanup_check(n)
+    assert c["clean"] is None and c["unknown"] is True and "got no answer" in c["why"]
+    n["router_after"] = _table([_entry(6881, "console"), _entry(50072, "other text")])
+    assert cleanup_check(n)["clean"] is False and cleanup_check(n)["left"] == [50072]
+    del n["router_after"]
+    assert cleanup_check(n)["clean"] is None and "not read after the run" in cleanup_check(n)["why"]
+
+
+def test_a_host_that_never_asks_its_router_is_clean_without_a_table():
+    from nocturne.net.pathrec import cleanup_check, cleanup_text
+    off = {"backend": None, "list": None, "status": "unavailable", "held": [], "asked": False, "why": "port mapping is off on this host (--no-map)"}
+    c = cleanup_check({"run_ports": [50071], "ports": {"50071": "no mapping: port mapping is off on this host (--no-map)"},
+                       "router_before": off, "router_after": off})
+    assert c["clean"] is True and cleanup_text("guest", c) == "router of guest: never asked (port mapping is off on this host)"
 
 
 def test_the_log_and_the_markdown_show_the_cleanup():
     from nocturne.net.pathrec import cleanup_check, paths_text, router_md, warnings
-    good, bad, unknown = _note([_entry(6881, "console")]), _note([_entry(50071)]), _note(None, why="NAT-PMP has no list")
-    for n in (good, bad, unknown):
+    good, bad = _note([_entry(6881, "console")]), _note([_entry(50071)])
+    unknown, none = _note(None, why="NAT-PMP has no list", during=None), _note(None, why="no router answered", mapped=(), during=None)
+    for n in (good, bad, unknown, none):
         n["cleanup"] = cleanup_check(n)
-    net = {"paths": [], "mapping": {"a": good, "b": bad, "c": unknown, "d": {"note": "by hand"}}}
+    net = {"paths": [], "mapping": {"a": good, "b": bad, "c": unknown, "d": {"note": "by hand"}, "e": none}}
     lines = paths_text(net)
     assert "router of a: 1 mappings before the run, 1 after, none of this run left" in lines
     assert any(x.startswith("warning: host b still has a port mapping of this run on its router (ports [50071])") for x in lines)
-    assert "router of c: its table cannot be listed (NAT-PMP has no list); this process holds no mapping" in lines
-    assert len(warnings(net)) == 1
+    assert ("warning: router of c: the removal of this run's mappings is not proven (NAT-PMP has no list); "
+            "the process that asked holds no mapping and none is unresolved") in lines
+    assert "router of e: no mapping was made, and its table could not be read (no router answered)" in lines
+    assert len(warnings(net)) == 2
     md = "\n".join(router_md(net, "N1"))
     assert "**N1, host a** (upnp; run ports 50071, 50072): cleanup clean." in md and "**N1, host b**" in md and "cleanup NOT clean, still mapped: [50071]." in md
-    assert "cleanup unknown (NAT-PMP has no list)." in md and "| after | no list: NAT-PMP has no list | | | | |" in md and "host d" not in md
+    assert "cleanup not proven (NAT-PMP has no list)." in md and "| after | no list: NAT-PMP has no list | | | | |" in md and "host d" not in md
+    assert "| during | 50071 | TCP | 192.168.1.9:50071 | nocturne | 7200 |" in md
     assert "| before | 6881 | TCP | 192.168.1.9:6881 | console | 7200 |" in md
+
+
+# ---- the review of a17024d, M9: the moment of a link is the later of its two ends, and both ends must be there ---------
+def _two_ends(coordinator_end, rank_end):
+    from nocturne.net.pathrec import pair_paths
+    walk = lambda dialed, final: {"link": "d0.1", "path": "lan", "dialed": dialed, "host": "h", "peer": "p", "steps": [], "relay_mono_ns": 100,      # noqa: E731
+                                  "final_mono_ns": final}
+    planned = [{"gid": 0, "name": "s0/0", "host": "m5"}, {"gid": 1, "name": "s1/0", "host": "guest"}]
+    clock = {"s1/0": {"start": {"offset_mono_ns": 0}}}
+    paths = {k: [walk(d, v)] for k, d, v in (("s0/0", False, coordinator_end), ("s1/0", True, rank_end)) if v is not None}
+    return pair_paths(paths, planned, None, None, clock)
+
+
+def test_a_link_is_final_when_its_later_end_is():
+    from nocturne.net.pathrec import final_text, finality
+    paths = _two_ends(215, 200)                     # the dialing end was done at 200, the other end at 215, the first request at 210
+    p = paths[0]
+    assert (p["final_mono_ns"], p["stamped_by"], p["ends"], p["ends_timed"], p["dialed_by"]) == (215, "s0/0", 2, 2, "h")
+    f = finality(paths, [{"t0_mono_ns": 210}])
+    assert f["before_first_request"] is False and f["last_final_mono_ns"] == 215 and f["gap_s"] < 0
+    assert "took its final path" in final_text({"final": f}) and "not valid" in final_text({"final": f})
+    assert finality(_two_ends(200, 205), [{"t0_mono_ns": 210}])["before_first_request"] is True
+
+
+def test_a_link_with_one_end_on_record_cannot_pass_the_check():
+    from nocturne.net.pathrec import final_text, finality
+    paths = _two_ends(None, 200)
+    assert paths[0]["ends"] == 1
+    f = finality(paths, [{"t0_mono_ns": 210}])
+    assert f["before_first_request"] is False and f["links_with_one_end"] == ["d0.1"] and f["gap_s"] > 0
+    text = final_text({"final": f})
+    assert text.startswith("the moment of the final path is not known from both ends of d0.1") and "does not prove" in text
+
+
+def test_the_relay_warning_of_a_plan_says_which_link_the_bytes_cross():
+    """The review of a17024d, L4: a pair with one end on the tracker host crosses that host's link once, not twice."""
+    lines = paths.text(paths.pair_table(STAGES, "m5", LINKS), [])
+    w = next(x for x in lines if x.startswith("warning: 2 of 3 pairs"))
+    assert "1 of them have both ends away from the tracker host: every byte of those crosses its link twice" in w
+    near = {k: v for k, v in LINKS.items() if "pc" not in k}
+    w = next(x for x in paths.text(paths.pair_table(STAGES[:2], "m5", near), []) if x.startswith("warning: 1 of 1 pairs"))
+    assert "cross that host's link once" in w and "twice" not in w

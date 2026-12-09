@@ -441,6 +441,21 @@ def first_div(a: list[int], b: list[int]) -> int:
 
 
 def main(argv=None) -> int:
+    """Every way out of a run in net mode, also an exception or an interrupt, removes its port mappings, closes its job
+    at the tracker and saves the record: the guard is set before the first of them is asked for."""
+    guard: dict = {}
+    exc = None
+    try:
+        return _main(argv, guard)
+    except BaseException as e:      # noqa: BLE001 - also KeyboardInterrupt and SystemExit: they are raised again below
+        exc = e
+        raise
+    finally:
+        if guard.get("end") is not None:
+            guard["end"](exc)
+
+
+def _main(argv, guard: dict) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--placement", default=None)
     ap.add_argument("--auto", action="store_true", help="plan the placement here (docs/PLANNER.md): needs --hosts and --model in place of "
@@ -631,8 +646,6 @@ def main(argv=None) -> int:
         else:
             op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir,
                           cold_cache=a.cold_cache)
-        if a.tracker and a.auto:    # the merged peer list of the plan was a private file: the operator has read it
-            Path(a.peers).unlink(missing_ok=True)
     except PlanError as e:
         rec["outcome"], rec["error"] = "plan_rejected", str(e)
         log(f"[run] the placement is rejected: {e}")
@@ -643,14 +656,20 @@ def main(argv=None) -> int:
         log(f"[run] setup failed: {rec['error']}")
         save()
         return 4
+    finally:
+        if a.tracker and a.auto:    # the merged peer list of the plan was a private file: read or not, it does not stay
+            Path(a.peers).unlink(missing_ok=True)
     import socket
     rec["model"] = {"key": op.placement.model, "dir": op.model_dir}
     rec["coordinator"] = {"host": op.coord, "hostname": op.peer(op.coord).get("host"), "operator_hostname": socket.gethostname().split(".")[0],
                           "remote": bool(op.peer(op.coord).get("ssh")), "run_dir": op.host_dir(op.coord)}
+    net_done = []
+
     def net_end(crec=None) -> None:
-        """Net mode: close the job at the tracker and write record.json `network`. Called on every way out."""
-        if not a.tracker:
+        """Net mode: close the job at the tracker and write record.json `network`. Called on every way out, and run once."""
+        if not a.tracker or net_done:
             return
+        net_done.append(True)
         try:
             rec["network"] = op.finish((crec or {}).get("paths"), rec.get("planned"), rec.get("link_counters"), (crec or {}).get("clock"),
                                        (crec or {}).get("requests"))
@@ -661,6 +680,26 @@ def main(argv=None) -> int:
             rec["network"] = {"error": f"{type(e).__name__}: {e}"}
             log(f"[net] closing the job failed: {rec['network']['error']}")
 
+    def last_way_out(exc) -> None:
+        """A way out that did not pass net_end: an exception outside the guarded blocks, or an interrupt."""
+        if not a.tracker or net_done:
+            return
+        if exc is not None:
+            if rec.get("outcome") in (None, "completed"):
+                rec["outcome"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
+                rec["error"] = f"the operator ended before the run did: {type(exc).__name__}: {exc}"
+            log(f"[run] {type(exc).__name__}: {exc}; ending the run: ranks stopped, port mappings removed, job closed")
+            try:
+                op.stop()
+            except Exception as e:      # noqa: BLE001
+                log(f"[run] stop: {e}")
+        net_end()
+        try:
+            save()
+        except Exception as e:      # noqa: BLE001
+            log(f"[run] the record was not saved: {e}")
+
+    guard["end"] = last_way_out     # set before the first resource of net mode is asked for
     hostpre = host_preflight(op, a, log, shape=model_shape(op, auto, log) if op.shared_ram_hosts() else None)
     if hostpre["hosts"]:
         rec["host_probe"] = hostpre["hosts"]
@@ -690,7 +729,7 @@ def main(argv=None) -> int:
     job = op.job(workload["prompts"] if workload else load_prompts(a.subset, a.tokens, a.long, a.fixed), force=a.force,
                  mps_fraction_cap=a.mps_fraction_cap,
                  reduce_dtype=a.reduce_dtype, timeline=a.timeline, tokenizer_dir=a.tokenizer_dir, dtype=a.dtype,
-                 verify_cache=a.verify_cache, slots=a.slots, prefill_chunk=a.prefill_chunk, tp_interleave=a.tp_interleave,
+                 verify_cache=a.verify_cache or a.ship_only, slots=a.slots, prefill_chunk=a.prefill_chunk, tp_interleave=a.tp_interleave,
                  async_send=a.async_send, **extra)
     meta = {q["id"]: q for q in job["prompts"]}
     # what the run is asked to do, whatever named it (a file, the arguments, a prompt list of the dashboard)
