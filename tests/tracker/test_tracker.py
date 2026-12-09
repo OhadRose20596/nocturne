@@ -1,0 +1,388 @@
+"""The tracker (announce, gone hosts, the order channel, who may give orders, jobs, blobs, the registry API, the pages)
+and the worker agent against it (orders, reconnect, a lost order). Run: .venv/bin/python -m pytest tests/tracker"""
+import hashlib
+import io
+import json
+import socket
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from nocturne.net import handshake
+from nocturne.net.client import Tracker, TrackerError
+from nocturne.net.handshake import pack
+from nocturne.tracker import pages
+from nocturne.tracker.app import State
+from nocturne.worker_agent.agent import Agent
+
+from ..net.util import free_port
+from .util import TrackerThread
+
+TOKEN = "ab" * 32
+REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture()
+def tt(tmp_path):
+    t = TrackerThread(tmp_path)
+    yield t
+    t.stop()
+
+
+@pytest.fixture()
+def tr(tt):
+    c = Tracker("127.0.0.1", tt.port)
+    yield c
+    c.close()
+
+
+def announce(tr, host="w1", **kw):
+    return tr.announce({"host": host, "agent_version": 1, "inventory": {"os": "Darwin", "ram_gb": 16}, "addrs": {"lan": ["192.168.1.9"]}, **kw})
+
+
+# ---- hosts -----------------------------------------------------------------------------------------------------------
+def test_announce_list_and_a_gone_host_stays_listed(tt, tr):
+    r = announce(tr)
+    assert r["ok"] and r["observed"] == "127.0.0.1" and r["poll_s"] == 2.0 and r["gone_s"] == 1.5 and r["want"] == []
+    h = tr.hosts()["hosts"]
+    assert [(x["host"], x["state"]) for x in h] == [("w1", "online")] and h[0]["inventory"]["ram_gb"] == 16 and h[0]["addrs"]["lan"] == ["192.168.1.9"]
+    time.sleep(1.8)
+    h = tr.hosts()["hosts"]
+    assert [(x["host"], x["state"]) for x in h] == [("w1", "gone")] and h[0]["silent_s"] > 1.5          # shown as gone, not deleted
+    assert tr.call("POST", "/api/heartbeat", json={"host": "w1"})["ok"]
+    assert tr.hosts()["hosts"][0]["state"] == "online"
+    assert tr.call("POST", "/api/heartbeat", json={"host": "nobody"}) == {"ok": False, "announce": True}
+
+
+def test_a_host_of_the_registry_is_listed_as_gone_after_a_tracker_restart(tmp_path):
+    t = TrackerThread(tmp_path)
+    c = Tracker("127.0.0.1", t.port)
+    announce(c)
+    announce(c)                                         # the same inventory again writes no second row
+    assert len(c.call("GET", "/api/registry/history/w1")["rows"]) == 1
+    t.stop()
+    t2 = TrackerThread(tmp_path)
+    c2 = Tracker("127.0.0.1", t2.port)
+    h = c2.hosts()["hosts"]
+    assert [(x["host"], x["state"]) for x in h] == [("w1", "gone")] and h[0]["last_seen"] is not None
+    assert c2.poll("w1", 0)["announce"] is True         # the agent is told to announce again
+    t2.stop()
+
+
+def test_bad_names_and_bodies_are_refused(tt, tr):
+    for body in ({"host": "a b"}, {"host": "../x"}, {"host": ""}, {}):
+        with pytest.raises(TrackerError, match="400"):
+            tr.call("POST", "/api/announce", json=body)
+    r = httpx.post(tt.url + "/api/announce", content=b"not json", trust_env=False)
+    assert r.status_code == 400
+
+
+# ---- who may give orders ---------------------------------------------------------------------------------------------
+def test_local_means_a_loopback_peer_or_the_bind_address():
+    front = SimpleNamespace(peers={4242: ("84.1.2.3", 5555), 4243: ("192.168.1.242", 6000)})
+    st = State(None, None, front, own_addrs={"192.168.1.242"})
+    req = lambda host, port: SimpleNamespace(client=SimpleNamespace(host=host, port=port))      # noqa: E731
+    assert st.peer(req("127.0.0.1", 4242)) == "84.1.2.3" and not st.is_local(req("127.0.0.1", 4242))     # through the front, from outside
+    assert st.is_local(req("127.0.0.1", 4243))                                                          # through the front, from this host's own address
+    assert st.is_local(req("127.0.0.1", 9999))                                                          # straight to the inner server: only this host can
+    assert not st.is_local(req("10.0.0.7", 1))
+
+
+def test_the_front_keeps_the_real_peer_for_the_application(tt):
+    with httpx.Client(trust_env=False) as c:
+        r = c.get(tt.url + "/api/whoami").json()
+    assert r["observed"] == "127.0.0.1" and r["local"] is True and r["bind"] == ["127.0.0.1"]
+
+
+def test_an_outside_peer_cannot_give_orders_open_jobs_or_read_blobs(tmp_path):
+    from fastapi.testclient import TestClient
+    from nocturne.net.relay import Relay
+    from nocturne.registry.store import Registry
+    from nocturne.tracker.app import build_app
+    st = State(Registry(str(tmp_path / "r.sqlite")), Relay(), None, blob_dir=str(tmp_path / "b"))
+    c = TestClient(build_app(st))                       # its peer is not a loopback address
+    assert c.post("/api/announce", json={"host": "w1"}).status_code == 200
+    assert c.post("/api/orders", json={"host": "w1", "op": "status", "args": {"tag": "t"}}).status_code == 403
+    assert c.post("/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 403
+    assert c.delete("/api/jobs/j").status_code == 403
+    assert c.get("/api/blobs/j/w1").status_code == 403
+    assert c.get("/api/orders/abc").status_code == 403
+    assert c.get("/api/hosts").status_code == 200       # reading stays open: no sign in (ADR-009)
+
+
+# ---- the order channel -----------------------------------------------------------------------------------------------
+def test_an_order_reaches_the_poll_at_once_and_its_result_comes_back(tt, tr):
+    announce(tr)
+    got = {}
+    t = threading.Thread(target=lambda: got.update(r=tr2.poll("w1", 5.0)))
+    tr2 = Tracker("127.0.0.1", tt.port)
+    t0 = time.time()
+    t.start()
+    time.sleep(0.3)
+    oid = tr.order("w1", "status", {"tag": "run1", "tail": 3})
+    t.join(5)
+    assert time.time() - t0 < 2.0                       # the held poll returned when the order came
+    assert got["r"]["orders"] == [{"id": oid, "op": "status", "args": {"tag": "run1", "tail": 3}}]
+    assert tr.call("GET", f"/api/orders/{oid}")["state"] == "sent"
+    tr2.result(oid, True, {"ranks": {}})
+    o = tr.wait(oid, 5)
+    assert o["state"] == "done" and o["result"] == {"ranks": {}}
+    with pytest.raises(TrackerError, match="404"):
+        tr2.result(oid, True, {})                       # a result is taken once
+    tr2.close()
+
+
+def test_orders_are_checked_and_need_an_online_agent(tt, tr):
+    with pytest.raises(TrackerError, match="409"):
+        tr.order("w1", "status", {"tag": "t"})
+    announce(tr)
+    for op, args in (("shell", {"cmd": "id"}), ("status", {"tag": "a/b"}), ("start_rank", {"tag": "t"}), ("remove_cache", {"tag": "t", "cold": "other.12345678"}),
+                     ("map_ports", {"ports": [22], "job": "j"})):
+        with pytest.raises(TrackerError, match="400"):
+            tr.order("w1", op, args)
+
+
+def test_an_order_nobody_takes_expires(tt, tr):
+    announce(tr)
+    oid = tr.order("w1", "status", {"tag": "t"}, ttl_s=0.5)
+    time.sleep(0.7)
+    o = tr.wait(oid, 3)
+    assert o["state"] == "expired" and "did not take" in o["result"]
+    with pytest.raises(TrackerError, match="expired"):
+        tr.run("w1", "status", {"tag": "t"}, timeout_s=3, ttl_s=0.3)
+
+
+def test_only_the_newest_poll_takes_orders_and_a_lost_order_is_sent_again(tt, tr, monkeypatch):
+    from nocturne.tracker import app
+    monkeypatch.setattr(app, "REDELIVER_S", 0.3)
+    announce(tr)
+    old, new = Tracker("127.0.0.1", tt.port), Tracker("127.0.0.1", tt.port)
+    got = {}
+    t1 = threading.Thread(target=lambda: got.update(old=old.poll("w1", 4.0)))
+    t1.start()
+    time.sleep(0.2)
+    t2 = threading.Thread(target=lambda: got.update(new=new.poll("w1", 4.0)))
+    t2.start()
+    time.sleep(0.2)
+    oid = tr.order("w1", "status", {"tag": "t"})
+    t1.join(6), t2.join(6)
+    assert got["old"] == {"orders": [], "superseded": True}             # the older poll (a connection that may be dead) takes nothing
+    assert [o["id"] for o in got["new"]["orders"]] == [oid]
+    time.sleep(0.4)
+    assert [o["id"] for o in new.poll("w1", 0, running=[oid])["orders"]] == []     # the agent holds it: not sent again
+    assert [o["id"] for o in new.poll("w1", 0, running=[])["orders"]] == [oid]      # the agent does not hold it: it was lost, sent again
+    old.close(), new.close()
+
+
+# ---- jobs, the relay on the same port, blobs -------------------------------------------------------------------------
+def test_job_relay_and_blob_on_one_port(tt, tr):
+    assert tr.add_job("job1", TOKEN)["ok"]
+    with pytest.raises(TrackerError, match="409"):
+        tr.add_job("job1", TOKEN)
+    with pytest.raises(TrackerError, match="400"):
+        tr.add_job("job2", "short")
+    halves = []
+    for host in ("x", "y"):
+        s = socket.create_connection(("127.0.0.1", tt.port), timeout=5)
+        s.sendall(pack({"job": "job1", "token": TOKEN, "link": "d0.1", "relay": True, "host": host}))
+        halves.append(s)
+    assert all(handshake.read(s).get("ok") is True for s in halves)
+    halves[0].sendall(b"z" * 5000)
+    got = b""
+    while len(got) < 5000:
+        got += halves[1].recv(8192)
+    st = tr.job("job1")
+    assert st["bytes"] == 5000 and st["links"]["d0.1"]["sides"] == ["x", "y"] and "token" not in json.dumps(st)
+    assert tr.put_blob("job1", "w1", TOKEN, b"tar bytes")["bytes"] == 9
+    with pytest.raises(TrackerError, match="403"):
+        tr.put_blob("job1", "w1", "00" * 32, b"x")
+    with pytest.raises(TrackerError, match="403"):
+        tr.put_blob("nojob", "w1", TOKEN, b"x")
+    assert tr.get_blob("job1", "w1") == b"tar bytes"
+    closed = tr.close_job("job1")
+    assert closed["closed"] == "ended"
+    time.sleep(0.2)
+    halves[1].settimeout(3)
+    assert halves[1].recv(16) == b""                    # closing the job closes its links
+    for s in halves:
+        s.close()
+    assert tr.add_job("job1", TOKEN)["ok"]              # a closed job id can be opened again
+
+
+# ---- the registry API ------------------------------------------------------------------------------------------------
+def test_registry_api(tt, tr):
+    announce(tr)
+    tr.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default", "profile": {"decode_ms": 12.0}})
+    tr.call("POST", "/api/registry/link", json={"a": "w1", "b": "m5", "path": "relay", "link": {"rtt_ms": 30.0, "mb_per_s": 2.0}})
+    tr.call("POST", "/api/registry/link", json={"a": "w1", "b": "m5", "path": "mapped", "link": {"rtt_ms": 12.0, "mb_per_s": 3.0}})
+    tr.call("POST", "/api/registry/device", json={"host": "w1", "summary": {"bandwidth_gb_s": 50}})
+    assert tr.call("GET", "/api/registry/profiles", params={"hosts": "w1,m5", "shape_key": "shapeA"})["w1"]["default"]["decode_ms"] == 12.0
+    assert tr.call("GET", "/api/registry/links", params={"hosts": "w1,m5"})["w1 -> m5"]["path"] == "mapped"
+    assert set(tr.call("GET", "/api/registry/links", params={"hosts": "w1,m5", "by_path": 1})["w1 -> m5"]) == {"relay", "mapped"}
+    s = tr.call("GET", "/api/registry/host/w1")
+    assert s["device_summary"] and len(s["profiles"]) == 1 and len(s["links"]) == 2
+    with pytest.raises(TrackerError, match="400"):
+        tr.call("POST", "/api/registry/link", json={"a": "w1", "b": "m5", "path": "pigeon", "link": {}})
+    with pytest.raises(TrackerError, match="404"):
+        tr.call("GET", "/api/registry/host/nobody")
+
+
+def test_the_catalog_is_what_a_new_host_is_asked_for(tmp_path):
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8}}]))
+    t = TrackerThread(tmp_path, catalog=str(cat))
+    c = Tracker("127.0.0.1", t.port)
+    assert [i["shape_key"] for i in announce(c)["want"]] == ["shapeA"]
+    c.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default", "profile": {"decode_ms": 1.0}})
+    assert announce(c)["want"] == []                    # the record is there and fresh: nothing to measure
+    t.stop()
+
+
+# ---- pages -----------------------------------------------------------------------------------------------------------
+def test_join_script_dist_and_page(tt):
+    with httpx.Client(trust_env=False) as c:
+        js = c.get(tt.url + "/join")
+        assert js.status_code == 200 and f'TRACKER="127.0.0.1:{tt.port}"' in js.text and "__TRACKER__" not in js.text
+        assert c.get(tt.url + "/join", headers={"host": "evil.example;rm -rf ~:80"}).status_code == 400
+        assert c.get(tt.url + "/join", headers={"host": "$(id):80"}).status_code == 400
+        d = c.get(tt.url + "/dist/nocturne.tar.gz")
+        page = c.get(tt.url + "/")
+        assert page.status_code == 200 and "Read only" in page.text and "ADR-009" in page.text
+        assert c.get(tt.url + "/view/files/s/r/record.json").status_code == 404        # pages only, no records or logs
+        assert c.get(tt.url + "/view/files/../../etc/passwd").status_code == 404
+        assert c.post(tt.url + "/api/view/runs").status_code == 405
+    names = tarfile.open(fileobj=io.BytesIO(d.content), mode="r:gz").getnames()
+    assert "nocturne/engines/torch_tp/hybrid.py" in names and "nocturne/worker_agent/agent.py" in names and "nocturne/net/connector.py" in names
+    assert not [n for n in names if "/results/" in n or n.endswith((".html", ".js", ".sqlite"))]
+    assert all(n.startswith("nocturne/") and ".." not in n for n in names)
+
+
+def test_the_served_engine_files_have_the_operators_engine_hash(tt):
+    data = httpx.get(tt.url + "/dist/nocturne.tar.gz", trust_env=False).content
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    h = hashlib.sha256()
+    for m in sorted((m for m in tf.getmembers() if m.name.startswith("nocturne/engines/torch_tp/") and m.name.count("/") == 3 and m.name.endswith(".py")),
+                    key=lambda m: m.name):
+        h.update(m.name.rsplit("/", 1)[1].encode() + tf.extractfile(m).read())
+    local = hashlib.sha256()
+    for f in sorted((REPO / "nocturne" / "engines" / "torch_tp").glob("*.py")):
+        local.update(f.name.encode() + f.read_bytes())
+    assert h.hexdigest() == local.hexdigest()           # a guest that installs from the tracker passes the engine hash check
+
+
+def test_join_script_is_bash_32_safe_text():
+    text = pages.join_script("tracker.example:50080")
+    assert "declare -A" not in text and "mapfile" not in text and "${NAME,,}" not in text and "sudo" not in text.replace("no sudo", "")
+    with pytest.raises(ValueError):
+        pages.join_script("no port")
+
+
+# ---- the agent against the tracker ------------------------------------------------------------------------------------
+FAKE_RANK = '''#!/bin/sh
+echo "[net] listening on 127.0.0.1:1; fake rank $*"
+exec sleep 60
+'''
+
+
+@pytest.fixture()
+def agent(tt, tmp_path):
+    fake = tmp_path / "fake_python"
+    fake.write_text(FAKE_RANK)
+    fake.chmod(0o755)
+    logs = []
+    a = Agent(("127.0.0.1", tt.port), "w1", str(fake), tmp_path / "home" / ".nocturne", logs.append, map_ports=False)
+    a.inventory = {"os": "Test", "device": "cpu"}
+    a.lan = ["127.0.0.1"]
+    a.logs = logs
+    t = threading.Thread(target=a.serve, daemon=True)
+    t.start()
+    end = time.time() + 5
+    while not a.observed and time.time() < end:
+        time.sleep(0.05)
+    yield a
+    a.stop()
+    t.join(5)
+
+
+def net_block(port, gid=1):
+    return {"job": "run1", "token": TOKEN, "tracker": ["127.0.0.1", 9], "steps": ["relay"], "gid": gid,
+            "me": {"host": "w1", "lan": [], "port": port, "observed": None, "mapped": None}}
+
+
+def test_agent_runs_orders_start_status_collect_stop_remove(tt, tr, agent, tmp_path):
+    root = tmp_path / "home" / ".nocturne"
+    tr.add_job("run1", TOKEN)
+    r = tr.run("w1", "start_rank", {"tag": "run1", "name": "s1/0", "port": 50071, "device": "cpu", "listen": ["127.0.0.1"], "net": net_block(50071),
+                                    "cold": "run1.0123abcd"}, 30)
+    assert r["pid"] > 0 and "fake rank" in r["log"][0]
+    line = (root / "runs" / "run1" / "rank_s1_0.log").read_text()
+    assert "--cache-dir " + str(root / "cache_cold" / "run1.0123abcd") in line and "--net " + str(root / "net" / "run1.1.json") in line
+    netf = json.loads((root / "net" / "run1.1.json").read_text())
+    assert netf["tracker"] == ["127.0.0.1", tt.port]            # the agent's own tracker, not the order's
+    assert oct((root / "net" / "run1.1.json").stat().st_mode & 0o777) == "0o600"
+    st = tr.run("w1", "status", {"tag": "run1", "tail": 2}, 10)["ranks"]["s1/0"]
+    assert st["alive"] is True and st["tail"]
+    assert tr.hosts()["hosts"][0]["agent_state"]["runs"] in ({}, {"run1": ["s1/0"]})
+    (root / "runs" / "run1" / "timeline_s1_0.jsonl.gz").write_bytes(b"x" * 100)
+    got = tr.run("w1", "collect", {"tag": "run1", "token": TOKEN}, 30)
+    assert sorted(got["files"]) == ["rank_s1_0.log", "timeline_s1_0.jsonl.gz"]
+    names = tarfile.open(fileobj=io.BytesIO(tr.get_blob("run1", "w1"))).getnames()
+    assert sorted(names) == ["rank_s1_0.log", "timeline_s1_0.jsonl.gz"]
+    (root / "cache_cold" / "run1.0123abcd").mkdir(parents=True)
+    (root / "cache_cold" / "run1.0123abcd" / "slice").write_bytes(b"y" * 4096)
+    assert tr.run("w1", "stop_run", {"tag": "run1"}, 30)["ended"] == ["s1/0"]
+    assert tr.run("w1", "status", {"tag": "run1"}, 10)["ranks"]["s1/0"]["alive"] is False
+    assert not (root / "net" / "run1.1.json").exists()          # the token file goes with the run
+    assert tr.run("w1", "remove_cache", {"tag": "run1", "cold": "run1.0123abcd"}, 10) == {"bytes": 4096, "removed": True}
+    with pytest.raises(TrackerError, match="not an address of this host"):
+        tr.run("w1", "start_rank", {"tag": "run2", "name": "s1/0", "port": 50072, "device": "cpu", "listen": ["192.168.77.77"], "net": net_block(50072)}, 30)
+    r = tr.run("w1", "map_ports", {"ports": [50071], "job": "run1"}, 10)
+    assert r["ports"]["50071"]["public"] is None and "off on this host" in r["ports"]["50071"]["why"]
+
+
+def test_agent_reconnects_after_the_tracker_restarts(tmp_path, monkeypatch):
+    from nocturne.worker_agent import agent as agent_mod
+    monkeypatch.setattr(agent_mod, "BACKOFF_MAX_S", 0.5)
+    port = free_port()
+    t = TrackerThread(tmp_path, port=port)
+    logs = []
+    a = Agent(("127.0.0.1", port), "w1", sys.executable, tmp_path / "home" / ".nocturne", logs.append, map_ports=False)
+    a.inventory = {"os": "Test"}
+    th = threading.Thread(target=a.serve, daemon=True)
+    th.start()
+    c = Tracker("127.0.0.1", port)
+    end = time.time() + 5
+    while not c.hosts()["hosts"] and time.time() < end:
+        time.sleep(0.05)
+    assert c.hosts()["hosts"][0]["state"] == "online"
+    t.stop()
+    time.sleep(1.0)
+    assert any("trying again" in line for line in logs)
+    t2 = TrackerThread(tmp_path, port=port)
+    end = time.time() + 10
+    while time.time() < end:
+        h = c.hosts()["hosts"]
+        if h and h[0]["state"] == "online":
+            break
+        time.sleep(0.1)
+    assert c.hosts()["hosts"][0]["state"] == "online" and sum("announced as w1" in line for line in logs) >= 2
+    oid = c.order("w1", "status", {"tag": "x"})                  # and it takes orders again
+    assert c.wait(oid, 10)["state"] == "done"
+    a.stop()
+    t2.stop()
+
+
+def test_an_order_is_never_run_twice(tt, tr, agent):
+    seen = []
+    agent.do_status = lambda a: seen.append(a["tag"]) or {"ranks": {}}
+    o = {"id": "abc", "op": "status", "args": {"tag": "t"}}
+    agent.taken.add("abc")
+    oid = tr.order("w1", "status", {"tag": "real"})
+    assert tr.wait(oid, 10)["state"] == "done"
+    assert seen == ["real"] and oid in agent.taken and oid not in agent.running

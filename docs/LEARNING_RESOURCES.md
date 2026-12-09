@@ -68,6 +68,14 @@ Format: `- [tag] Title — why it matters for us. URL`
 - [should] **bore** — one-command public TCP tunnel for quick WAN tests without our own server. https://github.com/ekzhang/bore
 - [should] **DuckDNS** — free dynamic DNS for a worker behind a home router with port forwarding. https://www.duckdns.org/
 - [should] **Microsoft, WSL2 networking** — mirrored mode and port forwarding so a worker inside WSL2 is reachable. https://learn.microsoft.com/windows/wsl/networking
+- [must] **BitTorrent protocol specification (BEP 3), the handshake and the tracker**: the first bytes of every peer connection carry the info hash, and a peer drops a connection whose hash it does not serve. Our job token handshake follows it (session 14, `docs/INTERNET.md`). https://www.bittorrent.org/beps/bep_0003.html
+- [must] **miniupnpc, the Python module (`miniupnpc.UPnP`: `discover`, `selectigd`, `externalipaddress`, `addportmapping`, `deleteportmapping`)**: the worker agent asks the home router for a port mapping with it (session 14, `nocturne/net/portmap.py`). https://github.com/miniupnp/miniupnp/tree/master/miniupnpc
+- [must] **RFC 6886, NAT Port Mapping Protocol (NAT-PMP)**: the 12 byte UDP request to the gateway on port 5351, the lifetime and the renewal at half of it. Our own small client speaks it for routers without UPnP. https://www.rfc-editor.org/rfc/rfc6886
+- [should] **RFC 6887, Port Control Protocol (PCP)**: the successor of NAT-PMP on the same port. A PCP router answers a NAT-PMP request with "unsupported version", which our client reports; a PCP client is not built. https://www.rfc-editor.org/rfc/rfc6887
+- [must] **Uvicorn, running programmatically (`uvicorn.Config`, `uvicorn.Server.serve(sockets=...)`)**: the tracker runs its FastAPI application inside its own asyncio loop, behind the one public port that also carries the relay. https://www.uvicorn.org/#running-programmatically
+- [must] **Python asyncio streams (`asyncio.start_server`, `StreamReader`, `StreamWriter.drain`)**: the relay splices two connections with them, with back pressure. https://docs.python.org/3/library/asyncio-stream.html
+- [should] **RFC 8445 (ICE), sections 2 and 6: candidates and connectivity checks**: the idea behind our ladder, start on a path that always works and move to a direct one when a check passes. We do not implement ICE. https://www.rfc-editor.org/rfc/rfc8445
+- [background] **RFC 6598, the shared address space 100.64.0.0/10 (CGNAT)**: how the agent guesses that a router's outside address is not public. https://www.rfc-editor.org/rfc/rfc6598
 
 ## 7. Tooling
 

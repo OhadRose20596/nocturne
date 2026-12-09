@@ -151,7 +151,9 @@ def host_state(peer: dict, local: bool, osname: str, has_cuda: bool, run=None, l
 TIMESYNC = "-m nocturne.bench.probes.timesync --json --samples 4"
 # session 13: named in a record only when they are set, so the record of a run without them is the record of before
 S13_ARGS = {"resident": None, "compute_dtype": None, "ram_fraction": None, "os_reserve_gib": None, "allow_battery": False,
-            "host_probe": False}
+            "host_probe": False,
+            # session 14, net mode (docs/INTERNET.md): the same rule
+            "tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None}
 
 
 def model_shape(op, auto, log) -> dict | None:
@@ -173,6 +175,14 @@ def record_args(a) -> dict:
     """The arguments of a run as its record holds them: the planner's only with --auto, the ones of session 13 only
     when they differ from their default. A run that uses neither has the args of before."""
     return {k: v for k, v in vars(a).items() if (getattr(a, "auto", False) or k not in PLANNER_ARGS) and (k not in S13_ARGS or v != S13_ARGS[k])}
+
+
+def _probe(op, h: str, args: list, run=None, timeout: float = 300.0) -> dict:
+    """hostprobe on a host: by an order to its worker agent in net mode, else over its shell."""
+    from . import hostprobe
+    if h in getattr(op, "agent_hosts", ()):
+        return op.agent_host_probe(h, args)
+    return hostprobe.run_remote(op.peer(h), op.python(h), args, run, timeout)
 
 
 def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
@@ -201,7 +211,7 @@ def host_preflight(op, a, log, run=None, shape: dict | None = None) -> dict:
                             if r.get("host") == h and r.get("threads")), None)
             args = ["--device", shared[h]] + (["--shape", json.dumps(shape)] if shape else []) + (["--threads", str(threads)] if threads else [])
         try:
-            p = hostprobe.run_remote(op.peer(h), op.python(h), args, run)
+            p = _probe(op, h, args, run)
         except Exception as e:      # noqa: BLE001
             out["hosts"][h] = {"start": None, "error": f"{type(e).__name__}: {e}"}
             log(f"[run] host probe of {h} failed ({type(e).__name__}: {e}): no measured RAM budget and no power state for it")
@@ -261,7 +271,7 @@ def host_postflight(op, pre: dict, a, log, run=None) -> dict:
     from . import hostprobe
     for h, v in pre["hosts"].items():
         try:
-            v["end"] = hostprobe.run_remote(op.peer(h), op.python(h), ["--light"], run, 60.0)
+            v["end"] = _probe(op, h, ["--light"], run, 60.0)
         except Exception as e:      # noqa: BLE001
             v["end"] = None
             v["end_error"] = f"{type(e).__name__}: {e}"
@@ -300,6 +310,9 @@ def preflight(op, log, run=None, ship: bool = False, timeline: bool = False) -> 
     sums = {}
     for host in sorted({s.host for s in op.slots}):
         peer = op.peer(host)
+        if host in getattr(op, "agent_hosts", ()):       # net mode: the host answers through its worker agent, by one fixed order
+            out["hosts"][host] = op.agent_preflight(host, local_hash, timeline, any(s.host == host and s.device.split(":")[0] == "cuda" for s in op.slots))
+            continue
         if peer.get("ssh"):
             r = run(peer, "true", 20)
             if r.returncode:
@@ -478,6 +491,12 @@ def main(argv=None) -> int:
     ap.add_argument("--os-reserve-gib", type=float, default=None, help="RAM kept for the OS on a cpu or xpu host (default 2 GiB)")
     ap.add_argument("--allow-battery", action="store_true", help="a probed host on battery does not make the run invalid")
     ap.add_argument("--host-probe", action="store_true", help="probe power and CPU frequency on every host, not only cpu and xpu hosts")
+    ap.add_argument("--tracker", default=None, help="net mode (docs/INTERNET.md): HOST:PORT of the tracker on this machine. Hosts with a "
+                    "worker agent are reached through it and every link walks the connectivity ladder. Security is deferred by ADR-009")
+    ap.add_argument("--paths", default=None, help="with --tracker: the ladder steps that are on, e.g. relay or lan,relay "
+                    "(default lan,mapped,reverse,relay)")
+    ap.add_argument("--ship-only", action="store_true", help="ship and verify the slices of the placement, then stop: no load, no prompt")
+    ap.add_argument("--relay-cap-gib", type=float, default=None, help="with --tracker: bytes this run may send through the relay (default: the tracker's)")
     from .autoplan import add_arguments
     add_arguments(ap)
     a = ap.parse_args(argv)
@@ -495,6 +514,19 @@ def main(argv=None) -> int:
         ap.error("--warmup must be 0 or more, --link-probe-mib 0 to 1024")
     if (a.ram_fraction is not None and not 0 < a.ram_fraction <= 1) or (a.os_reserve_gib is not None and a.os_reserve_gib < 0):
         ap.error("--ram-fraction must be above 0 and at most 1, --os-reserve-gib 0 or more")
+    if (a.paths or a.relay_cap_gib) and not a.tracker:
+        ap.error("--paths and --relay-cap-gib belong to net mode: give --tracker HOST:PORT")
+    if a.ship_only and not a.ship_weights:
+        ap.error("--ship-only ships weights: leave out --no-ship-weights")
+    net_steps = None
+    if a.tracker:
+        from ...net.client import parse as parse_tracker
+        from ...net.netrun import parse_steps
+        try:
+            a.tracker = "%s:%d" % parse_tracker(a.tracker)
+            net_steps = parse_steps(a.paths)
+        except ValueError as e:
+            ap.error(str(e))
     if a.cold_cache and (a.cache_dir or not a.ship_weights):
         ap.error("--cold-cache makes its own cache folder and needs shipped weights: leave out --cache-dir and --no-ship-weights")
     workload = None
@@ -581,8 +613,14 @@ def main(argv=None) -> int:
         rec["workload"] = {"file": str(wp.relative_to(ROOT)) if wp.is_relative_to(ROOT) else str(wp), "sha256": workload["sha256"],
                            "name": workload["name"], "prompts": len(workload["prompts"]), "replaces": "--subset --tokens --long --fixed"}
     try:
-        op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir,
-                      cold_cache=a.cold_cache)
+        if a.tracker:               # net mode: hosts behind an agent, links through the ladder
+            from ...net.netrun import NetOperator
+            op = NetOperator(str(pl_path), a.peers, run_dir, parse_tracker(a.tracker), net_steps, tag=a.run_id, log=log,
+                             ship_weights=a.ship_weights, cache_dir=a.cache_dir, cold_cache=a.cold_cache,
+                             cap_bytes=int(a.relay_cap_gib * (1 << 30)) if a.relay_cap_gib else None)
+        else:
+            op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir,
+                          cold_cache=a.cold_cache)
     except PlanError as e:
         rec["outcome"], rec["error"] = "plan_rejected", str(e)
         log(f"[run] the placement is rejected: {e}")
@@ -597,6 +635,19 @@ def main(argv=None) -> int:
     rec["model"] = {"key": op.placement.model, "dir": op.model_dir}
     rec["coordinator"] = {"host": op.coord, "hostname": op.peer(op.coord).get("host"), "operator_hostname": socket.gethostname().split(".")[0],
                           "remote": bool(op.peer(op.coord).get("ssh")), "run_dir": op.host_dir(op.coord)}
+    def net_end(crec=None) -> None:
+        """Net mode: close the job at the tracker and write record.json `network`. Called on every way out."""
+        if not a.tracker:
+            return
+        try:
+            rec["network"] = op.finish((crec or {}).get("paths"), rec.get("planned"), rec.get("link_counters"))
+            from ...net.netrun import paths_text
+            for line in paths_text(rec["network"]):
+                log(f"[net] {line}")
+        except Exception as e:      # noqa: BLE001 - the record of the run matters more than the record of its paths
+            rec["network"] = {"error": f"{type(e).__name__}: {e}"}
+            log(f"[net] closing the job failed: {rec['network']['error']}")
+
     hostpre = host_preflight(op, a, log, shape=model_shape(op, auto, log) if op.shared_ram_hosts() else None)
     if hostpre["hosts"]:
         rec["host_probe"] = hostpre["hosts"]
@@ -611,6 +662,18 @@ def main(argv=None) -> int:
         extra["warmup"] = runconfig.warmup_requests(a.warmup, workload["warmup"] if workload else None)
     if a.link_probe:
         extra.update({"link_probe": True, "link_probe_mib": a.link_probe_mib})
+    if a.ship_only:
+        extra["ship_only"] = True
+    if a.tracker:
+        try:
+            op.open_job()
+            extra["net"] = op.job_net()
+        except Exception as e:      # noqa: BLE001 - the tracker is off, a host left, the job id is taken
+            rec["outcome"], rec["error"] = "setup_failed", f"{type(e).__name__}: {e}"
+            log(f"[run] net mode setup failed: {rec['error']}")
+            net_end()
+            save()
+            return 4
     job = op.job(workload["prompts"] if workload else load_prompts(a.subset, a.tokens, a.long, a.fixed), force=a.force,
                  mps_fraction_cap=a.mps_fraction_cap,
                  reduce_dtype=a.reduce_dtype, timeline=a.timeline, tokenizer_dir=a.tokenizer_dir, dtype=a.dtype,
@@ -631,6 +694,7 @@ def main(argv=None) -> int:
         rec["outcome"], rec["error"] = ("preflight_failed" if pl.get("fatal") else "plan_rejected"), pl["error"]
         log(f"[run] {'the coordinator host could not plan' if pl.get('fatal') else 'planner rejected the placement'}: {pl['error']}")
         rec["commands"] = op.commands()
+        net_end()
         save()
         return 4 if pl.get("fatal") else 3
     rec["reduce_dtype"] = pl["reduce_dtype"]
@@ -650,6 +714,7 @@ def main(argv=None) -> int:
         rec["outcome"], rec["error"] = "preflight_failed", str(e)
         log(f"[run] preflight failed: {e}")
         rec["commands"] = op.commands()
+        net_end()
         save()
         return 4
     save()
@@ -695,6 +760,7 @@ def main(argv=None) -> int:
             rec[k] = crec[k]
     rec["frames"].update({k: v for k, v in (crec.get("frames") or {}).items() if k != "predicted"})
     rec["outcome"] = crec.get("outcome") or "error"
+    net_end(crec)
     if hostpre["hosts"]:
         rec["validity"] = host_postflight(op, hostpre, a, log)
     if rec.get("shipping"):       # two hashes of the model: the coordinator's own, and the operator's shell command on that host
@@ -715,6 +781,12 @@ def main(argv=None) -> int:
     rec["prompts"] = out
     rec["config"] = runconfig.config_of(rec, job)
     save()
+    if rec["outcome"] == "shipped":           # --ship-only: every rank holds its slices; nothing was loaded or run
+        for name, st in sorted((rec.get("shipping") or {}).get("ranks", {}).items()):
+            log(f"[ship] {name}: {st.get('shipped_bytes', 0) / 1e9:.3f} GB sent in {st.get('ship_s', 0):.1f} s, "
+                f"{st.get('cache_bytes', 0) / 1e9:.3f} GB were in its cache, {st.get('hash_checks', 0)} slices verified by hash")
+        log("[run] ship only: done")
+        return 0
     if rec["outcome"] != "completed":
         log(f"[run] outcome {rec['outcome']}: {rec.get('error')}")
         return 1

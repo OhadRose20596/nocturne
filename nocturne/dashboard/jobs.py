@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from ..net.shipview import ship_progress
 from .peers import PEERS_PATH, load_peers
 from .runs import model_name
 from .store import HOME, Store
@@ -144,6 +145,7 @@ def live(store: Store | None = None) -> list[dict]:
         done = [m for m in done if m]
         out.append({**a, "session": Path(a["session_dir"]).name, "prompts_total": total, "prompts_done": len(done),
                     "tokens_done": sum(int(m.group(2)) for m in done), "log": lines[-40:], "from_dashboard": bool(job),
+                    "ship": ship_progress(lines),
                     "estimate": (job or {}).get("params", {}).get("estimate")})
     return out
 

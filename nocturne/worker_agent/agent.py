@@ -1,0 +1,393 @@
+"""The worker agent: announce, poll the tracker for orders, run them, post the results (docs/INTERNET.md section 4).
+It makes outbound connections only and opens no port of its own; a rank it starts listens on the addresses its order
+names, behind the job token (security is deferred by ADR-009). It runs only the orders of nocturne/net/orders.py, each
+checked again here, with the engine Python of this host. No order carries a shell command or a path."""
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+from ..net import orders
+from ..net.client import Tracker, TrackerError
+from ..net.ladder import address_kind
+from ..net.portmap import PortMapper
+from . import AGENT_VERSION
+
+ROOT = Path(os.path.expanduser("~/.nocturne"))
+BACKOFF_MAX_S = 60.0
+START_WAIT_S = 60.0
+PORT_RANGE = (50070, 50078)
+NAME_OK = re.compile(r"[^A-Za-z0-9._-]")
+
+
+TUNNELS = ("lo", "utun", "tun", "tap", "awdl", "llw", "gif", "stf", "ipsec", "ppp", "docker", "br-", "veth", "bridge", "anpi", "ap")
+
+
+def own_addresses(tracker: tuple) -> list:
+    """The addresses of this host other hosts of its LAN can reach. With psutil: the IPv4 addresses of its interfaces
+    that are up and are not a loopback or a tunnel (a VPN tunnel is not a LAN). Without it: the address it uses toward
+    the tracker, and toward the internet. No packet is sent (a UDP connect only picks the route)."""
+    out = []
+    try:
+        import psutil
+        up = {n for n, s in psutil.net_if_stats().items() if s.isup}
+        for name, addrs in sorted(psutil.net_if_addrs().items()):
+            if name in up and not name.lower().startswith(TUNNELS):
+                out += [a.address for a in addrs if a.family == socket.AF_INET and address_kind(a.address) in ("private", "cgnat", "public")]
+        if out:
+            return out[:4]
+    except Exception:      # noqa: BLE001 - psutil is not there, or the OS refuses: the routes below still answer
+        pass
+    for target in ((tracker[0], tracker[1]), ("192.0.2.1", 9)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(target)
+            a = s.getsockname()[0]
+            if address_kind(a) in ("private", "cgnat", "public") and a not in out:
+                out.append(a)
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return out
+
+
+def read_config(path: Path) -> dict:
+    try:
+        v = json.loads(path.read_text())
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def marked(text: str, mark: str):
+    for line in reversed(text.splitlines()):
+        if line.startswith(mark):
+            return json.loads(line[len(mark):])
+    return None
+
+
+def tail(path: Path, n: int) -> list:
+    try:
+        return path.read_text(errors="replace").splitlines()[-n:] if n else []
+    except OSError:
+        return []
+
+
+class Agent:
+    def __init__(self, tracker: tuple, name: str | None = None, engine_python: str | None = None, root: Path = ROOT, log=print,
+                 mapper: PortMapper | None = None, src: str | None = None, map_ports: bool = True):
+        self.root, self.dir = Path(root), Path(root) / "agent"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.cfg = read_config(self.dir / "config.json")
+        self.tracker_addr = tracker
+        self.tracker = Tracker(*tracker)
+        self.name = NAME_OK.sub("-", name or self.cfg.get("name") or socket.gethostname().split(".")[0])[:64]
+        self.python = engine_python or self.cfg.get("engine_python") or sys.executable
+        self.src = src or str(Path(__file__).resolve().parents[2])         # the folder that holds the nocturne package
+        self.log = log
+        self.lan = own_addresses(tracker)
+        self.observed: str | None = None
+        self.mapper = mapper or PortMapper(str(self.dir / "mappings.json"), manual=self.cfg.get("mapped"), lan=(self.lan or [None])[0], log=log)
+        self.map_ports = bool(map_ports and self.cfg.get("map_ports", True))     # --no-map: this host never asks its router for a mapping
+        self.ranks: dict[str, dict] = {}            # tag -> {name: {"proc", "log", "net"}}
+        self.bench: subprocess.Popen | None = None
+        self.busy: str | None = None
+        self.inventory: dict = {}
+        self.poll_s = 25.0
+        self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.running: set = set()           # ids of the orders in flight here; the tracker sends again what is not among them
+        self.taken: set = set()             # every id ever taken: an order never runs twice
+
+    # ---- helpers -----------------------------------------------------------------------------------------------------
+    def env(self) -> dict:
+        e = dict(os.environ)
+        e["PYTHONPATH"] = self.src + (os.pathsep + e["PYTHONPATH"] if e.get("PYTHONPATH") else "")
+        return e
+
+    def engine(self, module: str, args: list, timeout: float = 600.0, hold: bool = False) -> subprocess.CompletedProcess:
+        """Run one module of the package under the engine Python. `hold`: keep the process so a starting run can end it."""
+        p = subprocess.Popen([self.python, "-u", "-m", module, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env(),
+                             start_new_session=True)
+        if hold:
+            self.bench = p
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            err += f"\n(ended after {timeout:.0f} s)"
+        finally:
+            if hold:
+                self.bench = None
+        return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+    def run_dir(self, tag: str) -> Path:
+        return self.root / "runs" / tag
+
+    def alive(self, tag: str | None = None) -> dict:
+        return {t: sorted(n for n, r in rs.items() if r["proc"].poll() is None) for t, rs in self.ranks.items() if tag in (None, t)}
+
+    def state(self) -> dict:
+        return {"runs": {t: v for t, v in self.alive().items() if v}, "mapped": self.mapper.info()["mapped"], "busy": self.busy}
+
+    def listen_ok(self, addrs: list) -> None:
+        """A rank may listen on loopback and on this host's own addresses, nothing else."""
+        own = set(self.lan)
+        for a in addrs:
+            if address_kind(a) != "loopback" and a not in own:
+                raise orders.OrderError(f"listen address {a} is not an address of this host ({sorted(own)})")
+
+    # ---- orders ------------------------------------------------------------------------------------------------------
+    def execute(self, op: str, args: dict):
+        a = orders.check(op, args)
+        return getattr(self, "do_" + op)(a)
+
+    def do_fixed_test(self, a: dict) -> dict:
+        """The compute benchmark of every asked shape, posted to the registry one by one. Not while a rank runs here."""
+        device = a.get("device") or self.inventory.get("device") or "cpu"
+        done, t0 = [], time.time()
+        self.busy = "fixed_test"
+        try:
+            for item in a["items"]:
+                if any(self.alive().values()):
+                    done.append({"shape_key": item["shape_key"], "mode": item["mode"], "ok": False, "why": "a run is active on this host"})
+                    continue
+                t1 = time.time()
+                r = self.engine("nocturne.engines.torch_tp.profile", ["bench", "--shape", json.dumps(item["shape"]), "--device", device]
+                                + ([] if a["contend"] else ["--no-contend"]), timeout=900.0, hold=True)
+                prof = marked(r.stdout, "PROFILE_JSON ")
+                if prof is None:
+                    done.append({"shape_key": item["shape_key"], "mode": item["mode"], "ok": False, "why": (r.stderr or r.stdout)[-300:]})
+                    continue
+                self.tracker.call("POST", "/api/registry/profile", json={"host": self.name, "shape_key": item["shape_key"], "mode": item["mode"],
+                                                                        "profile": prof})
+                done.append({"shape_key": item["shape_key"], "mode": item["mode"], "ok": True, "s": time.time() - t1})
+        finally:
+            self.busy = None
+        return {"device": device, "items": done, "s": time.time() - t0}
+
+    def _net_file(self, net: dict, name: str) -> Path:
+        d = self.root / "net"
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        p = d / f"{name}.json"
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(net, f)
+        return p
+
+    def do_probe_link(self, a: dict) -> dict:
+        self.listen_ok(a["listen"])
+        f = self._net_file(dict(a["net"], tracker=list(self.tracker_addr)), f"probe_{a['link']}")       # the agent's own tracker, always
+        try:
+            r = self.engine("nocturne.net.linkprobe", ["--net", str(f), "--link", a["link"], "--mib", str(a["mib"]), "--listen", ",".join(a["listen"])]
+                            + (["--dial"] if a["dial"] else []), timeout=300.0)
+        finally:
+            f.unlink(missing_ok=True)
+        res = marked(r.stdout, "LINK_JSON ")
+        if res is None:
+            raise RuntimeError(f"the link probe gave no result: {(r.stderr or r.stdout)[-300:]}")
+        return res
+
+    def do_preflight(self, a: dict) -> dict:
+        r = self.engine("nocturne.net.hostside", ["preflight"] + (["--timeline"] if a["timeline"] else []) + (["--cuda"] if a["cuda"] else []), 180.0)
+        res = marked(r.stdout, "HOSTSIDE_JSON ")
+        if res is None:
+            raise RuntimeError(f"the preflight gave no result: {(r.stderr or r.stdout)[-300:]}")
+        return res
+
+    def do_host_probe(self, a: dict) -> dict:
+        args = ["--light"] if a["light"] else (["--device", a["device"]] + (["--shape", json.dumps(a["shape"])] if a.get("shape") else [])
+                                               + (["--threads", str(a["threads"])] if a.get("threads") else []))
+        r = self.engine("nocturne.engines.torch_tp.hostprobe", args, 300.0)
+        res = marked(r.stdout, "HOSTPROBE_JSON ")
+        if res is None:
+            raise RuntimeError(f"the host probe gave no result: {(r.stderr or r.stdout)[-300:]}")
+        return res
+
+    def do_map_ports(self, a: dict) -> dict:
+        if not self.map_ports:
+            man = self.mapper.manual
+            return dict(self.mapper.info(), why="port mapping is off on this host",
+                        ports={str(p): {"port": p, "public": man.get(p), "backend": "manual" if p in man else None,
+                                        "why": None if p in man else "no mapping: port mapping is off on this host (--no-map)"} for p in a["ports"]})
+        with self.lock:
+            self.mapper.observed = self.observed
+            got = [self.mapper.add(p, a["job"]) for p in a["ports"]]
+        return dict(self.mapper.info(), ports={str(g["port"]): g for g in got})
+
+    def do_unmap_ports(self, a: dict) -> dict:
+        with self.lock:
+            return {"removed": [p for p in a["ports"] if self.mapper.remove(p)]}
+
+    def do_start_rank(self, a: dict) -> dict:
+        self.listen_ok(a["listen"])
+        if self.bench is not None:              # a run comes first: the benchmark is ended and asked for again later
+            self.log("[agent] a run starts: ending the benchmark in flight")
+            try:
+                os.killpg(self.bench.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        d = self.run_dir(a["tag"])
+        d.mkdir(parents=True, exist_ok=True)
+        net = dict(a["net"], tracker=list(self.tracker_addr))       # the agent's own tracker, whatever the order names
+        f = self._net_file(net, f"{a['tag']}.{net['gid']}")
+        argv = [self.python, "-u", "-m", "nocturne.engines.torch_tp", "rank", "--listen", ",".join(a["listen"]), "--port", str(a["port"]),
+                "--device", a["device"], "--name", a["name"], "--tag", a["tag"], "--run-dir", str(d), "--net", str(f)]
+        argv += ["--cache-dir", str(self.root / "cache_cold" / a["cold"]) if a.get("cold") else str(self.root / "cache")]
+        logp = d / f"rank_{a['name'].replace('/', '_')}.log"
+        out = open(logp, "ab")
+        p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=self.env(), start_new_session=True)
+        out.close()
+        self.ranks.setdefault(a["tag"], {})[a["name"]] = {"proc": p, "log": logp, "net": f}
+        t0 = time.time()
+        while time.time() - t0 < START_WAIT_S:
+            if p.poll() is not None:
+                raise RuntimeError(f"rank {a['name']} exited rc={p.returncode} at start: {' | '.join(tail(logp, 6))}")
+            if "listening on" in "\n".join(tail(logp, 20)):
+                break
+            time.sleep(0.2)
+        self.log(f"[agent] started rank {a['name']} of run {a['tag']} (pid {p.pid})")
+        return {"pid": p.pid, "log": tail(logp, 5)}
+
+    def do_status(self, a: dict) -> dict:
+        rs = self.ranks.get(a["tag"]) or {}
+        return {"ranks": {n: {"pid": r["proc"].pid, "alive": r["proc"].poll() is None, "rc": r["proc"].poll(), "tail": tail(r["log"], a["tail"])}
+                          for n, r in rs.items()}}
+
+    def _end_run(self, tag: str, wait_s: float = 5.0) -> list:
+        rs = self.ranks.get(tag) or {}
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            live = [r for r in rs.values() if r["proc"].poll() is None]
+            for r in live:
+                try:
+                    os.killpg(r["proc"].pid, sig)
+                except OSError:
+                    pass
+            t0 = time.time()
+            while time.time() - t0 < wait_s and any(r["proc"].poll() is None for r in live):
+                time.sleep(0.1)
+        for r in rs.values():
+            r["net"].unlink(missing_ok=True)
+        return sorted(rs)
+
+    def do_stop_run(self, a: dict) -> dict:
+        ended = self._end_run(a["tag"])
+        with self.lock:
+            unmapped = self.mapper.remove_job(a["tag"])
+        return {"ended": ended, "unmapped": unmapped}
+
+    def do_collect(self, a: dict) -> dict:
+        """The plain files of the run folder as one tar, sent to the tracker with the job token."""
+        d = self.run_dir(a["tag"])
+        buf = io.BytesIO()
+        names = []
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for p in sorted(d.iterdir()) if d.is_dir() else []:
+                if p.is_file() and not p.is_symlink() and not p.name.startswith("."):
+                    tf.add(p, arcname=p.name)
+                    names.append(p.name)
+        r = self.tracker.put_blob(a["tag"], self.name, a["token"], buf.getvalue())
+        return {"files": names, "bytes": r.get("bytes")}
+
+    def do_remove_cache(self, a: dict) -> dict:
+        d = self.root / "cache_cold" / a["cold"]
+        if not d.is_dir():
+            return {"bytes": None, "removed": not d.exists()}
+        size = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
+        shutil.rmtree(d)
+        return {"bytes": size, "removed": not d.exists()}
+
+    # ---- the loop ----------------------------------------------------------------------------------------------------
+    def read_inventory(self) -> dict:
+        r = self.engine("nocturne.net.hostside", ["inventory"], 120.0)
+        inv = marked(r.stdout, "HOSTSIDE_JSON ")
+        if inv is None:
+            self.log(f"[agent] no inventory from the engine Python {self.python}: {(r.stderr or r.stdout)[-300:]}")
+            inv = {"error": "the engine Python did not answer"}
+        inv["engine_python"] = self.python
+        return inv
+
+    def announce(self) -> dict:
+        if not self.inventory:
+            self.inventory = self.read_inventory()
+        info = self.mapper.info()
+        r = self.tracker.announce({"host": self.name, "agent_version": AGENT_VERSION, "inventory": self.inventory, "state": self.state(),
+                                   "addrs": {"lan": self.lan, "mapped": {str(p): v for p, v in self.mapper.manual.items()}, "nat": info["nat"],
+                                             "router_external": info["router_external"], "ports": list(self.cfg.get("port_range") or PORT_RANGE)}})
+        self.observed, self.poll_s = r.get("observed"), float(r.get("poll_s") or 25.0)
+        self.mapper.observed = self.observed
+        return r
+
+    def _order(self, o: dict) -> None:
+        t0 = time.time()
+        try:
+            res, ok = self.execute(o["op"], o.get("args") or {}), True
+        except Exception as e:      # noqa: BLE001 - whatever fails is the order's answer
+            res, ok = f"{type(e).__name__}: {e}", False
+        self.log(f"[agent] order {o['op']}: {'done' if ok else 'failed: ' + str(res)[:200]} in {time.time() - t0:.1f} s")
+        try:
+            for _ in range(5 if o["id"] else 0):     # the result must arrive even when the tracker blinks
+                try:
+                    self.tracker.result(o["id"], ok, res)
+                    return
+                except TrackerError as e:
+                    self.log(f"[agent] posting the result of {o['op']} failed: {e}")
+                    time.sleep(2.0)
+        finally:
+            self.running.discard(o["id"])
+
+    def serve(self) -> None:
+        """Until stopped. Reconnects by itself: 1, 2, 4 ... 60 s between tries, and announces again after every gap."""
+        backoff, announced = 1.0, False
+        while not self.stopping.is_set():
+            try:
+                if not announced:
+                    r = self.announce()
+                    announced = True
+                    self.log(f"[agent] announced as {self.name} to {self.tracker.base}; the tracker sees {self.observed}")
+                    if r.get("want"):
+                        threading.Thread(target=self._order, args=({"id": "", "op": "fixed_test", "args": {"items": r["want"]}},), daemon=True).start()
+                r = self.tracker.poll(self.name, self.poll_s, self.state(), self.running)
+                if r.get("announce"):
+                    announced = False
+                    continue
+                for o in r.get("orders") or []:
+                    if o["id"] in self.taken:
+                        continue
+                    self.taken.add(o["id"])
+                    self.running.add(o["id"])
+                    threading.Thread(target=self._order, args=(o,), daemon=True).start()
+                backoff = 1.0
+                with self.lock:
+                    self.mapper.renew_due()
+            except TrackerError as e:
+                announced = False
+                self.log(f"[agent] {e}; trying again in {backoff:.0f} s")
+                self.stopping.wait(backoff)
+                backoff = min(backoff * 2, BACKOFF_MAX_S)
+            except Exception as e:      # noqa: BLE001 - the agent must not die of one bad answer
+                self.log(f"[agent] {type(e).__name__}: {e}")
+                self.stopping.wait(backoff)
+                backoff = min(backoff * 2, BACKOFF_MAX_S)
+
+    def stop(self) -> None:
+        """End every rank this agent started and remove every mapping it made."""
+        self.stopping.set()
+        for tag in list(self.ranks):
+            self._end_run(tag, 3.0)
+        with self.lock:
+            gone = self.mapper.remove_all()
+        if gone:
+            self.log(f"[agent] removed the port mappings of {gone}")

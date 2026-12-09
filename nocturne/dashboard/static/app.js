@@ -116,7 +116,16 @@ function liveCard(a, onDone) {
     h("div", null, h("div", { class: "progress", role: "progressbar", "aria-valuenow": Math.round(pct), "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", { style: { width: pct + "%" } })),
       h("div", { class: "row small muted", style: { marginTop: "6px" } }, h("span", null, `${a.prompts_done} of ${a.prompts_total} prompts done`), h("span", null, `${int(a.tokens_done)} tokens`),
         h("span", null, "running for " + dur(a.elapsed_s)), est != null ? h("span", null, est > 0 ? `about ${dur(est)} left by the estimate` : "past the estimate") : null)),
+    ...shipBars(a.ship),
     h("details", null, h("summary", null, "Operator log, last lines"), h("pre", null, (a.log || []).slice(-14).join("\n") || "no output yet")));
+}
+// Weights on their way to a rank (docs/INTERNET.md section 10): bytes, rate and time left, from the [ship] lines of the log.
+function shipBars(ship) {
+  return (ship || []).filter(s => s.need > 0).map(s => { const pct = Math.min(100, 100 * s.sent / s.need);
+    return h("div", null, h("div", { class: "row small muted" }, h("span", null, `Weights to ${s.rank}: ${bytes(s.sent)} of ${bytes(s.need)}`),
+        s.mb_per_s != null ? h("span", null, `${s.mb_per_s.toFixed(2)} MB/s`) : null,
+        h("span", null, s.done ? "done" : s.left_s != null ? `about ${dur(s.left_s)} left` : "starting")),
+      h("div", { class: "progress", role: "progressbar", "aria-valuenow": Math.round(pct), "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", { style: { width: pct + "%" } }))); });
 }
 function liveArea(emptyNode) {
   const el = h("div", { class: "stack" });

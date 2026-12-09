@@ -105,12 +105,19 @@ def run_job(job: dict, run_dir: str | Path, log=print) -> dict:
         pred = frames_per_step(specs)
         rec["frames"] = {"predicted": pred}
         t0 = time.time()
-        co = Coordinator(specs, path, job["hosts"], listen_addrs(specs, job["hosts"])[0], p.max_seq_len, p.reduce_dtype, p.prefill_max,
+        net = net_args(job)
+        co = Coordinator(specs, path, job["hosts"], net.pop("listen", None) or listen_addrs(specs, job["hosts"])[0], p.max_seq_len,
+                         p.reduce_dtype, p.prefill_max,
                          device=specs[0].device, log=log, enforce_budget=True, mps_fraction_cap=bool(job.get("mps_fraction_cap")),
                          dtype=job.get("dtype") or "bfloat16", timeline=bool(job.get("timeline")), run_dir=str(run_dir),
                          run_tag=job.get("tag"), slots=ov["slots"], async_send=ov["async_send"],
-                         link_probe_mib=link_probe_mib(job), **shipping_args(job))
+                         link_probe_mib=link_probe_mib(job), **shipping_args(job), **net)
         rec["load_s"] = time.time() - t0
+        if co.paths:
+            rec["paths"] = co.paths
+        if co.ship_only:                    # --ship-only ends here: the slices are in every rank's cache
+            rec["outcome"] = "shipped"
+            return rec
         if co.link_probe is not None:
             rec["link_probe"] = co.link_probe
         warm = list(job.get("warmup") or [])
@@ -252,6 +259,18 @@ def link_probe_mib(job: dict) -> int | None:
     if not job.get("link_probe"):
         return None
     return int(job.get("link_probe_mib") if job.get("link_probe_mib") is not None else 8)
+
+
+def net_args(job: dict) -> dict:
+    """Net mode and --ship-only (docs/INTERNET.md): named only when the job asks, so a job without them builds the
+    coordinator of before. `listen`: the coordinator's own listen addresses in net mode."""
+    out = {}
+    if job.get("net"):
+        out["net"] = job["net"]
+        out["listen"] = list(job["net"].get("listen") or ["127.0.0.1"])
+    if job.get("ship_only"):
+        out["ship_only"] = True
+    return out
 
 
 def shipping_args(job: dict) -> dict:

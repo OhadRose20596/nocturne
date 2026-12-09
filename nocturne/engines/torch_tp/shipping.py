@@ -233,8 +233,32 @@ def save_memo(memo: dict, path: Path) -> None:
 
 
 # ---- coordinator: send -----------------------------------------------------------------------------------------------------------
-def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") -> dict:
-    """Send the manifest, read the need list, stream every needed slice in chunks, wait for the ack of each one."""
+def progress_log(log=print, every_s: float = 2.0):
+    """A progress callback for send_slices: one `[ship] need` line per rank, then a `[ship] progress` line at most every
+    `every_s` with the bytes sent, the rate since the start and the time left at that rate (docs/INTERNET.md section 10)."""
+    state: dict = {}
+    lock = threading.Lock()
+
+    def progress(rank: str, sent: int, need: int, total: int, done: bool = False) -> None:
+        now = time.time()
+        with lock:
+            st = state.setdefault(rank, {"t0": now, "last": 0.0})
+            if sent == 0 and not done:
+                log(f"[ship] need {rank} {need} of {total} bytes ({need / 1e9:.3f} GB to send, {(total - need) / 1e9:.3f} GB in its cache)")
+                return
+            if not done and now - st["last"] < every_s:
+                return
+            st["last"] = now
+            rate = sent / max(now - st["t0"], 1e-6)
+            left = (need - sent) / rate if rate > 0 else 0.0
+            log(f"[ship] progress {rank} {sent} of {need} bytes, {rate / 1e6:.2f} MB/s, {left:.0f} s left" + (" (done)" if done else ""))
+
+    return progress
+
+
+def send_slices(link: transport.Link, source, manifest: dict, rank: str = "", progress=None) -> dict:
+    """Send the manifest, read the need list, stream every needed slice in chunks, wait for the ack of each one.
+    `progress(rank, bytes sent, bytes needed, manifest bytes, done)`: called per chunk when given; it sends nothing."""
     t0, m0 = time.time(), now_ns()
     slices = manifest["slices"]
     link.send(transport.KIND_WEIGHTS, json.dumps(manifest).encode(), "uint8", aux0=OP_MANIFEST)
@@ -246,7 +270,10 @@ def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") ->
     need = json.loads(bytes(payload).decode())
     if any(not isinstance(i, int) or not 0 <= i < len(slices) for i in need):
         raise ShipRejected(f"{rank}: need list names a slice outside the manifest")
-    shipped = chunks = 0
+    shipped = chunks = sent = 0
+    need_bytes = sum(slices[i]["nbytes"] for i in need)
+    if progress:
+        progress(rank, 0, need_bytes, manifest["total_bytes"])
     for i in need:
         sl = slices[i]
         t, _ = source.read(sl["src"], None if sl["rows"] is None else slice(*sl["rows"]), None if sl["cols"] is None else slice(*sl["cols"]))
@@ -255,6 +282,9 @@ def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") ->
         for chunk in iter_bytes(t):
             link.send(transport.KIND_WEIGHTS, chunk, "uint8", aux0=OP_CHUNK | i << 8, aux1=zlib.crc32(chunk))
             chunks += 1
+            if progress:
+                sent += len(chunk)
+                progress(rank, sent, need_bytes, manifest["total_bytes"])
         link.send(transport.KIND_WEIGHTS, aux0=OP_END | i << 8)
         kind, payload, _, _, aux0, aux1 = link.recv()
         if kind == transport.KIND_ERROR:
@@ -265,6 +295,8 @@ def send_slices(link: transport.Link, source, manifest: dict, rank: str = "") ->
             raise ShipRejected(f"{rank}: slice {sl['name']} rejected: {bytes(payload).decode(errors='replace')}")
         shipped += sl["nbytes"]
     link.send(transport.KIND_WEIGHTS, aux0=OP_DONE)
+    if progress:
+        progress(rank, shipped, need_bytes, manifest["total_bytes"], True)
     return {"manifest_bytes": manifest["total_bytes"], "manifest_slices": len(slices), "shipped_bytes": shipped, "shipped_slices": len(need),
             "chunks": chunks, "ship_s": time.time() - t0, "t0_mono_ns": m0, "t1_mono_ns": now_ns()}
 
@@ -420,14 +452,14 @@ class CacheSource:
 
 
 # ---- coordinator: all ranks at once ------------------------------------------------------------------------------------------------
-def ship_all(links: dict, source, manifests: dict, names: dict) -> tuple[dict, list[str], list[threading.Thread]]:
+def ship_all(links: dict, source, manifests: dict, names: dict, progress=None) -> tuple[dict, list[str], list[threading.Thread]]:
     """One thread per ctl link, started here. Returns ({rank name: stats}, [error text], threads); the first two fill
     in while the threads run, so read them after joining."""
     stats, errors, lock = {}, [], threading.Lock()
 
     def one(gid):
         try:
-            s = send_slices(links[gid], source, manifests[gid], names[gid])
+            s = send_slices(links[gid], source, manifests[gid], names[gid], **({"progress": progress} if progress else {}))
             with lock:
                 stats[names[gid]] = s
         except Exception as e:      # noqa: BLE001 - reported with the rank's name by the caller

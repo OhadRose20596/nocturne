@@ -1,0 +1,19 @@
+# Session 14 part 0, function check (not a result row): 1.5B bf16 PP 2, stage 1 on a worker that is known only to the tracker
+# ("guest": a worker agent on the M5 under another name), so its rank is started, fed and collected through orders
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+stages:
+  - name: s0
+    layers: [0, 14]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [14, 28]
+    lm_head: true
+    ranks:
+      - {host: guest, device: mps, port: 50071}

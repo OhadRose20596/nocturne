@@ -910,6 +910,51 @@ def build_links(rt: RankRuntime, hosts: dict[str, str], listener: Listener, pend
     return links
 
 
+# ---- net mode (docs/INTERNET.md): links through the connectivity ladder; off unless the job carries `net` ---------------
+NET_STEPS = ("lan", "mapped", "reverse", "relay")
+
+
+def net_endpoint(net: dict, addrs: list[str], log=_flush_print):
+    """This process's end of the ladder. The token is read from net["token_file"] when the dict holds none."""
+    from ...net.connector import Endpoint
+    token = net.get("token")
+    if token is None:
+        with open(os.path.expanduser(net["token_file"])) as f:
+            token = f.read().strip()
+    return Endpoint(net["job"], token, tuple(net["tracker"]), net["me"], net.get("steps") or NET_STEPS, addrs, log)
+
+
+def net_open(ep, wanted: list, phase: transport.Phase, paths: list, timeout_s: float = 600.0) -> dict:
+    """Walk the ladder for several links at once. `wanted`: [(key, link id, dial)]. Returns {key: Link}; the record of
+    every walk is appended to `paths`."""
+    out, errors = {}, []
+
+    def one(key, link_id, dial):
+        try:
+            sock, rec = ep.open(link_id, dial, timeout_s)
+            out[key] = transport.Link(sock, phase=phase)
+            paths.append(rec)
+        except Exception as e:      # noqa: BLE001 - every failed link is named
+            errors.append(str(e))
+
+    threads = [threading.Thread(target=one, args=w, daemon=True) for w in wanted]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        for link in out.values():
+            link.close()
+        raise ConnectionError("; ".join(sorted(errors)))
+    return out
+
+
+def net_links(rt: RankRuntime, ep, paths: list) -> dict[int, transport.Link]:
+    """build_links in net mode: one link id per pair (d<lo>.<hi>); the higher gid dials, as it connects on a LAN."""
+    me = rt.spec.gid
+    return net_open(ep, [(g, f"d{min(me, g)}.{max(me, g)}", me > g) for g in sorted(rt.peers())], rt.phase, paths)
+
+
 RUN_TAG = re.compile(r"[A-Za-z0-9._-]+")
 
 
@@ -929,18 +974,29 @@ def host_samplers(specs: list[RankSpec]) -> set[int]:
 
 
 def rank_main(addrs: list[str], port: int, model_dir: str | None, device: str | None, log=_flush_print,
-              run_dir: str | None = None, cache_dir: str | None = None) -> int:
-    """A rank process (gid > 0): wait for the coordinator's ctl link and plan, link up, load, serve."""
+              run_dir: str | None = None, cache_dir: str | None = None, net: dict | None = None) -> int:
+    """A rank process (gid > 0): wait for the coordinator's ctl link and plan, link up, load, serve.
+    `net`: net mode, the links come through the ladder (the rank knows its gid from it)."""
     device = pick_device(device)
     phase = transport.Phase()
-    listener = Listener(addrs, port, phase, log)
     pending: list = []
-    while True:
-        hello, link = listener.q.get()
-        if hello.get("role") == "ctl":
-            ctl = link
-            break
-        pending.append((hello, link))
+    paths: list = []
+    if net:
+        listener = net_endpoint(net, addrs, log)
+        try:
+            ctl = net_open(listener, [("ctl", f"c{int(net['gid'])}", False)], phase, paths, float(net.get("wait_s") or 600.0))["ctl"]
+        except ConnectionError as e:
+            log(f"[hybrid] no control link: {e}")
+            listener.close()
+            return 1
+    else:
+        listener = Listener(addrs, port, phase, log)
+        while True:
+            hello, link = listener.q.get()
+            if hello.get("role") == "ctl":
+                ctl = link
+                break
+            pending.append((hello, link))
     kind, payload, *_ = ctl.recv()
     if kind != transport.KIND_PLAN:
         raise RuntimeError(f"expected the plan, got {transport.KIND_NAMES.get(kind, kind)}")
@@ -957,7 +1013,7 @@ def rank_main(addrs: list[str], port: int, model_dir: str | None, device: str | 
     if timeline:
         rt.start_sampler(addrs, spec.gid in host_samplers(specs))
     try:
-        links = build_links(rt, pl["hosts"], listener, pending)
+        links = net_links(rt, listener, paths) if net else build_links(rt, pl["hosts"], listener, pending)
         if not ship and not model_dir:       # reported after the links are up, so the coordinator reads it instead of waiting for a link
             raise RuntimeError("started without --model, and the plan ships no weights")
         if pl.get("link_probe"):
@@ -969,6 +1025,13 @@ def rank_main(addrs: list[str], port: int, model_dir: str | None, device: str | 
                 manifest, rt.shipping = shipping.receive_slices(ctl, root, log, verify=bool(pl.get("verify_cache")))
                 ph.update(bytes=rt.shipping["received_bytes"], slices=rt.shipping["received_slices"], cache_bytes=rt.shipping["cache_bytes"])
             rt.source = shipping.CacheSource(manifest, root)
+            if pl.get("ship_only"):          # --ship-only: the slices are in the cache and verified; nothing is loaded
+                ctl.send(transport.KIND_READY, json.dumps({"name": spec.name, "gid": spec.gid, "host": spec.host, "ship_only": True,
+                                                           "shipping": rt.shipping, "paths": paths}).encode(), "uint8")
+                time.sleep(1.0)
+                rt.close(None)
+                listener.close()
+                return 0
         if device == "mps" and pl.get("mps_fraction_cap") and spec.budget:
             torch.mps.set_per_process_memory_fraction(spec.budget / torch.mps.recommended_max_memory())
         with phase_span(rt.rec, "load") as ph:
@@ -982,7 +1045,10 @@ def rank_main(addrs: list[str], port: int, model_dir: str | None, device: str | 
         return 1
     with phase_span(rt.rec, "ready"):
         rt.attach(links, ctl)
-        ctl.send(transport.KIND_READY, json.dumps(rt.metrics()).encode(), "uint8")
+        ready = rt.metrics()
+        if net:
+            ready["paths"] = paths
+        ctl.send(transport.KIND_READY, json.dumps(ready).encode(), "uint8")
     try:
         clock.answer(ctl)
         rt.serve()
@@ -1042,8 +1108,10 @@ class Coordinator:
                  enforce_budget: bool = True, mps_fraction_cap: bool = False, ready_timeout_s: float = 1800.0,
                  dtype: str = "bfloat16", timeline: bool = False, run_dir: str | None = None, run_tag: str | None = None,
                  ship_weights: bool = False, cache_dir: str | None = None, verify_cache: bool = False, slots: int = 1,
-                 async_send: bool = False, link_probe_mib: int | None = None):
+                 async_send: bool = False, link_probe_mib: int | None = None, net: dict | None = None, ship_only: bool = False):
         self.log, self.specs, self.max_seq_len, self.prefill_max = log, specs, max_seq_len, prefill_max
+        self.net, self.ship_only = net, ship_only       # net mode and --ship-only (docs/INTERNET.md); both off by default
+        self.paths: dict = {}
         self.link_probe_mib = link_probe_mib            # None: no probe (the default); else MiB of the bulk part
         self.link_probe: dict | None = None
         self.slots, self.async_send = slots, async_send
@@ -1062,7 +1130,7 @@ class Coordinator:
         self.rank = RankRuntime(me, specs, self.cfg, model_dir, self.device, max_seq_len, reduce_dtype, self.phase, log,
                                 enforce_budget=enforce_budget, dtype=dtype, timeline=timeline, slots=slots,
                                 async_send=async_send)
-        self.listener = Listener(listen_addrs, me.port, self.phase, log)
+        self.listener = net_endpoint(net, listen_addrs, log) if net else Listener(listen_addrs, me.port, self.phase, log)
         self.ctl: dict[int, transport.Link] = {}
         if timeline:
             self.rank.start_sampler(listen_addrs, True)
@@ -1109,13 +1177,31 @@ class Coordinator:
             plan_msg["async_send"] = True
         if self.link_probe_mib is not None:
             plan_msg["link_probe"] = True
+        if self.net:                        # per host its ladder candidates instead of one address
+            plan_msg["hosts"] = self.net.get("cands") or {}
+            plan_msg["net"] = {"job": self.net["job"], "steps": list(self.net.get("steps") or NET_STEPS)}
+        if self.ship_only:
+            if not ship:
+                raise RankFailed("ship only: this run ships no weights (one rank, or shipping is off)")
+            plan_msg["ship_only"] = True
         with phase_span(rec, "connect", ranks=len(specs) - 1):
-            for s in specs[1:]:
-                link = connect_link(address(s, me.host, hosts), s.port, {"role": "ctl"}, self.phase)
-                link.sock.settimeout(CTL_TIMEOUT_S)
-                link.send(transport.KIND_PLAN, json.dumps(dict(plan_msg, gid=s.gid)).encode(), "uint8")
-                self.ctl[s.gid] = link
-            links = build_links(self.rank, hosts, self.listener, [])
+            if self.net:
+                mine: list = []
+                opened = net_open(self.listener, [(s.gid, f"c{s.gid}", True) for s in specs[1:]], self.phase, mine)
+                for s in specs[1:]:
+                    link = opened[s.gid]
+                    link.sock.settimeout(CTL_TIMEOUT_S)
+                    link.send(transport.KIND_PLAN, json.dumps(dict(plan_msg, gid=s.gid)).encode(), "uint8")
+                    self.ctl[s.gid] = link
+                links = net_links(self.rank, self.listener, mine)
+                self.paths[me.name] = mine
+            else:
+                for s in specs[1:]:
+                    link = connect_link(address(s, me.host, hosts), s.port, {"role": "ctl"}, self.phase)
+                    link.sock.settimeout(CTL_TIMEOUT_S)
+                    link.send(transport.KIND_PLAN, json.dumps(dict(plan_msg, gid=s.gid)).encode(), "uint8")
+                    self.ctl[s.gid] = link
+                links = build_links(self.rank, hosts, self.listener, [])
         if self.link_probe_mib is not None:        # before any weight or data frame; one link at a time
             with phase_span(rec, "link_probe", mib=self.link_probe_mib) as ph:
                 try:
@@ -1126,7 +1212,10 @@ class Coordinator:
             log(f"[probe] {len(self.link_probe['links'])} links in {self.link_probe['probe_s']:.1f} s")
         threads = []
         if ship:
-            stats, ship_errors, threads = shipping.ship_all(self.ctl, source, manifests, {s.gid: s.name for s in specs})
+            stats, ship_errors, threads = shipping.ship_all(self.ctl, source, manifests, {s.gid: s.name for s in specs},
+                                                            **({"progress": shipping.progress_log(log)} if self.net or self.ship_only else {}))
+        if self.ship_only:
+            return self._ship_only(specs, threads, stats, ship_errors, ready_timeout_s)
         with phase_span(rec, "load") as ph:
             self.rank.load()
             ph.update(bytes=self.rank.loaded_bytes)
@@ -1154,6 +1243,8 @@ class Coordinator:
                 errors.append(f"{msg['rank']}: {msg['error']}")
             elif kind == transport.KIND_READY:
                 self.ready[gid] = msg
+                if msg.get("paths"):
+                    self.paths[specs[gid].name] = msg["paths"]
                 if self.shipping is not None and msg.get("shipping"):
                     self.shipping["ranks"].setdefault(specs[gid].name, {}).update(msg["shipping"])
             else:
@@ -1171,6 +1262,36 @@ class Coordinator:
             for gid, link in self.ctl.items():        # every rank answers clock requests right after READY
                 self.clock["start"][specs[gid].name] = clock.measure(link)
         log(f"[hybrid] all {len(specs)} ranks ready")
+
+    def _ship_only(self, specs, threads, stats, ship_errors, ready_timeout_s) -> None:
+        """--ship-only: every rank has its slices in its cache, verified by hash, and has said so. Nothing is loaded."""
+        for t in threads:
+            t.join()
+        self.shipping["ranks"] = stats
+        self.shipping["ship_s"] = max((v["ship_s"] for v in stats.values()), default=0.0)
+        errors = list(ship_errors)
+        self.ready = {}
+        for gid, link in self.ctl.items():
+            if any(e.startswith(specs[gid].name + ":") for e in errors):
+                continue
+            link.sock.settimeout(ready_timeout_s)
+            try:
+                kind, payload, *_ = link.recv()
+            except (ConnectionError, OSError) as e:
+                errors.append(f"{specs[gid].name}: {type(e).__name__}: {e}")
+                continue
+            msg = json.loads(bytes(payload).decode())
+            if kind == transport.KIND_READY:
+                self.ready[gid] = msg
+                if msg.get("paths"):
+                    self.paths[specs[gid].name] = msg["paths"]
+                self.shipping["ranks"].setdefault(specs[gid].name, {}).update(msg.get("shipping") or {})
+            else:
+                errors.append(f"{msg.get('rank', specs[gid].name)}: {msg.get('error', 'unexpected frame')}")
+        self.stage0_remote, self.head_remote = [], []
+        if errors:
+            raise RankFailed("; ".join(sorted(errors)))
+        self.log(f"[ship] ship only: {len(self.ready)} ranks hold their slices")
 
     # ---- one step -------------------------------------------------------------------------------------------------------
     def _step(self, ids: list[int], pos0: int, want_logits: bool = False) -> tuple[int, torch.Tensor | None]:
@@ -1489,7 +1610,9 @@ class Coordinator:
     def shutdown(self) -> None:
         m_down = clock.now_ns()
         try:
-            if getattr(self, "reader_stuck", False):      # that thread still reads a control link: a clock exchange would race it
+            if self.ship_only:                            # the ranks have left; nothing was loaded
+                pass
+            elif getattr(self, "reader_stuck", False):      # that thread still reads a control link: a clock exchange would race it
                 self.log("[hybrid] no end clock measurement: the head reader did not stop")
             elif not self.clock["end"] and self.ctl and getattr(self, "stage0_remote", None) is not None:
                 for link in self.ctl.values():       # a dead rank must not hold the shutdown for the ctl timeout
@@ -1499,10 +1622,11 @@ class Coordinator:
             self.clock["end"] = {}
             self.log(f"[hybrid] end clock measurement failed: {e}")
         try:
-            self.rank.flush(END_CLOCK_TIMEOUT_S)      # a sender that is stuck must not hold the shutdown: the links are closed below
-            for s in self.stage0_remote:
-                self.ctl[s.gid].send(transport.KIND_SHUTDOWN)
-            self.rank.forward_control(transport.KIND_SHUTDOWN)
+            if not self.ship_only:
+                self.rank.flush(END_CLOCK_TIMEOUT_S)      # a sender that is stuck must not hold the shutdown: the links are closed below
+                for s in self.stage0_remote:
+                    self.ctl[s.gid].send(transport.KIND_SHUTDOWN)
+                self.rank.forward_control(transport.KIND_SHUTDOWN)
         except OSError:
             pass
         time.sleep(0.5)

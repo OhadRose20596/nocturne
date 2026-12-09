@@ -116,6 +116,14 @@ class Operator:
         self.stalled: str | None = None
 
     # ---- hosts ----------------------------------------------------------------------------------------------------------
+    def shell_slots(self) -> list:
+        """The rank slots this operator starts over a shell: all of them. In net mode (nocturne/net/netrun.py) the ranks
+        of a host that is reached through its worker agent are left out."""
+        return self.slots[1:]
+
+    def shell_hosts(self) -> list:
+        return sorted({s.host for s in self.slots})
+
     def peer(self, host: str) -> dict:
         return dict(self.peers["peers"][host], name=host)
 
@@ -219,7 +227,7 @@ class Operator:
             return {}
         d = shell_path(self.cold_dir)
         out = {}
-        for host in sorted({s.host for s in self.slots[1:]}):
+        for host in sorted({s.host for s in self.shell_slots()}):
             try:
                 r = self.sh(host, f"if [ -d {d} ]; then du -sk {d} | cut -f1; rm -rf -- {d}; fi; [ ! -e {d} ] && echo GONE", 300)
                 lines = r.stdout.decode(errors="replace").split()
@@ -243,7 +251,7 @@ class Operator:
 
     def start_ranks(self, wait_s: float = 180.0) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        for s in self.slots[1:]:
+        for s in self.shell_slots():
             p = self.runner.spawn(self.peer(s.host), self.rank_argv(s), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if p is None:
                 continue
@@ -332,7 +340,7 @@ class Operator:
                 time.sleep(0.2)
         self.runner.stop_all()
         found = []
-        for h in sorted({s.host for s in self.slots}):
+        for h in self.shell_hosts():
             try:
                 r = self.runner.run(self.peer(h), kill_argv(self.tag), timeout=30)
             except (OSError, subprocess.SubprocessError) as e:      # one host that does not answer must not skip the others

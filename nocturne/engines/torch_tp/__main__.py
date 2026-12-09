@@ -40,6 +40,8 @@ def main(argv=None):
     r.add_argument("--name", default=""); r.add_argument("--tag", default="", help="run tag, lets the launcher find the process")
     r.add_argument("--run-dir", default=None, help="where this rank writes its timeline files")
     r.add_argument("--cache-dir", default=None, help="slice cache for shipped weights (default ~/.nocturne/cache)")
+    r.add_argument("--net", default=None, help="net mode (docs/INTERNET.md): a JSON file with the job, the tracker and this rank's "
+                   "ladder candidates; the links then come through the ladder. Security is deferred by ADR-009")
     pl = sub.add_parser("plan")
     pl.add_argument("--placement", default=None); pl.add_argument("--peers", default="~/.nocturne/peers.yaml")
     pl.add_argument("--force", action="store_true", help="print the plan even when a rank is over its budget")
@@ -59,9 +61,14 @@ def main(argv=None):
         from .coordinate import exit_on_sigterm
         from .hybrid import rank_main
         exit_on_sigterm()
+        extra = {}
+        if a.net:
+            import json
+            with open(os.path.expanduser(a.net)) as f:
+                extra["net"] = json.load(f)
         return rank_main(a.listen.split(","), a.port, os.path.expanduser(a.model) if a.model else None, a.device,
                          run_dir=os.path.expanduser(a.run_dir) if a.run_dir else None,
-                         cache_dir=os.path.expanduser(a.cache_dir) if a.cache_dir else None)
+                         cache_dir=os.path.expanduser(a.cache_dir) if a.cache_dir else None, **extra)
     if a.cmd == "plan" and a.auto:
         from .autoplan import plan_main
         return plan_main(a)
