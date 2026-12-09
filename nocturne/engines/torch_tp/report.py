@@ -64,10 +64,13 @@ def run_metrics(data: dict) -> dict:
                 if not r["window_ns"]:
                     continue
                 put(f"util.{w}.{dev}", r["utilization"] * 100)
+                put(f"window_s.{w}.{dev}", r["window_ns"] / 1e9)
                 for st in palette.STATE_ORDER:
                     put(f"state.{w}.{dev}.{st}", r["share"][st] * 100)
+                    put(f"state_s.{w}.{dev}.{st}", r["ns"][st] / 1e9)                  # session 14: seconds beside every share
                 for g in palette.GROUP_ORDER:
                     put(f"group.{w}.{dev}.{g}", r["groups_share"][g] * 100)
+                    put(f"group_s.{w}.{dev}.{g}", r["groups_ns"][g] / 1e9)
             w = row["window"]
             if w["hidden_comm_ns"] is not None:
                 put(f"hidden_comm_ms.{dev}", w["hidden_comm_ns"] / 1e6)
@@ -84,6 +87,17 @@ def run_metrics(data: dict) -> dict:
         put("compute_s_per_token.sum", work["compute_s_per_token_sum"])
         put("device_s_per_token", work["device_s_per_token"])
         put("useful_share", work["useful_share"] * 100 if work["useful_share"] is not None else None)
+    crit = data.get("critical")
+    if crit:                                # compute on the critical path beside the sum of compute (docs/MEASUREMENT.md section 17)
+        put("critical_compute_s", crit["critical_compute_s"])
+        put("critical_share", crit["share_of_window"] * 100 if crit["share_of_window"] is not None else None)
+        put("critical_compute_ms_per_token", crit["critical_compute_s_per_token"] * 1e3 if crit["critical_compute_s_per_token"] is not None else None)
+        if part:
+            put("compute_sum_s", sum(row["window"]["ns"]["compute"] for row in part["per_device"].values()) / 1e9)
+    chk = data.get("frames_check")
+    if chk:
+        put("frames_checked", chk["checked"])
+        put("frames_differ", chk["differ"] + chk["unpaired"])
     fr = data.get("frames") or {}
     put("bytes_per_decode_step", fr.get("bytes_per_step"))
     for l in data.get("links") or []:
@@ -113,7 +127,9 @@ def run_metrics(data: dict) -> dict:
     return m
 
 
-UNITS = (("compute_s_per_token", "s"), ("device_s_per_token", "s"), ("useful_share", "% of device time"), ("efficiency_vs_single", "ratio"),
+UNITS = (("critical_compute_s", "s"), ("critical_share", "% of window"), ("critical_compute_ms_per_token", "ms"), ("compute_sum_s", "s"),
+         ("state_s.", "s"), ("group_s.", "s"), ("window_s.", "s"), ("frames_", "frames"),
+         ("compute_s_per_token", "s"), ("device_s_per_token", "s"), ("useful_share", "% of device time"), ("efficiency_vs_single", "ratio"),
          ("split_bound_ms", "ms"), ("tokens_per_s", "tokens/s"), ("decode_ms_per_step", "ms"), ("prefill_ms_per_prompt_token", "ms"), ("util.", "% of window"),
          ("state.", "% of window"), ("group.", "% of window"), ("hidden_comm_ms", "ms"), ("hidden_comm_share", "% of window"),
          ("near_split_share_of_wait", "% of the two waits"), ("near_split_share", "% of window"), ("bytes_per_decode_step", "bytes"), ("bytes_run", "bytes"), ("mb_per_s_in_flight", "MB/s"),
@@ -378,8 +394,11 @@ def mean_states(c: dict, window: str = "window") -> dict:
         share = {st: c["metrics"][f"state.{window}.{d}.{st}"]["mean"] / 100 for st in palette.STATE_ORDER}
         grp = {g: c["metrics"][f"group.{window}.{d}.{g}"]["mean"] / 100 for g in palette.GROUP_ORDER}
         bound = c["metrics"].get(f"split_bound_ms.{d}")
+        sec = {st: c["metrics"].get(f"state_s.{window}.{d}.{st}") for st in palette.STATE_ORDER}
         out[d] = {window: {"share": share, "groups_share": grp, "window_ns": 1, "split_reliable": split_reliable(c, window, d),
                            "bound_ms": bound["max"] if bound else None}}
+        if all(sec.values()):               # the mean seconds of the runs, so the label of a bar gives seconds first
+            out[d][window]["ns"] = {st: v["mean"] * 1e9 for st, v in sec.items()}
     return out
 
 
@@ -401,7 +420,8 @@ def fig_states(configs: list[dict]):
         ax.set_title(f"{c['name']}:  {runconfig.SPLIT_WORDS.get(c['config']['split'], c['config']['split'])}\n"
                      + (f"device states of {n} of the {of} run{'s' if of != 1 else ''} (the others recorded none)" if n != of
                         else f"mean of {n} run{'s' if n != 1 else ''}"), loc="left", fontsize=9)
-    axs[-1, 0].set_xlabel("share of the inference window (%), mean over the runs; right: compute, transfer, wait and idle", loc="left")
+    axs[-1, 0].set_xlabel("share of the inference window (%), mean over the runs; right: seconds of compute, transfer, wait and idle, the share in brackets",
+                          loc="left")
     fig.legend(handles=card.state_handles(merged=palette.WAIT_LABEL if merged else None), loc="lower center", ncol=3 if merged else 5,
                frameon=False, fontsize=8)
     fig.tight_layout(rect=(0, 0.09 if merged else 0.05, 0.70, 1))
@@ -442,12 +462,23 @@ def headline_keys(configs: list[dict]) -> list[tuple[str, str, int]]:
            ("device_s_per_token", "device seconds per token (devices times window over tokens)", 4),
            ("useful_share", "useful share %: compute over device time (the mean of the compute shares)", 1),
            ("efficiency_vs_single", "efficiency against one machine: its compute s per token over this config's device s per token", 3)]
+    out += [("critical_compute_s", "compute on the critical path s (docs/MEASUREMENT.md section 17)", 3),
+            ("compute_sum_s", "compute summed over the devices s, inference window", 3),
+            ("critical_share", "compute on the critical path, % of the inference window", 1),
+            ("critical_compute_ms_per_token", "compute on the critical path, ms per decode token", 2)]
     out += [(f"compute_s_per_token.{d}", f"compute seconds per token, {d}", 4) for d in devs]
-    for w, name in (("window", "inference window"), ("prefill", "prefill"), ("decode", "decode")):
-        out += [(f"util.{w}.{d}", f"compute utilization %, {name}, {d}", 1) for d in devs]
+    for w, name in (("window", "inference window"), ("prefill", "prefill"), ("decode", "decode")):          # seconds first, then the share
+        for d in devs:
+            out += [(f"state_s.{w}.{d}.compute", f"compute s, {name}, {d}", 3), (f"util.{w}.{d}", f"compute utilization %, {name}, {d}", 1)]
+    for st, name in (("transfer", "transfer"), ("net_wait", "wait with data in flight"), ("peer_wait", "wait, peer has not started to send"), ("idle", "idle")):
+        for d in devs:
+            out += [(f"state_s.window.{d}.{st}", f"{name} s, inference window, {d}", 3), (f"state.window.{d}.{st}", f"{name} %, inference window, {d}", 1)]
     for g in ("communication", "idle"):
-        out += [(f"group.window.{d}.{g}", f"{g} %, inference window, {d}", 1) for d in devs]
-    out += [(f"hidden_comm_share.{d}", f"hidden communication %, {d}", 1) for d in devs]
+        for d in devs:
+            out += [(f"group_s.window.{d}.{g}", f"group {g} s, inference window, {d}", 3), (f"group.window.{d}.{g}", f"group {g} %, inference window, {d}", 1)]
+    out += [("frames_checked", "frames checked at both ends", 0), ("frames_differ", "frames whose two ends do not agree", 0)]
+    for d in devs:
+        out += [(f"hidden_comm_ms.{d}", f"hidden communication ms, {d}", 1), (f"hidden_comm_share.{d}", f"hidden communication %, {d}", 1)]
     out += [("bytes_per_decode_step", "bytes per decode step", 0), ("bytes_run.total", "bytes per run, all links", 0),
             ("shipped_bytes", "shipped bytes", 0), ("ship_s", "ship time s", 2), ("bring_up_s", "bring up s (connect to ready)", 2),
             ("setup_s", "setup s (first span to first counted request)", 2), ("inference_s", "inference window s", 2),

@@ -457,3 +457,129 @@ The timeline summary adds `rss_peak_bytes` and `rss_last_bytes` per cpu or xpu r
 **Validity.** `record.json` gets `validity: {valid, reasons, forced, unknown}` when a host was probed. `unknown` lists the hosts whose power state was not read at the start or the end; such a run stays valid and is not proven to be. A host on battery at the start or the end makes `valid` false, unless `--allow-battery` moved the reason to `forced`. `host_probe.<host>.throttled_during_run` is true when the throttle counter rose or the end probe says throttled; it is reported and does not change `valid`. A run that is not valid is still recorded, and its run card carries a warning. The report across runs does not read the mark yet. Leave such a run out of tables of measurements, or mark it.
 
 **What a run on a laptop cannot tell.** Without root there is no package power, no core temperature on macOS, and no per core frequency on Apple silicon. A frequency read at the start and the end can miss a dip in the middle; the per step compute times in the timeline show such a dip as a slower stretch.
+
+## 17. Compute on the critical path (session 14)
+
+Section 10 adds the compute time of every device. That sum is what the devices worked. It is not what a token waited for. Two ranks of one TP group compute side by side, so their compute seconds add up in the sum and overlap in time. `timeline.critical_compute` gives the compute that lies on the path of a step: the compute a step cannot finish without, if every transfer and every wait took no time.
+
+**Stages and ranks.** A rank is named `s<stage>/<index>`. The ranks of one stage are a TP group. A stage with one rank is a pipeline stage. A coordinator that is not a rank of a stage counts as a stage of its own.
+
+**A step.** A step is one pass of one request through the stages: a prefill step, or a decode step of one token. Every rank tags its spans with the request and counts its own steps. The k-th step of a request on one rank is the k-th step of that request on every other rank.
+
+**A segment.** Inside a TP group a rank computes, then takes part in an all-reduce, then computes again. A segment is the compute of one rank between two all-reduces of a step: the sum of its `compute` spans from the end of one all-reduce wait to the start of the next one. The compute before the first all-reduce of the step is the first segment. The compute after the last one is the last segment. Every rank of a group has the same number of segments in a step, because every rank takes part in every all-reduce.
+
+**The definition.**
+
+- Critical compute of a stage in a step. One rank: the sum of its compute spans of that step. A TP group: for each segment the longest compute among the ranks, added over the segments. The group cannot pass an all-reduce before its slowest rank has its partial.
+- `critical_compute_s` of a step: the sum over the stages. The stages of a pipeline work one after another on a step.
+- `critical_compute_s` of a request: the sum over its steps. The prefill steps and the decode steps are also given apart.
+- `critical_compute_s_per_token`: the critical compute of the decode steps of the counted requests over the number of those steps. A decode step is one token.
+
+Host copies, sends and waits are never part of it. Warm-up requests are left out.
+
+**Worked example: two ranks, two segments.** One step of a TP group of ranks A and B, one layer, so two all-reduces. The last segment after the second all-reduce is empty here.
+
+| | segment 1 (before the first all-reduce) | segment 2 (before the second all-reduce) | sum of the rank |
+|---|---|---|---|
+| rank A | 3 ms | 2 ms | 5 ms |
+| rank B | 1 ms | 4 ms | 5 ms |
+| longest | 3 ms (A) | 4 ms (B) | |
+
+The critical compute of the step is 3 + 4 = 7 ms. The sum of compute over the devices is 10 ms. The compute of the slowest rank is 5 ms. So the critical compute lies between the slowest rank and the sum: A holds the group up in the first segment and B in the second, and neither rank alone shows that. If the step took 20 ms, 7 ms of it were compute on the path and 13 ms were transfers and waits.
+
+**Several requests in flight.** With K requests in flight the paths of the requests run side by side. Their critical computes do not follow each other on one time line, so their sum can be longer than the window. The value is therefore defined per request. The run then reports three numbers.
+
+- `per_request_mean_s`: the mean over the counted requests. This is the compute on the path of one request.
+- `critical_compute_s`: the sum over the counted requests, divided by the mean number of requests in flight. The mean number in flight is the sum of the request times over the time in which at least one request is in work. With one request at a time it is 1 and the value is the plain sum. With K requests that start and end together it is K and the value is the mean per request. In between (six requests over three slots) it is the compute on the path per slot.
+- `share_of_window`: `critical_compute_s` over the inference window. `share_of_request_time`: the sum over the requests, over the sum of the request times. The two differ only by the gaps between requests.
+
+The reason for the division: a share of the window must compare one path with one window. Without it a run of three requests in flight could show 250 percent.
+
+**Bounds, checked on every run.** The critical compute of a request is not more than the time of the request: its segments and its stages follow each other in time. So `critical_compute_s` is not more than the inference window. It is not more than the sum of compute over the ranks: the longest of a segment is not more than the sum of that segment. With one rank per device that is the sum over the devices of section 10. The result carries `over_request` (requests whose critical compute is longer than their own time, which must be none) and `compute_sum_s`. The tests check the bounds on every recorded run of session 11.
+
+**Who holds the path.** `per_rank_s` and `per_device_s` give each rank and each device the segments in which it was the longest of its group, and for a stage of one rank all of its compute. They add up to the sum over the requests. A device with a small part computes, and the path rarely waits for it.
+
+**When the segments cannot be matched.** If the ranks of a group do not have the same number of segments in a step (a run that failed part way), the stage falls back to the compute of its slowest rank in that step. That is a lower bound of the definition. The step is counted in `unmatched_steps` and the card says so.
+
+Limits.
+
+- A segment is as sharp as the device sync at the end of a compute span (section 16). With `--async-send` the compute thread does not wait for the device, so the segments are thread time (section 3.1).
+- Critical compute is not the time a faster network would give. A rank that finishes a segment early starts its send early, and its frame can be in flight while the slow rank still computes. The number says what part of a step is compute that no network can remove.
+- Two ranks on one device (a loopback run) share the device. Their segments are then longer than on two devices, and the longest of each segment still counts once.
+
+## 18. Seconds beside every share (session 14)
+
+A share of the window says how busy a device was. It does not say how long. Two runs with the same shares can differ by a factor of ten in time. So every place that shows a share of section 10 also shows the seconds, seconds first and the share in brackets: `12.41 s (36.2%)`.
+
+`timeline.device_table` builds the numbers once, and every view prints that one table:
+
+| per device | meaning |
+|---|---|
+| compute, transfer, wait with data in flight, wait for a peer that has not started to send, idle | the five states of section 10, in seconds of the inference window, each with its share |
+| the window | the inference window in seconds. It is the same for every device |
+| on the path | the seconds in which the device held the critical path (section 17, `per_device_s`) |
+
+| totals | meaning |
+|---|---|
+| per state | the sum over the devices. The sum of compute is `compute_sum_s` |
+| critical compute | `critical_compute_s` of section 17, printed beside the sum of compute, with its share of the window |
+| device time | the number of devices times the window |
+
+A device whose two waits cannot be told apart (section 10) gets one wait cell, as in the bar.
+Where it is shown: the run card (the bar labels and the table), the report across runs (rows in seconds before the rows in percent), the timeline page, the run page of the dashboard and the explorer export. The record keeps the table as `timeline.table`.
+
+## 19. Bytes at both ends of every frame (session 14)
+
+The recorder of the sender writes the wire bytes of each frame on its send span. The recorder of the receiver writes the wire bytes it read on its wait span. A socket keeps its order, so the k-th send span of a socket and its k-th wait span are the same frame (section 5 uses the same match for the time in flight).
+
+`timeline.frame_check` compares the two numbers frame by frame, on every socket of the run, warm-up included:
+
+- `checked`: frames with both ends recorded.
+- `differ`: frames whose two byte counts are not equal. It must be 0.
+- `unpaired`: sends with no receive, or receives with no send. A run that ended in the middle of a step has some.
+- `bytes_sent`, `bytes_received`: per directed link and for the run.
+
+The run card prints `frames checked at both ends: N, differ: M`. A run with a difference or an unpaired frame carries a warning at the top of its card, and the record has `timeline.frames.ok` false.
+On the timeline page a send block and its receive block show the same frame number and the bytes of both ends in their tooltips.
+
+What the check can and cannot find. Both numbers come from the same header format, so a frame that was cut or doubled, a frame matched to the wrong socket, or a recorder that lost a span shows up. A payload whose bytes changed on the way and kept its length does not. TCP carries the checksum for that.
+
+## 20. The cost of the recorder (session 14)
+
+The recorder takes a clock reading per span and, on a GPU rank, waits for the device at the end of a compute span. Session 11 measured its cost between machines. Session 14 measures it on the M5 loopback, where there is no network to hide it: the standard workload, three runs with `--timeline` and three without, for one rank, a TP group of two and a pipeline of two, on the 1.5B and the 7B model. The numbers and the reading are in `experiments/RESULTS.md` and in `experiments/session14_trust/VERIFY.md`.
+
+## 21. Where the time of one all-reduce goes (session 14)
+
+`python -m nocturne.engines.torch_tp.tpcost RUN_DIR [--out DIR]` reads a recorded run and splits every all-reduce of every rank of a TP group into its parts, in the order they happen on the rank:
+
+| part | what the rank does | from which spans |
+|---|---|---|
+| compute | works on its partial since the end of the previous all-reduce | `compute` |
+| device sync | waits for the device before the partial leaves it | `compute` with the mark `ch` = `y` |
+| copy to the host | brings the partial to host memory | `host_copy` before the send |
+| send | the send calls, one per peer | `send` |
+| wait, data in flight | blocked on a peer whose frame was already on its way | `allreduce_wait` after the start of the peer's send |
+| wait, peer has not started to send | blocked on a peer that was still computing | `allreduce_wait` before it |
+| sum and copy back | adds the partials and takes the sum back to the device | `host_copy` after the wait |
+
+Per rank and per phase (prefill steps, decode steps) it prints the median and the 90th percentile of each part in ms, and of the whole all-reduce. `--out` also writes `tpcost.json`, `tpcost.md` and `tpcost.html` with a stacked bar per rank. The bar uses the mean, because means add up to the mean of the whole and medians do not. Nothing is written into the run folder.
+
+**The device sync mark.** Until session 14 a rank recorded one compute span that ended after the device sync. Now it records two: the work of its thread, then the wait for the device, marked `ch` = `y`. Both are `compute` to every other reader, so section 10 and section 17 give the same numbers as before. A run recorded before session 14 has no mark: its table has no sync column and says so.
+
+**The two waits** are split at the start of the peer's send on the coordinator clock, as in section 10. Where the clock bound of the run cannot carry the split, the two are one column, `wait`.
+
+**The read start.** With `--timeline` a link notes when the header of a frame had arrived (`transport.STAMP`, off without the recorder). The wait span carries it as `r0_ns`, column 11 of the timeline file. From `r0` to the end of the span the rank reads the payload. The timeline page draws that part as the receive block (section 23). Files from before session 14 have ten columns and no read start.
+
+Limits. The parts are thread time of the rank's own thread. A frame that left on a helper thread (a large frame, or `--async-send`) has its send outside the thread, so its `send` part is the handoff. With two ranks on one device (loopback) the device sync of one rank also waits for the other rank's work.
+
+## 22. The floor of an all-reduce exchange (session 14)
+
+`python -m nocturne.engines.torch_tp.arfloor --peer HOST --hidden 3584 --count 56 --repeats 50` measures what one decode step of a TP group of two would pay for its all-reduces if compute took no time: no model, no device, the transport alone.
+
+One round is `count` exchanges. In an exchange each side sends one frame of `hidden` values in bf16 (2 bytes each, plus the frame header) and then reads the peer's. That is the order of a real all-reduce: every rank sends before it receives. The tool runs `repeats` rounds after 5 warm-up rounds and prints the median and the 90th percentile of a round and of one exchange, from both ends. `--peer 127.0.0.1` starts the far side itself. For another host, start `arfloor --serve --bind ADDR` there first.
+
+**The same with torch.distributed.** The second half runs the same exchange as `torch.distributed.all_reduce` over the gloo backend: CPU tensors, the same two addresses, a port of the run range. It is the reference of a library all-reduce on the same link. If the installed torch has no gloo, the tool says so and stops that half. Nothing is installed for it.
+
+Ports: 50077 for our transport, 50078 for the gloo rendezvous. On loopback both bind 127.0.0.1. The peers of the gloo half open further ports that torch picks itself. Security is deferred by ADR-009.
+
+Limits. Loopback has no wire, so the number is the cost of the system calls, the copies and the wake-ups of two processes. Between hosts the link adds its round trip. The gloo half adds the tensors on the CPU, so it also holds one add of `hidden` values that our half does not.

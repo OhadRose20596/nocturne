@@ -854,9 +854,14 @@ def _main(argv, guard: dict) -> int:
                 rec["phases"] = rec["timeline"].pop("phases", None)
                 part = rec["timeline"].get("partition")
                 if part:
-                    log("[run] compute share of the inference window: " + ", ".join(
-                        f"{d} {v['window']['utilization'] * 100:.1f}%" for d, v in part["per_device"].items())
+                    log("[run] compute in the inference window: " + ", ".join(
+                        f"{d} {timeline.s_share(v['window']['ns']['compute'] / 1e9, v['window']['utilization'])}" for d, v in part["per_device"].items())
                         + ("" if part["exact"] else "; THE PARTS DO NOT ADD UP"))
+                tab = rec["timeline"].get("table") or {}
+                if tab.get("critical"):
+                    log("[run] " + timeline.critical_words(tab["critical"], tab["totals"]["seconds"]["compute"]))
+                if tab.get("frames"):
+                    log("[run] " + timeline.frames_words(tab["frames"]) + ("" if tab["frames"]["ok"] else " THE TWO ENDS DO NOT AGREE"))
             if rec["timeline"]:
                 log(timeline_line(rec["timeline"], rec["frames"]))
         except Exception as e:      # noqa: BLE001 - a broken chart must not lose the run

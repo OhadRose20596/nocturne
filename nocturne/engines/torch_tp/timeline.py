@@ -50,6 +50,9 @@ def load(run_dir: str | Path, clocks: dict | None = None) -> dict:
         for e in events:
             e["t0"] = clock.to_coordinator(e.pop("t0_ns"), st, en)
             e["t1"] = clock.to_coordinator(e.pop("t1_ns"), st, en)
+            r0 = e.pop("r0_ns", None)           # the start of the read of an awaited frame (session 14); clamped into its wait span
+            if r0 is not None:
+                e["r0"] = min(max(clock.to_coordinator(r0, st, en), e["t0"]), e["t1"])
         ph = [{"name": n, "t0": clock.to_coordinator(a, st, en), "t1": clock.to_coordinator(b, st, en), "info": info or {}}
               for n, a, b, info in meta.get("phases") or []]
         ranks.append({"meta": meta, "events": events, "aligned": bool(c.get("start")) or meta["gid"] == 0, "phases": ph})
@@ -218,6 +221,47 @@ def in_flight(run: dict) -> dict:
         o["frames"].sort()
         o["sends"].sort()
     return out
+
+
+def frame_check(run: dict, skip_reqs: set | None = None) -> dict:
+    """Bytes at both ends of every frame (session 14, B3; docs/MEASUREMENT.md section 19). The k-th send span of a
+    socket and its k-th wait span are one frame: the sender recorded the bytes it handed to the kernel, the receiver
+    the bytes it read. Per directed link and for the run: `checked` (frames with both ends), `differ` (their bytes are
+    not equal), `unpaired` (a send with no receive, or a receive with no send), `no_bytes` (a wait span on a data
+    socket that carries no byte count), and the byte totals of the two ends. `ok`: nothing differs, nothing is
+    unpaired. Every frame of every socket is checked, warm-up requests included, unless skip_reqs names them."""
+    skip = skip_reqs or ()
+    links: dict = {}
+    for (a, b, ch), (sends, waits) in sorted(socket_pairs(run).items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")):
+        l = links.setdefault(f"{a} -> {b}", {"from": a, "to": b, "checked": 0, "differ": 0, "unpaired": 0, "bytes_sent": 0, "bytes_received": 0,
+                                             "first_differ": None})
+        for k, (x, y) in enumerate(zip(sends, waits)):
+            if x["req"] in skip:
+                continue
+            l["checked"] += 1
+            l["bytes_sent"] += x["bytes"]
+            l["bytes_received"] += y["bytes"]
+            if x["bytes"] != y["bytes"]:
+                l["differ"] += 1
+                if l["first_differ"] is None:
+                    l["first_differ"] = {"frame": k, "channel": ch, "sent": x["bytes"], "received": y["bytes"], "req": x["req"]}
+        n = min(len(sends), len(waits))
+        l["unpaired"] += abs(len(sends) - len(waits))
+        l["bytes_sent"] += sum(x["bytes"] for x in sends[n:] if x["req"] not in skip)
+        l["bytes_received"] += sum(y["bytes"] for y in waits[n:] if y["req"] not in skip)
+    no_bytes = sum(1 for rk in run["ranks"] for e in rk["events"] if e["kind"] in WAITS and e["peer"] and not e["bytes"] and e["t1"] > e["t0"])
+    tot = {k: sum(l[k] for l in links.values()) for k in ("checked", "differ", "unpaired", "bytes_sent", "bytes_received")}
+    return dict(tot, no_bytes=no_bytes, ok=not tot["differ"] and not tot["unpaired"], links=links)
+
+
+def frame_numbers(run: dict) -> None:
+    """Give every send span and every wait span its place on its socket (`frame`, from 0) and the bytes the other end
+    recorded for it (`far_bytes`), so a page can show that a send block and a receive block are one frame."""
+    for (a, b, ch), (sends, waits) in socket_pairs(run).items():
+        for k, x in enumerate(sends):
+            x["frame"], x["far_bytes"] = k, waits[k]["bytes"] if k < len(waits) else None
+        for k, y in enumerate(waits):
+            y["frame"], y["far_bytes"] = k, sends[k]["bytes"] if k < len(sends) else None
 
 
 def sent_in_background(run: dict, async_send: bool | None = None) -> bool:
@@ -546,6 +590,219 @@ def partition(run: dict, requests: list[dict] | None = None, clocks: dict | None
     return out
 
 
+# ---- compute on the critical path (session 14, B1; docs/MEASUREMENT.md section 17) -----------------------------------------
+def stage_of(rank: str) -> str:
+    """The stage of a rank named s<stage>/<index>; a coordinator that is no rank of a stage is a stage of its own."""
+    return rank.split("/")[0]
+
+
+def segments(events: list) -> list:
+    """The compute of one rank in one step per segment (ns): the compute spans up to the first all-reduce wait, between
+    two all-reduces, and after the last one. The waits of one all-reduce (one per peer) follow each other with no compute
+    span between them and close one segment. Always one more entry than the step has all-reduces."""
+    out, acc, waiting = [], 0.0, False
+    for e in sorted(events, key=lambda e: e["t0"]):
+        if e["kind"] == "compute":
+            acc += e["t1"] - e["t0"]
+            waiting = False
+        elif e["kind"] == "allreduce_wait" and not waiting:
+            out.append(acc)
+            acc, waiting = 0.0, True
+    out.append(acc)
+    return out
+
+
+def stage_critical(per_rank: dict) -> tuple:
+    """Pure. per_rank: {rank: [segment ns]} of one stage in one step. Returns (critical ns, {rank: ns it held the path},
+    matched). One rank: its compute. A group: per segment the longest among the ranks. Ranks whose segment counts differ
+    cannot be matched: the stage then gets the compute of its slowest rank, a lower bound, and matched is False."""
+    if len(per_rank) == 1:
+        (rank, seg), = per_rank.items()
+        return sum(seg), {rank: sum(seg)}, True
+    if len({len(seg) for seg in per_rank.values()}) != 1:
+        rank = max(per_rank, key=lambda r: sum(per_rank[r]))
+        return sum(per_rank[rank]), {rank: sum(per_rank[rank])}, False
+    held = dict.fromkeys(per_rank, 0.0)
+    for j in range(len(next(iter(per_rank.values())))):
+        rank = max(per_rank, key=lambda r: per_rank[r][j])
+        held[rank] += per_rank[rank][j]
+    return sum(held.values()), held, True
+
+
+def critical_compute(run: dict, requests: list[dict] | None = None) -> dict | None:
+    """The compute on the path of every step of the counted requests, per request and for the run (section 17).
+    A step of a request is matched across the ranks by its order on each rank. Times in seconds."""
+    warm = warmup_reqs(requests)
+    steps: dict = {}                        # {req: {rank: {step: [events]}}}
+    devices = {}
+    for rk in run["ranks"]:
+        m = rk["meta"]
+        devices[m["rank"]] = device_key(m["host"], m["device"])
+        for e in rk["events"]:
+            if e["step"] >= 0 and e["req"] not in warm:
+                steps.setdefault(e["req"], {}).setdefault(m["rank"], {}).setdefault(e["step"], []).append(e)
+    if not steps:
+        return None
+    iv = request_intervals(run, requests)
+    stamps = {r["req"]: (r["t0_mono_ns"], r["t1_mono_ns"]) for r in requests or [] if r.get("t1_mono_ns") and not r.get("warmup")}
+    held = dict.fromkeys(devices, 0.0)
+    per_stage: dict = {}
+    reqs, unmatched, n_steps, compute_sum = [], 0, 0, 0.0
+    for req in sorted(steps):
+        ranks = {name: [by[k] for k in sorted(by)] for name, by in steps[req].items()}
+        n = max(len(v) for v in ranks.values())
+        row = {"req": req, "steps": n, "prefill_ns": 0.0, "decode_ns": 0.0, "decode_steps": 0, "uneven_steps": len({len(v) for v in ranks.values()}) > 1}
+        for k in range(n):
+            here = {name: v[k] for name, v in ranks.items() if k < len(v)}
+            tokens = max(e["tokens"] for ev in here.values() for e in ev)
+            by_stage: dict = {}
+            for name, ev in here.items():
+                seg = segments(ev)
+                compute_sum += sum(seg)
+                by_stage.setdefault(stage_of(name), {})[name] = seg
+            total = 0.0
+            for st, per_rank in by_stage.items():
+                c, who, ok = stage_critical(per_rank)
+                total += c
+                per_stage[st] = per_stage.get(st, 0.0) + c
+                unmatched += not ok
+                for name, v in who.items():
+                    held[name] += v
+            row["decode_ns" if tokens == 1 else "prefill_ns"] += total
+            row["decode_steps"] += tokens == 1
+        n_steps += n
+        a, b = stamps.get(req) or (None, None)
+        v = iv.get(req) or {}
+        if a is None:
+            spans = [x for x in (v.get("prefill"), v.get("decode")) if x]
+            a, b = (min(x[0] for x in spans), max(x[1] for x in spans)) if spans else (None, None)
+        row.update(critical_ns=row["prefill_ns"] + row["decode_ns"], t0=a, t1=b, time_ns=(b - a) if a is not None else None,
+                   decode_time_ns=(v["decode"][1] - v["decode"][0]) if v.get("decode") else None)
+        reqs.append(row)
+    total = sum(r["critical_ns"] for r in reqs)
+    timed = [r for r in reqs if r["time_ns"]]
+    in_work = length(union([(r["t0"], r["t1"]) for r in timed]))
+    req_time = sum(r["time_ns"] for r in timed)
+    flight = req_time / in_work if in_work else 1.0
+    win = inference_window(run, requests)
+    window = (win[1] - win[0]) if win else None
+    dec, dec_steps = sum(r["decode_ns"] for r in reqs), sum(r["decode_steps"] for r in reqs)
+    dec_time = sum(r["decode_time_ns"] for r in reqs if r["decode_time_ns"])
+    per_device: dict = {}
+    for name, v in held.items():
+        per_device[devices[name]] = per_device.get(devices[name], 0.0) + v / 1e9
+    s = lambda x: None if x is None else x / 1e9
+    crit = total / flight
+    return {"critical_compute_s": s(crit), "sum_over_requests_s": s(total), "per_request_mean_s": s(total / len(reqs)),
+            "requests_in_flight_mean": flight, "window_s": s(window), "share_of_window": crit / window if window else None,
+            "share_of_request_time": total / req_time if req_time else None,
+            "prefill_s": s(sum(r["prefill_ns"] for r in reqs)), "decode_s": s(dec), "decode_steps": dec_steps,
+            "critical_compute_s_per_token": s(dec / dec_steps) if dec_steps else None,
+            "decode_share_of_decode_time": dec / dec_time if dec_time else None,
+            "compute_sum_s": s(compute_sum), "per_stage_s": {k: s(v) for k, v in sorted(per_stage.items())},
+            "per_rank_s": {k: s(v) for k, v in held.items()}, "per_device_s": per_device,
+            "steps": n_steps, "unmatched_steps": unmatched, "uneven_requests": [r["req"] for r in reqs if r["uneven_steps"]],
+            "over_request": [r["req"] for r in reqs if r["time_ns"] and r["critical_ns"] > r["time_ns"]],
+            "requests": [{"req": r["req"], "steps": r["steps"], "decode_steps": r["decode_steps"], "critical_compute_s": s(r["critical_ns"]),
+                          "prefill_s": s(r["prefill_ns"]), "decode_s": s(r["decode_ns"]), "time_s": s(r["time_ns"]),
+                          "share_of_time": r["critical_ns"] / r["time_ns"] if r["time_ns"] else None} for r in reqs]}
+
+
+# ---- seconds beside every share (session 14, B2; docs/MEASUREMENT.md section 18) ----------------------------------------------
+def fmt_s(v: float | None) -> str:
+    """Seconds with four significant places at most: 341.7 s, 12.41 s, 1.234 s, 0.0412 s."""
+    if v is None:
+        return "-"
+    return f"{v:,.1f} s" if v >= 100 else f"{v:.2f} s" if v >= 10 else f"{v:.3f} s" if v >= 1 else f"{v:.4f} s"
+
+
+def s_share(seconds: float | None, share: float | None) -> str:
+    """Seconds first, the share in brackets: 12.41 s (36.2%)."""
+    return fmt_s(seconds) + (f" ({share * 100:.1f}%)" if share is not None else "")
+
+
+CRITICAL_KEYS = ("critical_compute_s", "compute_sum_s", "share_of_window", "critical_compute_s_per_token", "requests_in_flight_mean",
+                 "per_request_mean_s", "sum_over_requests_s", "prefill_s", "decode_s", "decode_steps", "unmatched_steps", "over_request")
+FRAME_KEYS = ("checked", "differ", "unpaired", "no_bytes", "bytes_sent", "bytes_received", "ok")
+
+
+def device_table(part: dict | None, critical: dict | None = None, frames: dict | None = None) -> dict | None:
+    """Pure. One table for every view: per device the seconds of the five states of the inference window with their
+    shares, the window, and the seconds the device held the critical path; the totals over the devices with the critical
+    compute beside the sum of compute; per directed link the frames checked and the bytes at both ends."""
+    if not part:
+        return None
+    win = part["window"]["ms"] / 1e3
+    rows = []
+    for dev, row in part["per_device"].items():
+        r = row["window"]
+        sec = {st: r["ns"][st] / 1e9 for st in STATES}
+        rows.append({"device": dev, "host": row["host"], "ranks": list(row["ranks"]), "seconds": sec, "share": {st: r["share"][st] for st in STATES},
+                     "window_s": r["window_ns"] / 1e9, "split_reliable": split_reliable(r), "wait_s": sec["net_wait"] + sec["peer_wait"],
+                     "wait_share": (r["share"]["net_wait"] or 0) + (r["share"]["peer_wait"] or 0) if r["window_ns"] else None,
+                     "on_path_s": ((critical or {}).get("per_device_s") or {}).get(dev)})
+    dev_s = sum(r["window_s"] for r in rows)
+    tot = {st: sum(r["seconds"][st] for r in rows) for st in STATES}
+    out = {"window_s": win, "devices": rows,
+           "totals": {"seconds": tot, "share": {st: tot[st] / dev_s if dev_s else None for st in STATES}, "device_s": dev_s,
+                      "wait_s": tot["net_wait"] + tot["peer_wait"], "split_reliable": all(r["split_reliable"] for r in rows)},
+           "critical": {k: critical.get(k) for k in CRITICAL_KEYS} if critical else None,
+           "frames": {k: frames.get(k) for k in FRAME_KEYS} if frames else None,
+           "links": [{"link": name, **{k: l[k] for k in ("from", "to", "checked", "differ", "unpaired", "bytes_sent", "bytes_received")}}
+                     for name, l in ((frames or {}).get("links") or {}).items()]}
+    return out
+
+
+def table_text(tab: dict) -> list:
+    """The table as rows of text cells (head first), for a page, a card or a terminal: seconds first, the share in brackets."""
+    head = ["device", "compute", "transfer", "wait, data in flight", "wait, peer has not started to send", "idle", "window", "on the critical path"]
+    rows = [head]
+    for r in tab["devices"]:
+        if r["split_reliable"]:
+            waits = [s_share(r["seconds"]["net_wait"], r["share"]["net_wait"]), s_share(r["seconds"]["peer_wait"], r["share"]["peer_wait"])]
+        else:
+            waits = [s_share(r["wait_s"], r["wait_share"]) + " for the two waits", "not separable"]
+        rows.append([r["device"], s_share(r["seconds"]["compute"], r["share"]["compute"]), s_share(r["seconds"]["transfer"], r["share"]["transfer"])] + waits +
+                    [s_share(r["seconds"]["idle"], r["share"]["idle"]), fmt_s(r["window_s"]), fmt_s(r["on_path_s"])])
+    t, c = tab["totals"], tab.get("critical")
+    if t["split_reliable"]:
+        waits = [s_share(t["seconds"]["net_wait"], t["share"]["net_wait"]), s_share(t["seconds"]["peer_wait"], t["share"]["peer_wait"])]
+    else:
+        waits = [s_share(t["wait_s"], t["wait_s"] / t["device_s"] if t["device_s"] else None) + " for the two waits", "not separable"]
+    rows.append([f"all {len(tab['devices'])} device{'s' if len(tab['devices']) != 1 else ''} (sum)", s_share(t["seconds"]["compute"], t["share"]["compute"]),
+                 s_share(t["seconds"]["transfer"], t["share"]["transfer"])] + waits +
+                [s_share(t["seconds"]["idle"], t["share"]["idle"]), fmt_s(t["device_s"]) + " of device time",
+                 (s_share(c["critical_compute_s"], c["share_of_window"]) + " of the window") if c else "-"])
+    return rows
+
+
+def critical_words(c: dict | None, compute_sum_s: float | None = None) -> str:
+    """One line: the critical compute beside the sum of compute (section 17)."""
+    if not c:
+        return ""
+    out = f"Compute on the critical path: {s_share(c['critical_compute_s'], c['share_of_window'])} of the window"
+    if compute_sum_s is not None:
+        out += f", beside {fmt_s(compute_sum_s)} of compute summed over the devices"
+    if c.get("critical_compute_s_per_token") is not None:
+        out += f"; {c['critical_compute_s_per_token'] * 1e3:.2f} ms per decode token"
+    if (c.get("requests_in_flight_mean") or 1) > 1.005:
+        out += (f". {c['requests_in_flight_mean']:.2f} requests were in flight on average: the value is the sum over the requests "
+                f"({fmt_s(c['sum_over_requests_s'])}) over that number; one request has {fmt_s(c['per_request_mean_s'])} on its path")
+    if c.get("unmatched_steps"):
+        out += f". {c['unmatched_steps']} steps could not be matched across their group: a lower bound"
+    return out + "."
+
+
+def frames_words(f: dict | None) -> str:
+    """One line: the check of the bytes at both ends of every frame (section 19)."""
+    if not f:
+        return ""
+    out = f"Frames checked at both ends: {f['checked']:,}, differ: {f['differ']:,}"
+    if f.get("unpaired"):
+        out += f", with one end only: {f['unpaired']:,}"
+    return out + f". Bytes sent {f['bytes_sent']:,}, bytes received {f['bytes_received']:,}."
+
+
 # ---- samples ---------------------------------------------------------------------------------------------------------------
 def write_host_samples(run: dict, d: Path) -> dict:
     """samples_<host>.jsonl: every sampler row of the host's ranks on the coordinator clock. Returns per host means."""
@@ -727,6 +984,9 @@ def build(run_dir: str | Path, clocks: dict | None = None, requests: list[dict] 
     summ["overlap"] = over
     summ["phases"] = phases(run, requests)
     summ["partition"] = partition(run, requests, clocks, flights, async_send=async_send)
+    summ["critical"] = critical_compute(run, requests)                 # session 14: sections 17 to 19 of docs/MEASUREMENT.md
+    summ["frames"] = frame_check(run)
+    summ["table"] = device_table(summ["partition"], summ["critical"], summ["frames"])
     summ.update({"hosts": hosts, "events": {rk["meta"]["rank"]: len(rk["events"]) for rk in run["ranks"]},
                  "all_bytes": all_bytes(run, warmup_reqs(requests)),
                  "files": ["trace.json.gz", "breakdown.csv", "timeline.html"] + sorted(p.name for p in d.glob("timeline_*.jsonl*")) +

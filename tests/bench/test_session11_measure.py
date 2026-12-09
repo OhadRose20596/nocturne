@@ -332,14 +332,16 @@ def test_a_frame_on_a_helper_thread_records_its_own_send_time(monkeypatch):
     assert tx[0]["t1_ns"] - tx[0]["t0_ns"] >= 0.14e9                     # the slow first frame
     assert tx[1]["t0_ns"] >= tx[0]["t1_ns"] and tx[1]["t0_ns"] - handed >= 0.1e9, "the second frame left after the first, long after its handoff"
     lap = [e for e in ev if e["kind"] != "tx_send"]
-    assert [e["kind"] for e in lap] == ["compute", "host_copy", "host_copy"] * 2 and all(e["bytes"] == 0 for e in lap)
+    assert [e["kind"] for e in lap] == ["compute", "compute", "host_copy", "host_copy"] * 2 and all(e["bytes"] == 0 for e in lap)
+    assert [e["ch"] for e in lap if e["kind"] == "compute"] == [None, recorder.CH_SYNC] * 2      # session 14: the wait for the device has its own mark
     assert max(e["t1_ns"] for e in lap) <= handed                        # the compute thread went on at once
     # a frame that fits goes inline and keeps its send span on the compute thread
     monkeypatch.setattr(transport, "SMALL_FRAME", 1 << 20)
     rec2 = recorder.Recorder("s0/0", 0, "h", "cpu")
     comm2 = hybrid.GroupComm(0, 2, {1: _FakeLink()}, "cpu", rec=rec2, names={1: "s0/1"})
     comm2.send_partial(b)
-    assert [e[0] for e in rec2.ev] == ["compute", "host_copy", "send"] and rec2.ev[2][6] == transport.frame_bytes(b.numel() * 4, 2)
+    assert [e[0] for e in rec2.ev] == ["compute", "compute", "host_copy", "send"] and rec2.ev[1][9] == recorder.CH_SYNC
+    assert rec2.ev[3][6] == transport.frame_bytes(b.numel() * 4, 2)
 
 
 def test_a_recorded_run_whose_all_reduce_frames_leave_on_helper_threads(tiny4, tmp_path, monkeypatch):
@@ -380,7 +382,7 @@ def test_lap_to_ends_a_wait_where_the_reader_thread_had_the_frame(monkeypatch):
     r.begin(3, 1, 2)
     now[0] = 1500
     r.lap_to("recv_wait", 1200, "s1/0", 40, recorder.CH_CTL)             # complete at 1200, taken at 1500
-    assert r.ev[-1] == ("recv_wait", 1000, 1200, 0, 3, "s1/0", 40, 1, 2, recorder.CH_CTL) and r.t == 1200
+    assert r.ev[-1] == ("recv_wait", 1000, 1200, 0, 3, "s1/0", 40, 1, 2, recorder.CH_CTL, None) and r.t == 1200     # no read start: another thread read it
     r.lap_to("recv_wait", 1100, "s2/0", 40, recorder.CH_CTL)             # this one was complete before the cursor: no waiting
     assert r.ev[-1][:3] == ("recv_wait", 1100, 1100) and r.t == 1200
     r.lap_to("recv_wait", 9999, "s1/0", 40, recorder.CH_CTL)             # a stamp from the future is cut at now

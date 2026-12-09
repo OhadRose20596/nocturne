@@ -49,6 +49,8 @@ DTYPES = {0: None, 1: "bfloat16", 2: "float32", 3: "int64", 4: "uint8"}
 DTYPE_CODES = {v: k for k, v in DTYPES.items()}
 SOCK_BUF = 8 << 20
 SMALL_FRAME = 1 << 20
+STAMP = None        # a clock (ns) set by a process that records a timeline: every Link then keeps when the header of its
+                    # latest frame had arrived (last_head_ns), the start of the read. None: no call, as before session 14
 
 
 def frame_bytes(payload_len: int, ndim: int = 0) -> int:
@@ -179,6 +181,7 @@ class Link:
         self.counters = counters or Counters()
         self.phase = phase
         self.last_sent = self.last_recv = 0        # wire bytes of the latest frame, read by the recorder
+        self.last_head_ns = None                   # with STAMP: when the header of the latest frame had been read
         self._send_lock = threading.Lock()
 
     def send(self, kind: int, payload=b"", dtype: str | None = None, shape: tuple[int, ...] = (),
@@ -198,6 +201,8 @@ class Link:
         `decode`: a function (kind, aux0, aux1) -> bool that says whether the frame belongs to a decode step, for a
         receiver that knows it from the frame's slot. None keeps the rule below."""
         head = _recv_exact(self.sock, HEADER.size)
+        if STAMP is not None:
+            self.last_head_ns = STAMP()
         n, kind, dcode, ndim, aux0, aux1 = HEADER.unpack(head)
         shape = struct.unpack(f"<{ndim}I", _recv_exact(self.sock, 4 * ndim)) if ndim else ()
         if into is not None and len(into) == n:

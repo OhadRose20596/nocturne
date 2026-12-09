@@ -48,7 +48,7 @@ from .engine import LinkLost, REDUCE_DTYPES, _from_bytes, mem_metrics, pick_devi
 from .loader import BudgetExceeded, LoadSpec, load_from_source, load_slices
 from .model import Comm, Qwen2TP, pick_global
 from .plan import Dims, PlanError, RankSpec, check_overlap, chunk_ranges, needed_peers
-from .recorder import CH_CTL, CH_GROUP, CH_PIPE, Recorder, Sampler, ifaces_for, phase_span
+from .recorder import CH_CTL, CH_GROUP, CH_PIPE, CH_SYNC, Recorder, Sampler, ifaces_for, phase_span
 
 # aux1 of a TOKEN or HIDDEN frame: flags in bits 0 to 7, the request number in bits 8 to 23 (recorder only), the slot in
 # bits 24 to 31. aux0 of a HEAD frame: the token index in bits 0 to 23, the slot in bits 24 to 31.
@@ -409,8 +409,9 @@ class GroupComm(Comm):
                 self.sender.send(h, self.links[r], transport.KIND_ALLREDUCE, 0, 0, x.shape[0] == 1, self.names.get(r), CH_GROUP)
             return (own, h, None, tag, 0)
         if rec:
+            rec.lap("compute")              # the thread's own work since its last span
             sync(self.device)
-            rec.lap("compute")
+            rec.lap("compute", ch=CH_SYNC)  # the wait for the device: compute to every reader, a part of its own to tpcost
         xc = x.contiguous().cpu()
         wire, dt = _host_bytes(xc)
         if rec:
@@ -458,7 +459,7 @@ class GroupComm(Comm):
             if kind != transport.KIND_ALLREDUCE:
                 raise RuntimeError(f"expected an all-reduce frame from group rank {r}, got {transport.KIND_NAMES.get(kind, kind)}")
             if rec:
-                rec.lap("allreduce_wait", self.names.get(r), self.links[r].last_recv, CH_GROUP)
+                rec.lap("allreduce_wait", self.names.get(r), self.links[r].last_recv, CH_GROUP, self.links[r].last_head_ns)
             parts[r] = _from_wire(payload, shape, pdt)
             # The count falls at this rank's own receive of the all-reduce, the same place in the sequence for both sides.
             # A peer that is blocked in a send has finished every receive before that send, so the link holds only frames
@@ -793,7 +794,7 @@ class RankRuntime:
                 ctx = None
                 if rec:
                     ctx = rec.begin(rec.full_req((aux1 >> REQ_SHIFT) & REQ_MASK, REQ_MASK + 1), shape[0], aux1 >> SLOT_SHIFT)
-                    rec.lap("recv_wait", self.up_name, up.last_recv, up_ch)
+                    rec.lap("recv_wait", self.up_name, up.last_recv, up_ch, up.last_head_ns)
                 one = self._unit(kind, payload, dtype, shape, aux0, aux1)
                 if aux1 & FLAG_PAIR and self.spec.group_size > 1:
                     # a pair: the partner is the next frame on this link; a stage of one rank just takes them in turn
@@ -803,7 +804,7 @@ class RankRuntime:
                     ctx_b = None
                     if rec:
                         ctx_b = rec.begin(rec.full_req((aux1b >> REQ_SHIFT) & REQ_MASK, REQ_MASK + 1), shape[0], aux1b >> SLOT_SHIFT)
-                        rec.lap("recv_wait", self.up_name, up.last_recv, up_ch)
+                        rec.lap("recv_wait", self.up_name, up.last_recv, up_ch, up.last_head_ns)
                     two = self._unit(kind, payload, dtype, shape, aux0b, aux1b)
                     if rec:
                         rec.use(ctx)
@@ -1337,7 +1338,7 @@ class Coordinator:
             if kind != transport.KIND_HEAD:
                 raise RuntimeError(f"expected a head frame from {s.name}, got {transport.KIND_NAMES.get(kind, kind)}")
             if rec:
-                rec.lap("recv_wait", s.name, self.ctl[s.gid].last_recv, CH_CTL)
+                rec.lap("recv_wait", s.name, self.ctl[s.gid].last_recv, CH_CTL, self.ctl[s.gid].last_head_ns)
             cands.append((bits_f32(aux1), aux0))
             if want_logits:
                 parts.append((s.head_rows[0], _from_wire(payload, shape, dtype).float()))

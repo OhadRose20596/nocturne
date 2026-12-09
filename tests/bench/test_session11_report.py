@@ -868,13 +868,19 @@ def test_a_wait_split_that_cannot_be_read_gives_one_wait(tmp_path):
     assert [(k, round(s * 400)) for k, s, _, _ in seg] == [("compute", 150), ("transfer", 14), ("wait", 236), ("idle", 0)]
     assert seg[2][2:] == (palette.WAIT_COLOR, palette.WAIT_HATCH) and seg[0][2] == palette.STATE_COLOR["compute"]
     assert palette.WAIT_COLOR not in list(palette.STATE_COLOR.values()) + list(palette.PHASE_COLOR.values())
-    assert card.totals_text(ga) == ("compute 38%  transfer 4%  wait 59%  idle 0%", "wait: 10% data in flight, 49% peer has not started to send")
-    assert card.totals_text(dict(ba, bound_ms=1.5)) == ("compute 38%  transfer 4%  wait 59%  idle 0%", "wait: network or peer, not separable (clock bound 1.50 ms)")
+    no_s = lambda r: {k: v for k, v in r.items() if k != "ns"}              # a row of the report before session 14: a mean of shares, no seconds
+    assert card.totals_text(no_s(ga)) == ("compute 38%  transfer 4%  wait 59%  idle 0%", "wait: 10% data in flight, 49% peer has not started to send")
+    assert card.totals_text(dict(no_s(ba), bound_ms=1.5)) == ("compute 38%  transfer 4%  wait 59%  idle 0%", "wait: network or peer, not separable (clock bound 1.50 ms)")
+    big = dict(ga, ns={k: v * 1e8 for k, v in ga["ns"].items()})            # session 14: seconds first, the share in brackets
+    assert card.totals_text(big) == ("compute 15.00 s (38%)  transfer 1.400 s (4%)  wait 23.60 s (59%)  idle 0.0000 s (0%)",
+                                     "wait: 4.000 s (10%) data in flight, 19.60 s (49%) peer has not started to send")
     assert "comm." not in " ".join(card.totals_text(ga) + card.totals_text(ba))
     tiny = dict(ba, share=dict(ba["share"], net_wait=0.002, peer_wait=0.002))
     assert card.totals_text(tiny)[1] == "" and card.totals_text(dict(tiny, share=dict(tiny["share"], peer_wait=0.003)))[1].startswith("wait: network or peer")
-    assert card.group_cells(ga) == ["13.5%", "49.0%", "split kept"]
-    assert card.group_cells(ba, 20) == ["3.5 to 62.5%", "0.0 to 59.0%", "<b>not separable</b> at a clock bound of 0.00 ms"]
+    scale = lambda r: dict(r, ns={k: v * 1e8 for k, v in r["ns"].items()}, groups_ns={k: v * 1e8 for k, v in r["groups_ns"].items()})
+    assert card.group_cells(scale(ga)) == ["5.400 s (13.5%)", "19.60 s (49.0%)", "split kept"]          # session 14: seconds first
+    assert card.group_cells(scale(ba), 20) == ["1.400 s to 25.00 s (3.5 to 62.5%)", "0.0000 s to 23.60 s (0.0 to 59.0%)",
+                                               "<b>not separable</b> at a clock bound of 0.00 ms"]
     assert "not separable" in card.partition_html(bad) and "not separable" not in card.partition_html(good) and "split kept" in card.partition_html(good)
     # the report: one run of three is enough to stop reading the split of the config
     for i in (2, 3):

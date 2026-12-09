@@ -131,7 +131,8 @@ def collect(run_dir: str | Path) -> dict:
             "ranks": [{"name": r.get("name"), "load_s": r.get("load_s")} for r in rec.get("ranks") or []],
             "stored_busy_share": {k: v.get("busy_share") for k, v in ((((rec.get("timeline") or {}) if isinstance(rec.get("timeline"), dict) else {})
                                                                       .get("overlap") or {}).get("per_device") or {}).items()},
-            "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
+            "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {},
+            "critical": None, "frames_check": None, "table": None}
     if rec.get("validity"):             # a run whose hosts were probed (session 13)
         data["validity"] = rec["validity"]
     if rec.get("network"):              # a run in net mode (session 14): the path of every link
@@ -163,6 +164,9 @@ def collect(run_dir: str | Path) -> dict:
                  "zoom": {"prefill": zoom_prefill(ph), "decode": zoom_decode(run, requests)},
                  "not_aligned": [rk["meta"]["rank"] for rk in run["ranks"] if not rk["aligned"]]})
     data["work"] = work_per_token(data)
+    data["critical"] = timeline.critical_compute(run, requests)            # session 14: docs/MEASUREMENT.md sections 17 to 19
+    data["frames_check"] = timeline.frame_check(run)                       # `frames` is the frames block of the record (bytes per step)
+    data["table"] = timeline.device_table(part, data["critical"], data["frames_check"])
     return data
 
 
@@ -285,11 +289,15 @@ def totals_text(row: dict) -> tuple[str, str]:
     """The two lines right of a bar: compute, transfer, wait and idle, then what the wait is made of, or that it
     cannot be told (with the clock bound when the row has one). No second line for a wait under half a percent."""
     sh = {k: (v or 0) * 100 for k, v in row["share"].items()}
-    first = f"compute {sh['compute']:.0f}%  transfer {sh['transfer']:.0f}%  wait {sh['net_wait'] + sh['peer_wait']:.0f}%  idle {sh['idle']:.0f}%"
+    ns = row.get("ns")                                      # a row of the report is a mean of shares over runs: it has no seconds
+    sec = (lambda *ks: timeline.fmt_s(sum(ns[k] for k in ks) / 1e9) + " ") if ns else (lambda *ks: "")
+    pc = lambda *ks: (f"({sum(sh[k] for k in ks):.0f}%)" if ns else f"{sum(sh[k] for k in ks):.0f}%")
+    one = lambda name, *ks: f"{name} {sec(*ks)}{pc(*ks)}"
+    first = "  ".join((one("compute", "compute"), one("transfer", "transfer"), one("wait", "net_wait", "peer_wait"), one("idle", "idle")))
     if sh["net_wait"] + sh["peer_wait"] < 0.5:              # a wait that rounds to nothing: nothing to say about its parts
         return first, ""
     if row.get("split_reliable", timeline.split_reliable(row)):
-        return first, f"wait: {sh['net_wait']:.0f}% data in flight, {sh['peer_wait']:.0f}% peer has not started to send"
+        return first, f"wait: {sec('net_wait')}{pc('net_wait')} data in flight, {sec('peer_wait')}{pc('peer_wait')} peer has not started to send"
     bound = row.get("bound_ms")
     return first, "wait: network or peer, not separable" + (f" (clock bound {bound:.2f} ms)" if bound else "")
 
@@ -387,7 +395,8 @@ def fig_run(data: dict):
         late = ph.get("inference") and s["start_ns"] >= ph["inference"]["end_ns"]
         kind = "teardown" if s["name"] == "teardown" else ("warmup" if s["name"] == "warmup" else ("post" if late else "setup"))
         text = f"ship to {s['to']}" if s["name"] == "ship" and s.get("to") else s["name"]
-        by_rank.setdefault(s["rank"], (f"{s['rank']} ({s['host']})", []))[1].append((s["start_ns"], s["end_ns"], palette.PHASE_COLOR[kind], None, text))
+        by_rank.setdefault(s["rank"], (f"{s['rank']} ({s['host']})", []))[1].append((s["start_ns"], s["end_ns"], palette.PHASE_COLOR[kind],
+                                                                                     palette.PHASE_HATCH.get(kind), text))
     order = [s["rank"] for s in data["config"]["stages"]]                 # stage order, not the order in which the ranks wrote their spans
     for rank in sorted(by_rank, key=lambda r: (order.index(r) if r in order else len(order), r)):
         rows.append((by_rank[rank][0], sorted(by_rank[rank][1])))
@@ -395,7 +404,8 @@ def fig_run(data: dict):
     for r in ph["requests"]:
         for k in ("prefill", "decode"):
             if r[k]:
-                slots.setdefault(r["slot"], []).append((r[k]["start_ns"], r[k]["end_ns"], palette.PHASE_COLOR["warmup" if r["warmup"] else k], None, ""))
+                kind = "warmup" if r["warmup"] else k
+                slots.setdefault(r["slot"], []).append((r[k]["start_ns"], r[k]["end_ns"], palette.PHASE_COLOR[kind], palette.PHASE_HATCH.get(kind), ""))
     for sl, spans in sorted(slots.items()):
         rows.append((f"requests, slot {sl}", sorted(spans)))
     y, ticks = 0.0, []
@@ -423,7 +433,8 @@ def fig_run(data: dict):
     from matplotlib.patches import Patch
     keys = [k for k in ("setup", "warmup", "prefill", "decode", "post", "teardown") if ph["recorded"] or k in ("prefill", "decode")]
     two = len(keys) > 3                 # six labels do not fit one line of the figure
-    fig.legend(handles=[Patch(facecolor=palette.PHASE_COLOR[k], label=palette.PHASE_LABEL[k]) for k in keys], loc="lower center",
+    fig.legend(handles=[Patch(facecolor=palette.PHASE_COLOR[k], hatch=palette.PHASE_HATCH.get(k), edgecolor=palette.SURFACE, linewidth=0,
+                              label=palette.PHASE_LABEL[k]) for k in keys], loc="lower center",
                ncol=3 if two else len(keys), frameon=False, fontsize=8)
     fig.set_size_inches(11, (1.9 if two else 1.6) + 0.5 * len(rows))
     fig.tight_layout(rect=(0, 0.14 if two else 0.08, 1, 1))
@@ -495,12 +506,12 @@ def png_bytes(fig, dpi: int = 150) -> bytes:
 
 # ---- page --------------------------------------------------------------------------------------------------------------------
 CSS = """
-:root { %s --text: #191919; --text2: #666666; --line: #e4e6ea; --surface: #ffffff; }
+:root { %s --text: var(--chart-text); --text2: var(--chart-text2); --line: var(--chart-grid); --surface: var(--chart-surface); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--surface); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
 main { max-width: 1180px; margin: 0 auto; padding: 20px 16px 48px; }
 h1 { font-size: 20px; margin: 0 0 2px; } h2 { font-size: 15px; margin: 28px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
-.sub { color: var(--text2); margin: 0 0 12px; } .warn { background: #fff4e5; border-left: 3px solid #f47230; padding: 6px 10px; margin: 8px 0; }
+.sub { color: var(--text2); margin: 0 0 12px; } .warn { background: var(--warn-bg); border-left: 3px solid var(--state-transfer); padding: 6px 10px; margin: 8px 0; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; margin: 8px 0; } .kv dt { color: var(--text2); } .kv dd { margin: 0; }
 img { max-width: 100%%; height: auto; display: block; }
 .scroll { overflow-x: auto; }
@@ -564,14 +575,17 @@ def header_html(data: dict) -> str:
 
 
 def group_cells(r: dict, bound_ns: float = 0) -> list:
-    """The communication and idle cells of a state row, and what was done with its two waits. With a split that cannot
-    be read the wait may belong to either group, so each is a range: from none of the wait to all of it."""
+    """The communication and idle cells of a state row, and what was done with its two waits: seconds first, the share
+    in brackets. With a split that cannot be read the wait may belong to either group, so each is a range: from none of
+    the wait to all of it."""
     sh = {k: (v or 0) * 100 for k, v in r["share"].items()}
-    g = r["groups_share"]
+    sec = {k: v / 1e9 for k, v in r["ns"].items()}
+    g, gs = r["groups_share"], {k: v / 1e9 for k, v in r["groups_ns"].items()}
     if timeline.split_reliable(r):
-        return [num((g["communication"] or 0) * 100, 1, "%"), num((g["idle"] or 0) * 100, 1, "%"), "split kept"]
-    w = sh["net_wait"] + sh["peer_wait"]
-    return [f"{num(sh['transfer'])} to {num(sh['transfer'] + w, 1, '%')}", f"{num(sh['idle'])} to {num(sh['idle'] + w, 1, '%')}",
+        return [timeline.s_share(gs["communication"], g["communication"] or 0), timeline.s_share(gs["idle"], g["idle"] or 0), "split kept"]
+    w, ws = sh["net_wait"] + sh["peer_wait"], sec["net_wait"] + sec["peer_wait"]
+    rng = lambda a, a_sh: f"{timeline.fmt_s(a)} to {timeline.fmt_s(a + ws)} ({num(a_sh)} to {num(a_sh + w, 1, '%')})"
+    return [rng(sec["transfer"], sh["transfer"]), rng(sec["idle"], sh["idle"]),
             "<b>not separable</b>" + (f" at a clock bound of {num(bound_ns / 1e6, 2)} ms" if bound_ns else "")]
 
 
@@ -605,18 +619,33 @@ def partition_html(data: dict) -> str:
             r = row[key]
             cells = [esc(dev)]
             for st in palette.STATE_ORDER:
-                cells += [num(r["ns"][st] / 1e6), num((r["share"][st] or 0) * 100, 1, "%")]
+                cells.append(timeline.s_share(r["ns"][st] / 1e9, r["share"][st] if r["window_ns"] else None))
             g = r["groups_share"]
             near = r.get("near_split_share_of_wait")
-            cells += [num(r["window_ns"] / 1e6), num((g["compute"] or 0) * 100, 1, "%")] + group_cells(r, timeline.pair_bound_ns(part, dev)) + \
+            cells += [timeline.fmt_s(r["window_ns"] / 1e9)] + group_cells(r, timeline.pair_bound_ns(part, dev)) + \
                      [num(r["hidden_comm_ns"] / 1e6) if r["hidden_comm_ns"] is not None else "-",
                       num(r["near_split_ns"] / 1e6), num(near * 100, 1, "%") if near is not None else "-", "yes" if r["exact"] else "<b>NO</b>"]
             rows.append(cells)
-        head = ["device"] + [x for st in palette.STATE_ORDER for x in (swatch(st) + " ms", "%")] + \
-               ["window ms", "compute", "communication", "idle", "the two waits", "hidden comm. ms", "near the split ms",
+        devs = [row[key] for row in part["per_device"].values()]
+        dev_ns = sum(r["window_ns"] for r in devs)
+        rows.append([f"<b>sum of {len(devs)} device{'s' if len(devs) != 1 else ''}</b>"] +
+                    [f"<b>{timeline.s_share(sum(r['ns'][st] for r in devs) / 1e9, sum(r['ns'][st] for r in devs) / dev_ns if dev_ns else None)}</b>"
+                     for st in palette.STATE_ORDER] + [f"<b>{timeline.fmt_s(dev_ns / 1e9)}</b>"] + [""] * 7)
+        head = ["device"] + [swatch(st) for st in palette.STATE_ORDER] + \
+               ["window", "group: communication", "group: idle", "the two waits", "hidden comm. ms", "near the split ms",
                 "near the split, % of the two waits", "parts add up"]
         out.append(f"<h3 style='font-size:13px;margin:14px 0 2px'>{name}</h3>" + table(head, rows))
-    notes = ["Compute utilization is the compute share. Communication is transfer plus wait with data in flight. Idle is wait for a peer plus idle.",
+    tab = data.get("table")
+    if tab and tab.get("critical"):
+        c = tab["critical"]
+        held = ", ".join(f"{esc(r['device'])} {timeline.fmt_s(r['on_path_s'])}" for r in tab["devices"] if r["on_path_s"] is not None)
+        out.append(f'<p><b>{esc(timeline.critical_words(c, tab["totals"]["seconds"]["compute"]))}</b></p>'
+                   f'<p class="note">Critical compute: per step and stage, the compute a step cannot finish without. In a TP group it is the longest compute '
+                   f'among the ranks between two all-reduces, so it is less than the sum over the devices (docs/MEASUREMENT.md section 17). '
+                   f'Who held the path: {held}.</p>')
+    notes = ["Every state cell is seconds of the device in that window, with its share of the window in brackets.",
+             "Compute utilization is the compute share. The group communication is transfer plus wait with data in flight. The group idle is "
+             "wait for a peer plus idle.",
              "Wait, peer has not started to send: the sender of the awaited frame was computing, or was itself waiting for a third rank. "
              "The state says that nothing was on its way yet, not what the sender did.",
              "Hidden comm.: compute time during which the device's own frames were being copied, sent or in flight.",
@@ -639,9 +668,19 @@ def links_html(data: dict) -> str:
     rows = [[esc(l["link"]), f"{l['bytes']:,}", f"{l['frames']:,}", num(l["in_flight_ms"]), num(l["in_flight_ms_mean"], 3), num(l["mb_per_s_in_flight"], 2),
              num(l["probe_mb_per_s"], 1) if l["probe_mb_per_s"] is not None else NR, num(l["probe_rtt_min_ms"], 3) if l["probe_rtt_min_ms"] is not None else NR]
             for l in data["links"]]
-    return table(["link", "bytes", "frames", "time in flight ms", "mean per frame ms", "MB/s while in flight", "probe MB/s", "probe round trip ms"], rows) + \
+    out = table(["link", "bytes", "frames", "time in flight ms", "mean per frame ms", "MB/s while in flight", "probe MB/s", "probe round trip ms"], rows) + \
         '<p class="note">Counted requests only. A frame is in flight from the start of its send to the moment the receiver has read it. ' \
         'MB/s while in flight is far below the probe when frames are small: a small frame spends its time waiting to be read, not on the wire.</p>'
+    tab = data.get("table")
+    if tab and tab.get("frames"):
+        f = tab["frames"]
+        both = [[esc(l["link"]), f"{l['checked']:,}", f"{l['differ']:,}" if not l["differ"] else f"<b>{l['differ']:,}</b>", f"{l['unpaired']:,}",
+                 f"{l['bytes_sent']:,}", f"{l['bytes_received']:,}"] for l in tab["links"]]
+        out += f"<h3 style='font-size:13px;margin:14px 0 2px'>bytes at both ends of every frame</h3><p><b>{esc(timeline.frames_words(f))}</b></p>" + \
+            table(["link", "frames checked", "differ", "one end only", "bytes sent", "bytes received"], both) + \
+            '<p class="note">Every frame of the run, warm-up included. The k-th send on a socket and the k-th receive on it are one frame: the sender wrote ' \
+            'the bytes it sent, the receiver the bytes it read (docs/MEASUREMENT.md section 19).</p>'
+    return out
 
 
 def final_ok(data: dict) -> bool:
@@ -736,6 +775,10 @@ def page(data: dict, figs: dict) -> str:
     for gap in (data.get("warmup") or {}).get("not_exercised") or []:
         warn += f'<p class="warn">Warm-up: {esc(gap)}.</p>'
     warn += validity_warning(data)
+    f = data.get("frames_check")
+    if f and not f["ok"]:
+        warn += (f'<p class="warn">Bytes at the two ends of a frame: {f["differ"]:,} of {f["checked"]:,} frames differ and {f["unpaired"]:,} frames have one end '
+                 f'only. Do not use the byte counts of this run without reading why.</p>')
     if data.get("network"):
         from ...net.pathrec import warnings as path_warnings
         for w in path_warnings(data["network"]):

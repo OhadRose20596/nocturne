@@ -3,6 +3,8 @@ Recorder: a cursor on the raw monotonic clock (clock.now_ns, not slewed by the O
 instant of a step belongs to exactly one span. Kinds: compute (ends after a device sync, so it is real device time),
 host_copy (tensor to the host, sum, tensor back to the device), send (bytes, destination), recv_wait (blocked on the
 upstream link or on a head rank, with source), allreduce_wait (blocked on a group peer), other (Python between steps).
+Before an all-reduce a rank of a TP group records two compute spans: its thread's work, then the wait for the device,
+marked `ch` = CH_SYNC (session 14). Both are compute to every reader; tpcost.py tells them apart.
 With --async-send the sender thread adds its own spans, which overlap those: tx_wait (it waits for a tensor to reach the
 host) and tx_send (bytes, destination). The compute thread then does no device sync, so its spans are thread time.
 Events stay in memory and are written once, at shutdown, as timeline_<rank>.jsonl.gz: a header line, then one JSON
@@ -25,11 +27,15 @@ import threading
 import time
 from pathlib import Path
 
+from . import clock as _clock
 from .clock import now_ns
 from .devices import SHARED_RAM
 
-COLS = ("kind", "t0_ns", "t1_ns", "step", "req", "peer", "bytes", "tokens", "slot", "ch")
+COLS = ("kind", "t0_ns", "t1_ns", "step", "req", "peer", "bytes", "tokens", "slot", "ch", "r0_ns")
+# r0_ns (session 14): on a wait span, when the header of the awaited frame had been read: the wait ends there and the read
+# of the frame begins. None on every other span, and on a wait whose frame another thread read. Older files have ten columns.
 CH_GROUP, CH_PIPE, CH_CTL = "g", "p", "c"      # which socket to that peer: the group link, the pipeline link, the control link
+CH_SYNC = "y"                                  # on a compute span: the wait for the device before an all-reduce (session 14, tpcost)
 KINDS = ("compute", "host_copy", "send", "recv_wait", "allreduce_wait", "other")
 ASYNC_KINDS = ("tx_wait", "tx_send")      # spans of a sending thread; they overlap the spans above. tx_wait: only --async-send.
                                           # tx_send: also an all-reduce frame that left on a thread (hybrid.FrameThread):
@@ -42,8 +48,16 @@ def file_name(prefix: str, rank: str) -> str:
     return f"{prefix}_{rank.replace('/', '_')}.jsonl.gz"
 
 
+def _stamp() -> int:
+    """The clock of the read start (transport.STAMP). It asks the clock module at every call, so it is the raw clock of
+    this process whatever a test did to the name `now_ns` of this module."""
+    return _clock.now_ns()
+
+
 class Recorder:
     def __init__(self, name: str, gid: int, host: str, device: str):
+        from . import transport
+        transport.STAMP = _stamp            # this process records: its links keep when the header of each frame arrived
         self.meta = {"rank": name, "gid": gid, "host": host, "device": device, "pid": os.getpid(), "clock": "monotonic_raw_ns",
                      "cols": list(COLS)}
         self.ev: list[tuple] = []
@@ -77,10 +91,11 @@ class Recorder:
         """Move the cursor to now without a span (the time between requests on the coordinator)."""
         self.t = now_ns()
 
-    def lap(self, kind: str, peer: str | None = None, nbytes: int = 0, ch: str | None = None) -> None:
-        """`ch` names the socket of a send or a wait: two ranks can share two sockets (group link and control link)."""
+    def lap(self, kind: str, peer: str | None = None, nbytes: int = 0, ch: str | None = None, read0: int | None = None) -> None:
+        """`ch` names the socket of a send or a wait: two ranks can share two sockets (group link and control link).
+        `read0`: on a wait, when the header of the frame had arrived (transport.Link.last_head_ns)."""
         t = now_ns()
-        self.ev.append((kind, self.t, t, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch))
+        self.ev.append((kind, self.t, t, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch, read0))
         self.t = t
 
     def lap_to(self, kind: str, t1: int, peer: str | None = None, nbytes: int = 0, ch: str | None = None) -> None:
@@ -89,7 +104,7 @@ class Recorder:
         complete before the cursor was not waited for: its span has no length, at t1."""
         t1 = min(int(t1), now_ns())
         t0 = min(self.t, t1)
-        self.ev.append((kind, t0, t1, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch))
+        self.ev.append((kind, t0, t1, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch, None))
         self.t = max(self.t, t1)
 
     def ctx(self) -> tuple:
@@ -100,7 +115,7 @@ class Recorder:
              ch: str | None = None) -> None:
         """A span of another thread (the sender), with its own times and the context of the step it serves."""
         step, req, tokens, slot = ctx or (-1, 0, 0, 0)
-        self.ev.append((kind, t0, t1, step, req, peer, nbytes, tokens, slot, ch))
+        self.ev.append((kind, t0, t1, step, req, peer, nbytes, tokens, slot, ch, None))
 
     def phase(self, name: str, t0: int, t1: int, **info) -> None:
         """A phase of the run outside the steps (setup, warm-up, teardown), with its own times on this clock."""
