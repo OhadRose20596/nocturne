@@ -16,6 +16,7 @@ from ..engines.torch_tp.launch import load_peers
 from ..engines.torch_tp.operate import COLD_ROOT, Operator, safe_extract, shell_path, valid_tag
 from .client import Tracker, TrackerError
 from .ladder import STEPS, address_kind
+from .pathrec import pair_paths, paths_text      # noqa: F401 - the names callers know
 from .portmap import PortMapper
 
 NET_DIR = "~/.nocturne/net"
@@ -72,55 +73,75 @@ def merged_peers(peers: dict, placement_hosts: set, tracker_hosts: dict) -> dict
         e.setdefault("backend", inv.get("backend") or "cpu")
         e.setdefault("os", OS_OF.get(inv.get("os"), "linux"))
         e.setdefault("python", "python3")
+        mem = inv.get("gpu_gb") if e["backend"] == "cuda" else inv.get("ram_gb")
+        if mem:
+            e.setdefault("mem_gb", mem)     # the planner's memory budget of the host (placement/budget.py)
         e.pop("ssh", None)                  # an agent host is never reached over ssh
         out["peers"][h] = e
     return out
 
 
-def pair_paths(paths: dict | None, planned: list | None, counters: dict | None, relay: dict | None) -> list:
-    """record.json network.paths: one entry per link of the run with the path it took, the time of every ladder step,
-    and its bytes. `paths`: {rank name: [ladder records]} as the coordinator collected them."""
-    by_link: dict = {}
-    for recs in (paths or {}).values():
-        for r in recs:
-            if r["link"] not in by_link or r.get("dialed"):
-                by_link[r["link"]] = r
-    name = {s["gid"]: s["name"] for s in planned or []}
-    host = {s["gid"]: s["host"] for s in planned or []}
-    out = []
-    for link in sorted(by_link, key=lambda k: (k[0], [int(x) for x in k[1:].split(".")])):
-        r = by_link[link]
-        gids = [int(x) for x in link[1:].split(".")]
-        lo, hi = (0, gids[0]) if link[0] == "c" else gids
-        key = f"ctl:{name.get(hi)}" if link[0] == "c" else name.get(hi)
-        c = ((counters or {}).get(name.get(lo)) or {}).get(key) or {}
-        e = {"link": link, "kind": "control" if link[0] == "c" else "data", "ranks": [name.get(lo), name.get(hi)], "hosts": [host.get(lo), host.get(hi)],
-             "path": r["path"], "relay_local": r.get("relay_local"), "dialed_by": r.get("host") if r.get("dialed") else r.get("peer"),
-             "bootstrap_s": r.get("bootstrap_s"), "total_s": r.get("total_s"),
-             "steps": [{k: s.get(k) for k in ("step", "ok", "s", "why", "addr") if s.get(k) is not None} for s in r.get("steps") or []],
-             "bytes": {"sent": c.get("sent_bytes"), "received": c.get("recv_bytes"), "from": name.get(lo)} if c else None}
-        rl = ((relay or {}).get("links") or {}).get(link)
-        if rl:
-            e["relay_bytes"] = rl["bytes_ab"] + rl["bytes_ba"]
-        out.append(e)
-    return out
+def private_file(name: str, text: str) -> str:
+    """A file of this operator under ~/.nocturne/net, readable by this user only. The peer list is private: it never goes into a run folder."""
+    import os
+    d = Path(os.path.expanduser(NET_DIR))
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    p = d / "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return str(p)
 
 
-def paths_text(network: dict) -> list:
-    """The lines the log and the run card print: one per link, then the warning of the relayed ones."""
-    out = []
-    for p in network.get("paths") or []:
-        tried = ", ".join(f"{s['step']} {'ok' if s.get('ok') else 'no'} {s.get('s', 0):.2f} s" for s in p["steps"] if s.get("why") not in ("off", "not built"))
-        b = p.get("bytes") or {}
-        out.append(f"{p['link']:<7} {p['hosts'][0]} - {p['hosts'][1]}: {p['path']}" + (" (tracker on one end's host)" if p.get("relay_local") else "")
-                   + f"; ladder {p.get('total_s') or 0:.2f} s ({tried})"
-                   + (f"; {b['sent'] / 1e6:.2f} MB sent, {b['received'] / 1e6:.2f} MB received" if b.get("sent") is not None else ""))
-    relayed = [p for p in network.get("paths") or [] if p["path"] == "relay"]
-    if relayed:
-        far = [p["link"] for p in relayed if not p.get("relay_local")]
-        out.append(f"warning: {len(relayed)} of {len(network['paths'])} links are relayed through the tracker host: their rate is the tracker host's "
-                   f"upload and download, not the pair's own" + (f" (both ends away from the tracker: {', '.join(far)})" if far else ""))
-    return out
+def net_peers_file(peers_path: str, hosts: list, tracker: tuple, out_path=None, name: str = "peers_plan.yaml") -> tuple:
+    """Write peers.yaml merged with the tracker's hosts for `hosts` (to out_path, or to a private file under ~/.nocturne/net).
+    Returns (the path, the hosts reached through an agent)."""
+    tr = Tracker(*tracker)
+    merged = merged_peers(load_peers(peers_path), set(hosts), {h["host"]: h for h in tr.hosts()["hosts"]})
+    text = yaml.safe_dump(merged, sort_keys=False)
+    if out_path is None:
+        out_path = private_file(name, text)
+    else:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(text)
+    return str(out_path), sorted(h for h in hosts if merged["peers"][h].get("agent"))
+
+
+def host_candidate(host: str, ports: list, peer: dict, th: dict | None, who: dict, own_lan: list, agent: bool, local: bool, want_map: bool,
+                   tr, tag: str, log=print) -> tuple:
+    """({"host", "lan", "observed", "mapped": {port: [address, port]}}, the mapping note or None, the PortMapper of a local host or None).
+    An agent host asks its own router (order map_ports). A local host asks through a PortMapper here. A host reached over
+    ssh has only the mappings made by hand in peers.yaml."""
+    mapped = {str(k): list(v) for k, v in (peer.get("mapped") or {}).items()}        # made by hand, in peers.yaml
+    note, mapper = None, None
+    if agent:
+        lan, observed = (th.get("addrs") or {}).get("lan") or [], th.get("observed")
+        mapped.update((th.get("addrs") or {}).get("mapped") or {})
+        if want_map:
+            try:
+                r = tr.run(host, "map_ports", {"ports": ports, "job": tag}, 90.0)
+                mapped.update({p: v["public"] for p, v in r["ports"].items() if v.get("public")})
+                note = {"backend": r.get("backend"), "nat": r.get("nat"), "router_external": r.get("router_external"),
+                        "ports": {p: (v["public"] or v.get("why")) for p, v in r["ports"].items()}}
+            except TrackerError as e:
+                note = {"error": str(e)}
+    else:
+        bind = peer["bind"]
+        lan = [] if address_kind(bind) == "loopback" else [bind]
+        if local and lan and not is_own_address(bind):
+            log(f"[net] peers.yaml gives {host} the bind address {bind}, which is not an address of this machine now: "
+                f"its ranks listen on loopback only")
+            lan = []
+        observed = who["observed"] if local or any(same_subnet24(bind, a) for a in own_lan) else None
+        if want_map and local and lan and not all(str(p) in mapped for p in ports):
+            mapper = PortMapper(f"~/.nocturne/agent/mappings_operator_{tag}.json", lan=lan[0], log=log)
+            got = {str(p): mapper.add(p, tag) for p in ports if str(p) not in mapped}
+            mapped.update({p: v["public"] for p, v in got.items() if v.get("public")})
+            note = dict({k: mapper.info()[k] for k in ("backend", "nat", "router_external")}, ports={p: (v["public"] or v.get("why")) for p, v in got.items()})
+        elif want_map and not local:
+            note = {"note": "no agent on this host: only a mapping made by hand in peers.yaml (mapped: {port: [address, port]}) is used"}
+    return {"host": host, "lan": lan, "observed": observed, "mapped": mapped}, note, mapper
 
 
 class NetOperator(Operator):
@@ -137,8 +158,8 @@ class NetOperator(Operator):
         merged = merged_peers(load_peers(peers_path), names, self.tracker_hosts)
         run_dir = Path(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "peers_net.yaml").write_text(yaml.safe_dump(merged, sort_keys=False))
-        super().__init__(placement_path, str(run_dir / "peers_net.yaml"), run_dir, tag=tag, log=log, ship_weights=ship_weights,
+        self.peers_file = private_file(f"peers_{tag if tag and valid_tag(tag) else secrets.token_hex(4)}.yaml", yaml.safe_dump(merged, sort_keys=False))
+        super().__init__(placement_path, self.peers_file, run_dir, tag=tag, log=log, ship_weights=ship_weights,
                          cache_dir=cache_dir, cold_cache=cold_cache)
         self.agent_hosts = {h for h in names if self.peers["peers"][h].get("agent")}
         if self.coord in self.agent_hosts:
@@ -175,39 +196,12 @@ class NetOperator(Operator):
                    and is_own_address(self.peer(h)["bind"])]
         for host in sorted({s.host for s in self.slots}):
             ports = sorted({s.port for s in self.slots if s.host == host})
-            peer = self.peer(host)
-            mapped = {str(k): list(v) for k, v in (peer.get("mapped") or {}).items()}        # made by hand, in peers.yaml
-            if host in self.agent_hosts:
-                th = self.tracker_hosts[host]
-                lan, observed = (th.get("addrs") or {}).get("lan") or [], th.get("observed")
-                mapped.update((th.get("addrs") or {}).get("mapped") or {})
-                if want_map:
-                    try:
-                        r = self.tr.run(host, "map_ports", {"ports": ports, "job": self.tag}, 90.0)
-                        mapped.update({p: v["public"] for p, v in r["ports"].items() if v.get("public")})
-                        self.mapping[host] = {"backend": r.get("backend"), "nat": r.get("nat"), "router_external": r.get("router_external"),
-                                              "ports": {p: (v["public"] or v.get("why")) for p, v in r["ports"].items()}}
-                    except TrackerError as e:
-                        self.mapping[host] = {"error": str(e)}
-            else:
-                bind = peer["bind"]
-                lan = [] if address_kind(bind) == "loopback" else [bind]
-                local = self.is_local(host)
-                if local and lan and not is_own_address(bind):
-                    self.log(f"[net] peers.yaml gives {host} the bind address {bind}, which is not an address of this machine now: "
-                             f"its ranks listen on loopback only")
-                    lan = []
-                observed = self.who["observed"] if local or any(same_subnet24(bind, a) for a in own_lan) else None
-                if want_map and local and lan and not all(str(p) in mapped for p in ports):
-                    m = PortMapper(f"~/.nocturne/agent/mappings_operator_{self.tag}.json", lan=lan[0], log=self.log)
-                    got = {str(p): m.add(p, self.tag) for p in ports if str(p) not in mapped}
-                    mapped.update({p: v["public"] for p, v in got.items() if v.get("public")})
-                    self.mappers[host] = m
-                    self.mapping[host] = dict({k: m.info()[k] for k in ("backend", "nat", "router_external")},
-                                              ports={p: (v["public"] or v.get("why")) for p, v in got.items()})
-                elif want_map and not local:
-                    self.mapping[host] = {"note": "no agent on this host: only a mapping made by hand in peers.yaml (mapped: {port: [address, port]}) is used"}
-            self.cands[host] = {"host": host, "lan": lan, "observed": observed, "mapped": mapped}
+            self.cands[host], note, mapper = host_candidate(host, ports, self.peer(host), self.tracker_hosts.get(host), self.who, own_lan,
+                                                            host in self.agent_hosts, self.is_local(host), want_map, self.tr, self.tag, self.log)
+            if note:
+                self.mapping[host] = note
+            if mapper is not None:
+                self.mappers[host] = mapper
         for h, m in sorted(self.mapping.items()):
             self.log(f"[net] port mapping on {h}: {json.dumps(m)}")
 
@@ -357,6 +351,7 @@ class NetOperator(Operator):
                 pass
         for m in self.mappers.values():
             m.remove_all()
+        Path(self.peers_file).unlink(missing_ok=True)
         net = {"tracker": f"{self.tracker_addr[0]}:{self.tracker_addr[1]}", "steps": self.steps, "agent_hosts": sorted(self.agent_hosts),
                "candidates": self.cands, "mapping": self.mapping, "paths": pair_paths(paths, planned, counters, relay),
                "relay": {k: relay[k] for k in ("bytes", "cap_bytes", "closed")} if relay else None}

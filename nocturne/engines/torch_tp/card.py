@@ -134,6 +134,8 @@ def collect(run_dir: str | Path) -> dict:
             "has_timeline": False, "phases": None, "partition": None, "work": None, "links": [], "clocks": clock_table(rec, {}), "zoom": {}, "draw": {}}
     if rec.get("validity"):             # a run whose hosts were probed (session 13)
         data["validity"] = rec["validity"]
+    if rec.get("network"):              # a run in net mode (session 14): the path of every link
+        data["network"] = rec["network"]
     if rec.get("prediction"):           # a run the planner planned (session 12)
         data["prediction"], data["prediction_info"] = prediction_rows(rec), rec["prediction"]
     run = timeline.load(d, clocks)
@@ -636,6 +638,27 @@ def links_html(data: dict) -> str:
         'MB/s while in flight is far below the probe when frames are small: a small frame spends its time waiting to be read, not on the wire.</p>'
 
 
+def paths_html(data: dict) -> str:
+    """The path every link of a net mode run took (docs/INTERNET.md section 9); nothing for a run on one LAN."""
+    net = data.get("network") or {}
+    if not net.get("paths"):
+        return ""
+    rows = []
+    for p in net["paths"]:
+        tried = ", ".join(f"{s['step']} {'ok' if s.get('ok') else 'no'} {s.get('s', 0):.2f} s" for s in p.get("steps") or []
+                          if s.get("why") not in ("off", "not built"))
+        b = p.get("bytes") or {}
+        rows.append([esc(p["link"]), esc(p["kind"]), esc(f"{p['hosts'][0]} - {p['hosts'][1]}"),
+                     esc(p["path"] + (" (tracker on one end's host)" if p.get("relay_local") else "")), num(p.get("total_s"), 2), esc(tried),
+                     f"{b['sent']:,}" if b.get("sent") is not None else NR, f"{b['received']:,}" if b.get("received") is not None else NR,
+                     f"{p['relay_bytes']:,}" if p.get("relay_bytes") is not None else NR])
+    steps = ", ".join(net.get("steps") or [])
+    return "<h2>Paths</h2>" + table(["link", "kind", "hosts", "path", "ladder s", "steps tried", "bytes sent", "bytes received", "bytes through the relay"], rows) + \
+        f'<p class="note">Net mode: every link walked the connectivity ladder (steps on: {esc(steps)}). Bytes sent and received are counted at the ' \
+        "first host of the pair. A relayed link carries every byte through the tracker host. Links accept any peer with the job token; " \
+        "security is deferred by ADR-009.</p>"
+
+
 def clocks_html(data: dict) -> str:
     if not data["clocks"]:
         return f'<p class="note">Clocks: {NR}.</p>'
@@ -691,6 +714,10 @@ def page(data: dict, figs: dict) -> str:
     for gap in (data.get("warmup") or {}).get("not_exercised") or []:
         warn += f'<p class="warn">Warm-up: {esc(gap)}.</p>'
     warn += validity_warning(data)
+    if data.get("network"):
+        from ...net.pathrec import warnings as path_warnings
+        for w in path_warnings(data["network"]):
+            warn += f'<p class="warn">{esc(w[0].upper() + w[1:])}.</p>'
     body = [f"<h1>Run card: {esc(data['run_id'])}</h1>", f'<p class="sub">{esc(title_of(data))}</p>', warn, header_html(data),
             prediction_html(data),
             "<h2>The whole run</h2>", img(figs["run"], "phases of the whole run on one time axis"), phases_html(data),
@@ -698,7 +725,7 @@ def page(data: dict, figs: dict) -> str:
             "<h2>Five decode steps</h2>", img(figs["decode"], "device states during five decode steps"),
             '<p class="note">Every device row uses the same time scale. A thin arrow is one frame between two devices, from the start of its send to its arrival.</p>',
             "<h2>Where the time of each device went</h2>", img(figs["states"], "stacked bar of the five states per device"), partition_html(data),
-            "<h2>Links</h2>", links_html(data), "<h2>Clocks</h2>", clocks_html(data)]
+            "<h2>Links</h2>", links_html(data), paths_html(data), "<h2>Clocks</h2>", clocks_html(data)]
     return f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' \
            f"<title>Run card {esc(data['run_id'])}</title><style>{CSS}</style></head><body><main>{''.join(body)}</main></body></html>"
 

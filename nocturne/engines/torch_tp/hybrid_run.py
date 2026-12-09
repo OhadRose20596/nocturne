@@ -568,6 +568,13 @@ def main(argv=None) -> int:
     if a.auto:                      # plan first: the placement file of this run is the planner's choice
         from . import autoplan
         try:
+            if a.tracker and a.hosts:       # hosts known only to the tracker get a peers entry from what their agent announced
+                from ...net.netrun import net_peers_file
+                a.peers, behind = net_peers_file(a.peers, [h.strip() for h in a.hosts.split(",") if h.strip()], parse_tracker(a.tracker),
+                                                 name=f"peers_plan_{a.run_id}.yaml")
+                if behind and not (a.profiles and a.links):
+                    raise ValueError(f"hosts behind an agent ({', '.join(behind)}) are planned from files: give --profiles and --links "
+                                     f"(python -m nocturne.net.netlinks --out, --profiles-out)")
             auto = autoplan.from_args(a, a.workload, log)
             files = autoplan.write(auto, run_dir)
         except Exception as e:      # noqa: BLE001 - a host that is off, a model that cannot be read: say it, start nothing
@@ -588,6 +595,8 @@ def main(argv=None) -> int:
             return 3
         a.placement, a.slots = files["placement"], auto["result"].k
         log(f"[run] --auto: {auto['summary']['reason']}; --slots {a.slots}")
+        for line in auto["summary"].get("path_lines") or []:
+            log(f"[plan] {line}")
     pl_path = Path(a.placement)
     rec = {"schema": "session6_hybrid/1", "run_id": a.run_id, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
            "placement": {"file": str(pl_path.resolve().relative_to(ROOT)) if pl_path.resolve().is_relative_to(ROOT) else str(pl_path),
@@ -621,6 +630,8 @@ def main(argv=None) -> int:
         else:
             op = Operator(str(pl_path), a.peers, run_dir, tag=a.run_id, log=log, ship_weights=a.ship_weights, cache_dir=a.cache_dir,
                           cold_cache=a.cold_cache)
+        if a.tracker and a.auto:    # the merged peer list of the plan was a private file: the operator has read it
+            Path(a.peers).unlink(missing_ok=True)
     except PlanError as e:
         rec["outcome"], rec["error"] = "plan_rejected", str(e)
         log(f"[run] the placement is rejected: {e}")

@@ -219,3 +219,38 @@ def test_progress_lines_are_what_the_pages_parse():
     assert len(lines) == 3 and lines[0].startswith("[ship] need s1/0 4000 of 10000 bytes")
     got = ship_progress(lines)
     assert got == [{"rank": "s1/0", "sent": 4000, "need": 4000, "total": 10000, "mb_per_s": pytest.approx(0.0, abs=0.01), "left_s": 0, "done": True}]
+
+
+# ---- the plan of a run between homes: the path per pair and the weights to ship (B6, B7) --------------------------------
+def test_a_link_profile_per_path_type_puts_the_paths_into_the_plan(tmp_path):
+    import json
+    from pathlib import Path
+
+    from nocturne.engines.torch_tp import autoplan
+    from nocturne.placement import table
+
+    from .test_session12_planner import PEERS, Q7B, S12
+    base = json.loads((S12 / "links_s11.json").read_text())
+    kw = dict(peers=PEERS, budgets={"m5": 7.0, "gtx": 6.5, "air": 6.0}, dims=Q7B, profiles_file=str(S12 / "hand_timing_7b.json"),
+              workload_tokens_file=str(S12 / "workload_w1_tokens_7b.json"), log=lambda *a: None)
+    plain = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, links_file=str(S12 / "links_s11.json"), **kw)
+    assert not {"paths", "ship", "path_lines"} & set(plain["summary"])              # a LAN link profile: the summary of before
+    assert "Paths of the chosen layout" not in table.md_text(plain["rows"], plain["summary"]["k_max"], plain["summary"])
+    typed = dict(base, links={k: dict(v, path="relay" if "air" in k else "mapped", relay_local="m5" in k) for k, v in base["links"].items()})
+    f = tmp_path / "links_paths.json"
+    f.write_text(json.dumps(typed))
+    out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, links_file=str(f), **kw)
+    s = out["summary"]
+    assert [r["layout"] for r in out["rows"] if r["chosen"]] == [r["layout"] for r in plain["rows"] if r["chosen"]]      # the same rates: the same choice
+    hosts = set(out["result"].chosen.hosts)
+    assert {(p["a"], p["b"]) for p in s["paths"]} and all(p["path"] in ("relay", "mapped") for p in s["paths"])
+    assert {x["host"] for x in s["ship"]} == hosts and next(x for x in s["ship"] if x["host"] == "m5")["path"] == "local"
+    far = [x for x in s["ship"] if x["host"] != "m5"]
+    assert all(x["bytes"] > 1e8 and x["s"] == x["bytes"] / 1e6 / x["mb_per_s"] for x in far)
+    assert abs(sum(x["bytes"] for x in s["ship"]) - (sum(out["mb"].layer_bytes) + out["mb"].embed_bytes + out["mb"].head_bytes)) < 1e6
+    md = table.md_text(out["rows"], s["k_max"], s)
+    assert "Paths of the chosen layout" in md and any(line.startswith("- ship to ") for line in md.splitlines())
+    if "air" in hosts:
+        assert any("relayed through the tracker host" in line for line in s["path_lines"])
+    files = autoplan.write(out, tmp_path / "plan")
+    assert json.loads(Path(files["json"]).read_text())["summary"]["path_lines"] == s["path_lines"]

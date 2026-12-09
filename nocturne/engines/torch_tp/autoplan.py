@@ -23,6 +23,7 @@ import yaml
 from ...placement import table
 from ...placement.budget import device_of, machine_budget
 from ...placement.cost import Constants, HostProfile, Link, Shape, World
+from ...placement import paths as plan_paths
 from ...placement.search import GB, Host, ModelBytes, Options, Result, search
 from . import profile as prof
 from . import runconfig
@@ -378,6 +379,12 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                "hosts": {h.name: h.budget_gb for h in host_list}, "budget_notes": budget_note, "notes": notes,
                "workload": wl_info, "constants": fit, "search_s": time.time() - t0,
                "candidates": len(rows), "feasible": sum(r["feasible"] for r in rows)}
+    net_links = plan_paths.with_path(raw_links.get("links"))
+    if net_links:                   # a link profile per path type (nocturne.net.netlinks): the plan says which path every pair takes
+        summary["paths"] = plan_paths.pair_table(res.chosen.stages, requester, net_links) if res.chosen else []
+        summary["ship"] = plan_paths.ship_plan(res.chosen.stages, mb.layer_bytes, mb.embed_bytes, mb.head_bytes, mb.tied, requester,
+                                               net_links) if res.chosen else []
+        summary["path_lines"] = plan_paths.text(summary["paths"], summary["ship"])
     if mode_note:
         summary["modes"] = {h: {"chosen": list(v["chosen"]), "why": v["why"], "ms_per_layer": v["ms_per_layer"]} for h, v in mode_note.items()}
     profile = {"hosts": {h: _profile_record(raw_profiles[h]) for h in hosts}, "links": raw_links.get("links"),
