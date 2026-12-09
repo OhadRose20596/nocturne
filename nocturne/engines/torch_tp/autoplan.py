@@ -2,11 +2,15 @@
 Usage: python -m nocturne.engines.torch_tp plan --auto --hosts m5,air,gtx --model <key or path> --k 3 [--out DIR]
          [--requester m5] [--budget m5=7.0,gtx=6.5] [--k-max 4] [--workload FILE] [--workload-tokens FILE]
          [--allow-extra-hosts] [--reprofile] [--profiles FILE] [--links FILE] [--max-seq-len 4096]
+         [--fresh] [--no-checks] [--registry PATH]
+       python -m nocturne.engines.torch_tp.autoplan catalog [--peers FILE] [--registry PATH]
 The pure parts are nocturne/placement/cost.py, sim.py and search.py (docs/PLANNER.md). This file does the I/O around
-them: the model numbers, the compute profile of every host (profile.py, cached), the link profile (linkprofile.py,
-measured every time), the fitted constants (nocturne/placement/fit.json), the engine planner as the memory check
-(plan.plan with kv_slots = K), and the files plan_table.json, plan_table.csv, plan_table.md and the chosen placement.
---profiles and --links take a file in place of a measurement (hosts that are off, a backtest on recorded timing)."""
+them: the model numbers, the compute profile of every host and the link profile, the fitted constants
+(nocturne/placement/fit.json), the engine planner as the memory check (plan.plan with kv_slots = K), and the files
+plan_table.json, plan_table.csv, plan_table.md and the chosen placement.
+Since session 14 the profiles and the links come from the registry (regplan.py, docs/PLANNER.md section 13), after a few
+cheap checks at request time. --fresh measures both now, as before. --profiles and --links take a file and win over both.
+catalog writes the shape of every model of peers.yaml that this machine holds into the registry: the fixed test of a host."""
 import copy
 import dataclasses
 import hashlib
@@ -279,7 +283,8 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
               reprofile: bool = False, workload: str | None = None, workload_tokens_file: str | None = None,
               profiles_file: str | None = None, links_file: str | None = None, max_seq_len: int = 4096, prefill_max: int = 256,
               constants: Constants | None = None, dims: Dims | None = None, log=print, pair: bool = False, modes: bool = True,
-              ram_fraction: float | None = None, os_reserve_gib: float | None = None) -> dict:
+              ram_fraction: float | None = None, os_reserve_gib: float | None = None, registry: str | None = None, fresh: bool = False,
+              checks: bool = True, tracker: tuple | None = None, steps=None, check_io: dict | None = None) -> dict:
     """Profiles, search, check. pair: the run will use --tp-interleave 2 (memory check only; the rate is planned without pairs). Returns {"result": Result, "summary", "rows", "profile", "world", "mb", "dims"}."""
     from .launch import load_peers, model_dir_of
     peers = peers or load_peers(peers_path)
@@ -300,38 +305,83 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         dims = remote_dims(rp, model_path) if rp.get("ssh") else dims_of(model_path)
     mb = model_bytes(model, dims, opt, pair)
     devices = {h: device_of(known[h]) for h in hosts}
+    notes = []
+    reg, check, t_inputs = None, None, time.time()
+    steps = list(steps or ["lan"])
+    if not fresh and not (profiles_file and links_file):          # the registry: profile at join, decide at request (section 13)
+        from ...registry.store import DEFAULT_PATH, Registry
+        from ...registry import checks as check_rules
+        from . import regplan
+        reg = Registry(registry or DEFAULT_PATH)
+        if checks:
+            check = regplan.request_checks(hosts, peers, reg, requester, steps, log, tracker=tracker, peers_path=peers_path,
+                                           links=not links_file and len(hosts) > 1, **(check_io or {}))
+            if not check["hosts"][requester]["reachable"]:
+                raise RuntimeError(f"the requester {requester} does not answer: {check['hosts'][requester].get('error')}")
+            hosts = [h for h in hosts if check["hosts"][h]["reachable"]]
+            notes += check_rules.notes(check["hosts"], check["pairs"])
     budget_note = {}
     host_list = []
     for h in hosts:
         gb, why = machine_budget(known[h])
         if budgets and h in budgets:
             gb, why = float(budgets[h]), "given on the command line"
-        elif shared_ram(devices[h]) and not profiles_file:         # a cpu or xpu host: its free RAM now (session 13)
+        elif shared_ram(devices[h]) and check is not None and check["hosts"][h].get("free_bytes") is not None:
+            from ...placement.budget import OS_RESERVE_GIB, RAM_FRACTION, shared_ram_budget
+            b = shared_ram_budget(check["hosts"][h]["free_bytes"], ram_fraction if ram_fraction is not None else RAM_FRACTION,
+                                  os_reserve_gib if os_reserve_gib is not None else OS_RESERVE_GIB)
+            gb, why = b["budget_gb"], "measured now: " + b["text"]
+        elif shared_ram(devices[h]) and not profiles_file and reg is None:         # --fresh, a cpu or xpu host: its free RAM now (session 13)
             gb, why = measured_budget(h, known[h], ram_fraction, os_reserve_gib, log) or (gb, why)
         budget_note[h] = why
         host_list.append(Host(h, devices[h], gb))
     shape = prof.shape_of(dims)
+    sources: dict = {"hosts": {}, "links": {}}
+    now = time.time()
 
-    notes = []
     by_mode: dict = {}                  # host -> {mode: profile}, for the cpu and xpu hosts that were profiled in several modes
     if profiles_file:
         pj = json.loads(Path(profiles_file).read_text())
         raw_profiles = {h: pj["hosts"][h] for h in hosts}
         notes.append(f"Compute profiles from the file {profiles_file}: {pj.get('source', 'no source given')}.")
+        sources["hosts"] = {h: {"source": "file", "file": profiles_file, "age_s": None, "stale": []} for h in hosts}
+    elif reg is not None:
+
+        def measure_now(h):             # a host with nothing in the registry: as --fresh, for this host alone
+            if known[h].get("agent"):
+                from ...net.client import Tracker
+                from ...registry import enroll
+                enroll.enroll_agent(Tracker(*tracker), reg, h, log, only={prof.shape_key(shape)})
+                got = reg.host_profiles(h).get((prof.shape_key(shape), "default"))
+                if got is None:
+                    raise RuntimeError(f"the agent of {h} gave no profile")
+                return got
+            return measure_profiles([h], peers, shape, devices, reprofile, log)[h]
+
+        raw_profiles, by_mode, sources["hosts"] = regplan.registry_profiles(reg, hosts, devices, shape, model, now, modes, measure_now, log)
     else:
         want = {h: host_modes(dims, shape["dtype"]) for h in hosts if shared_ram(devices[h])} if modes else {}
         raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log, modes=want)
         by_mode = {h: raw_profiles[h] for h in want}
         raw_profiles = {h: (p[want[h][0]] if h in want else p) for h, p in raw_profiles.items()}
+        sources["hosts"] = {h: {"source": "fresh", "age_s": max(0.0, now - float(raw_profiles[h].get("time") or now)), "stale": []} for h in hosts}
+        _keep_fresh(registry, raw_profiles, by_mode, shape, model, log)
     if links_file:
         lj = json.loads(Path(links_file).read_text())
         raw_links = {"links": lj["links"], "file": links_file, "source": lj.get("source")}
         notes.append(f"Link profile from the file {links_file}: {lj.get('source', 'no source given')}.")
+        sources["links"] = {k: {"source": "file", "file": links_file, "age_s": None, "stale": [], "path": v.get("path")} for k, v in lj["links"].items()}
+    elif len(hosts) > 1 and reg is not None:
+        got, sources["links"] = regplan.registry_links(reg, hosts, peers, steps, time.time())
+        raw_links = {"links": got, "source": f"registry {reg.path}", "steps": steps}
     elif len(hosts) > 1:
         from . import linkprofile
         raw_links = linkprofile.measure(hosts, peers, log=log)
+        sources["links"] = {k: {"source": "fresh", "age_s": 0.0, "stale": [], "path": "lan"} for k in raw_links["links"]}
+        _keep_fresh(registry, {}, {}, shape, model, log, links=raw_links["links"])
     else:
         raw_links = {"links": {}}
+    inputs_s = time.time() - t_inputs
     const, fit = (constants, {"source": "given by the caller"}) if constants else load_constants()
     w = World({h: host_profile(h, raw_profiles[h], dims.n_layers) for h in hosts}, links_of(raw_links["links"]),
               Shape(dims.n_layers, dims.hidden, first_logits_bytes=dims.vocab * 2), const)      # a run asks the head for the first logits, bf16
@@ -379,6 +429,12 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                "hosts": {h.name: h.budget_gb for h in host_list}, "budget_notes": budget_note, "notes": notes,
                "workload": wl_info, "constants": fit, "search_s": time.time() - t0,
                "candidates": len(rows), "feasible": sum(r["feasible"] for r in rows)}
+    if reg is not None or fresh:        # a plan from files alone keeps the summary it had before session 14
+        from . import regplan
+        summary.update(sources=sources, source_lines=regplan.source_lines(sources), inputs_s=inputs_s,
+                       registry={"path": reg.path if reg is not None else None, "fresh": bool(fresh), "steps": steps,
+                                 "checks": None if check is None else {"s": check["s"], "check_s": check["check_s"], "hosts": check["hosts"],
+                                                                       "pairs": check["pairs"]}})
     net_links = plan_paths.with_path(raw_links.get("links"))
     if net_links:                   # a link profile per path type (nocturne.net.netlinks): the plan says which path every pair takes
         summary["paths"] = plan_paths.pair_table(res.chosen.stages, requester, net_links) if res.chosen else []
@@ -389,6 +445,8 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         summary["modes"] = {h: {"chosen": list(v["chosen"]), "why": v["why"], "ms_per_layer": v["ms_per_layer"]} for h, v in mode_note.items()}
     profile = {"hosts": {h: _profile_record(raw_profiles[h]) for h in hosts}, "links": raw_links.get("links"),
                "link_probe": {k_: v for k_, v in raw_links.items() if k_ not in ("links", "probes")}, "shape_key": prof.shape_key(shape)}
+    if reg is not None or fresh:
+        profile["sources"] = sources
     return {"result": res, "summary": summary, "rows": rows, "profile": profile, "world": w, "mb": mb, "dims": dims}
 
 
@@ -423,10 +481,29 @@ def search_modes(by_mode: dict, host_list: list, devices: dict, raw_profiles: di
     return res, wx, profs, note
 
 
+def _keep_fresh(registry: str | None, profiles: dict, by_mode: dict, shape: dict, model: str, log, links: dict | None = None) -> None:
+    """--fresh writes what it measured to the registry, so the next plan has it. A registry that cannot be written is said, not fatal."""
+    try:
+        from ...registry import catalog
+        from ...registry.store import DEFAULT_PATH, Registry
+        reg, key = Registry(registry or DEFAULT_PATH), prof.shape_key(shape)
+        if profiles:
+            reg.put_shape(key, shape, models=[model], source="request")
+        for h, p in profiles.items():
+            for m, pm in (by_mode.get(h) or {(shape["dtype"], None): p}).items():
+                reg.put_profile(h, key, catalog.mode_key(m, shape["dtype"]), {k: v for k, v in pm.items() if k != "cache"}, source="fresh")
+        for k, v in (links or {}).items():
+            a, b = (x.strip() for x in k.split("->"))
+            reg.put_link(a, b, dict(v, time=time.time()), path="lan", source="fresh")
+    except Exception as e:      # noqa: BLE001
+        log(f"[plan] the registry was not written ({type(e).__name__}: {e}); the plan stands")
+
+
 def _profile_record(p: dict) -> dict:
     """What a record keeps of a host profile: the numbers and where they come from, not the raw timing."""
     out = {k: p[k] for k in ("decode_ms", "prefill_ms", "head_ms", "embed_ms", "step_ms", "contention", "device", "torch",
-                             "engine_sha256", "time", "host", "cache", "source", "compute_dtype", "resident", "torch_threads") if k in p}
+                             "engine_sha256", "time", "host", "cache", "source", "compute_dtype", "resident", "torch_threads",
+                             "compute_sha256", "hardware", "estimate") if k in p}
     if "kinds" in p:
         out["kinds"] = [{"layers": [k["layers"][0], k["layers"][-1] + 1], "n": len(k["layers"]), "decode_ms": k["decode_ms"],
                          "prefill_ms": k["prefill_ms"]} for k in p["kinds"]]
@@ -483,23 +560,59 @@ def parse_budgets(text: str | None) -> dict:
     return out
 
 
-def from_args(a, workload: str | None = None, log=print) -> dict:
+def plan_peers(a, hosts: list, tracker: tuple | None, name: str = "peers_plan.yaml") -> tuple:
+    """(the peers file to plan with, the hosts behind an agent, is the file a private copy to remove). A host known only
+    to the tracker gets an entry from what its agent announced; with --no-checks and no tracker, from the registry."""
+    from ...net.netrun import load_peers, merged_peers, net_peers_file, private_file
+    if tracker:
+        path, behind = net_peers_file(a.peers, hosts, tracker, name=name)
+        return path, behind, True
+    known = (load_peers(a.peers).get("peers") or {})
+    if all(h in known and not known[h].get("agent") for h in hosts):
+        return a.peers, [], False
+    if not getattr(a, "no_checks", False):
+        raise ValueError("hosts behind an agent are reached through the tracker: give --tracker HOST:PORT (or --no-checks to plan from the registry alone)")
+    import yaml
+    from ...registry.store import DEFAULT_PATH, Registry
+    rows = Registry(getattr(a, "registry", None) or DEFAULT_PATH).hosts()
+    merged = merged_peers(load_peers(a.peers), set(hosts), {h: {"state": "online", "inventory": rows[h], "addrs": {}} for h in hosts if h in rows})
+    return private_file(name, yaml.safe_dump(merged, sort_keys=False)), sorted(h for h in hosts if merged["peers"][h].get("agent")), True
+
+
+def from_args(a, workload: str | None = None, log=print, tracker: tuple | None = None, steps=None) -> dict:
     if not a.hosts or not a.model:
         raise ValueError("--auto needs --hosts and --model")
     return auto_plan([h.strip() for h in a.hosts.split(",") if h.strip()], a.model, a.k, peers_path=a.peers, requester=a.requester,
                      budgets=parse_budgets(a.budget), k_max=a.k_max, allow_extra_hosts=a.allow_extra_hosts, reprofile=a.reprofile,
                      workload=workload, workload_tokens_file=a.workload_tokens, profiles_file=a.profiles, links_file=a.links,
                      max_seq_len=a.max_seq_len, log=log, pair=getattr(a, "tp_interleave", 1) == 2, modes=not getattr(a, "no_modes", False),
-                     ram_fraction=getattr(a, "ram_fraction", None), os_reserve_gib=getattr(a, "os_reserve_gib", None))
+                     ram_fraction=getattr(a, "ram_fraction", None), os_reserve_gib=getattr(a, "os_reserve_gib", None),
+                     registry=getattr(a, "registry", None), fresh=bool(getattr(a, "fresh", False)), checks=not getattr(a, "no_checks", False),
+                     tracker=tracker, steps=steps)
 
 
 def plan_main(a) -> int:
     """`plan --auto`."""
+    private = None
     try:
-        out = from_args(a, a.workload)
+        tracker, steps = None, None
+        if getattr(a, "tracker", None):
+            from ...net.client import parse as parse_tracker
+            from ...net.netrun import parse_steps
+            tracker, steps = parse_tracker(a.tracker), parse_steps(a.paths)
+        elif getattr(a, "paths", None):
+            raise ValueError("--paths belongs to net mode: give --tracker HOST:PORT")
+        a.peers, behind, made = plan_peers(a, [h.strip() for h in (a.hosts or "").split(",") if h.strip()], tracker)
+        private = a.peers if made else None
+        if behind and a.fresh and not (a.profiles and a.links):
+            raise ValueError(f"--fresh measures over ssh, and {', '.join(behind)} are behind an agent: leave --fresh out, or give --profiles and --links")
+        out = from_args(a, a.workload, tracker=tracker, steps=steps)
     except (ValueError, RuntimeError, OSError, KeyError) as e:
         print(f"plan --auto: {type(e).__name__}: {e}")
         return 2
+    finally:
+        if private:                 # the merged peer list is private: it does not stay
+            Path(private).unlink(missing_ok=True)
     files = write(out, a.out or ".")
     print(table.md_text(out["rows"], out["summary"]["k_max"], out["summary"]))
     print("written: " + ", ".join(files[k] for k in ("json", "csv", "md", "placement") if k in files))
@@ -512,8 +625,35 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("dims")
     d.add_argument("--model", required=True)
+    c = sub.add_parser("catalog")
+    c.add_argument("--peers", default="~/.nocturne/peers.yaml")
+    c.add_argument("--registry", default=None)
     a = ap.parse_args(argv)
+    if a.cmd == "catalog":
+        return catalog_main(a.peers, a.registry)
     print(DIMS_MARK + json.dumps(dims_to_json(dims_of(a.model))), flush=True)
+    return 0
+
+
+def catalog_main(peers_path: str, registry: str | None = None, log=print) -> int:
+    """The shape of every model of peers.yaml that the torch engine can read on this machine, into the registry."""
+    from ...registry.store import DEFAULT_PATH, Registry
+    from .launch import load_peers, model_dir_of
+    peers, reg, n = load_peers(peers_path), Registry(registry or DEFAULT_PATH), 0
+    for model in sorted(peers.get("models") or {}):
+        try:
+            path = os.path.expanduser(model_dir_of(model, peers))
+            if not os.path.exists(path):
+                log(f"catalog: {model}: not on this machine ({path})")
+                continue
+            shape = prof.shape_of(dims_of(path))
+        except Exception as e:      # noqa: BLE001 - a model the torch engine does not read is not part of its catalog
+            log(f"catalog: {model}: left out ({type(e).__name__}: {str(e)[:120]})")
+            continue
+        reg.put_shape(prof.shape_key(shape), shape, models=[model], source="catalog")
+        log(f"catalog: {model}: {prof.shape_key(shape)}, {len(shape['kinds'])} kind{'s' if len(shape['kinds']) != 1 else ''} of layer")
+        n += 1
+    log(f"catalog: {n} models, {len(reg.shapes())} shapes in {reg.path}")
     return 0
 
 

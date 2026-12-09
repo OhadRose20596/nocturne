@@ -288,3 +288,149 @@ Limits.
 - The modes were profiled on one cpu host, the Surface (2026-12-06, `docs/BACKENDS_TORCH.md` section 12): bfloat16 dense is the fastest decode mode, float32 is twice as slow for one token, chunked is 27 times slower than dense. With these profiles the search gives that host no layer of 7B (`experiments/session13_igpu_cpu/records/step6_plan.json`).
 - A profile written for a float32 chunked mode lacks the keys `compute_dtype`, `resident` and `torch_threads` (`profile.bench` writes them only for dense or for a thread count). The shape key is right, so the cache is not mixed up.
 - The fit of section 6 (`fit.json`) was made on mps and cuda hosts. No run with a cpu host has been predicted and then measured.
+
+## 13. The registry (session 14)
+
+Decision of Ohad, 2026-12-09: profile at join, decide at request. When a host joins it runs a fixed test and reports. The planner keeps the numbers of every host and every link. A request is planned at once from those numbers.
+Sections 2 and 9 describe the planner before this change. That behavior is still there behind `--fresh`.
+
+### 13.1 What is stored, and where
+
+One SQLite file on the coordinator host: `~/.nocturne/registry.sqlite` (`--registry PATH` on every command that reads it). The tracker serves the same file over HTTP (`docs/INTERNET.md` section 3). The tracker host is the M5 for now and the operator of a run sits on it (ADR-010), so the planner opens the file itself.
+Schema version 1, in the table `meta`. One table `rows`: `id, t, kind, host, key, source, valid, note, body` (JSON). A write appends a row. Nothing is updated or deleted. A read returns the newest valid row of a `(kind, host, key)`. One write is one transaction. Two processes may write at once (WAL, 10 s busy wait). Code: `nocturne/registry/store.py`, pure Python and `sqlite3`.
+
+| kind | host | key | body |
+|---|---|---|---|
+| `host` | the host | empty | the inventory: OS, CPU, RAM, GPU, backend, device, torch version, the hardware id, the power state, the hashes of the code it runs |
+| `profile` | the host | shape key and mode | the result of `profile.py` (section 2) with the compute code hash, torch, the device and the hardware id it ran on |
+| `device` | the host | empty | the device summary: what lets the planner estimate a shape it has never seen (13.4) |
+| `link` | the first host | the second host and the path type | round trip, MB/s in that direction, the port, the probe size. One row per direction and path type: `lan`, `mapped`, `reverse`, `relay` |
+| `shape` | `catalog` | shape key | the shape itself and the model keys that have it. Every shape here is asked of every host |
+| `observation` | the host | shape key and run id | the compute per layer a rank measured in a run with `--timeline` |
+
+A mode is how a cpu or xpu host computes (section 12): `default` is the run's dtype with chunked weights, the others are named `float32+chunked`, `bfloat16+dense`, `float32+dense`. A GPU host has the default mode only.
+
+### 13.2 When a record is written
+
+- **At join.** An agent host announces its inventory and the tracker answers with the fixed test items it lacks. A LAN host is enrolled over ssh: `python -m nocturne.registry enroll HOST`. Both run the same code on the host (`profile.py bench`, `profile.py summary`, `nocturne.net.hostside inventory`) and write the same rows. `scripts/16_join_apply.py apply` ends with `enroll` (`--no-enroll` skips it).
+- **In the background.** The dashboard enrolls a host that is online with a stale or missing record, one host at a time, never while a run is active (`docs/DASHBOARD.md`). Every 30 minutes it refreshes the links of the online pairs (`enroll --refresh-links`).
+- **At a request.** A link that fails the check of 13.5 is probed and written. A host with no record at all is measured and written. `--fresh` writes what it measured.
+- **After a run with `--timeline`.** The measured compute per layer of each rank is written as an observation, only on a machine that already has a registry. The planner does not read observations in this session. Later use: compare a profile with what runs measured, and correct a profile that runs show to be wrong by more than its spread.
+
+**The order and the time of the fixed test.** The device summary runs first, because every estimate rests on it. The profiles follow, the cheapest benchmark first. The cost of a benchmark is taken from the summary just measured: per layer kind, the fixed time of a layer plus its weights times the rate of their stored type. A host with no summary, or with no rate for some stored type, is ordered by the bytes of the benchmark layers instead (`enroll.cheapest_first`). `enroll` starts no benchmark after 300 s (`--budget-s`, 0 for no limit). What is left stays owed: an estimate serves it, and the background enroll or the next announcement of the agent measures it. The reason is the measured time of the whole catalog on the M5, which is far above the target of 5 minutes (`experiments/session14_trust/VERIFY.md` section 2).
+
+**An observation** is, per rank, the compute time of a decode step over the layers of the rank and its share of the stage (its part of the MLP rows). It is what `decode_ms` of a profile would be if a run were a benchmark. It also holds the fixed time of a step and the work around the all-reduce, so it is not a profile.
+
+### 13.3 When a record is stale
+
+Code: `nocturne/registry/freshness.py`, pure. A profile or a device summary is stale when one of these holds:
+
+1. **The compute code changed.** The record carries a hash of the files that set the time of a layer. It differs from the hash of the same files on the coordinator.
+2. **Torch changed.** The torch version in the record differs from the one in the host's newest inventory.
+3. **The device changed.** The backend or the hardware id differs from the inventory. The hardware id is the GPU name on CUDA, the chip name on a Mac, the CPU model on a cpu host.
+4. **It is older than 30 days.**
+
+A link record is stale after 6 hours. A record written before this session has no compute code hash and is stale by rule 1.
+Rules 2 and 3 compare with the inventory, so they see a change when the host announces or is enrolled again. The checks at request time do not ask a host for its torch version.
+
+The compute code hash covers seven files of `nocturne/engines/torch_tp/`:
+
+| file | why it sets the time of a layer |
+|---|---|
+| `model.py` | the layer itself: attention, the MLP, the KV cache, the all-reduce points |
+| `quant.py` | how a quantized weight is expanded and multiplied |
+| `shard.py` | which heads and MLP rows a rank holds |
+| `config.py` | the sizes the layer is built from |
+| `arch.py` | the architecture switches (bias, QK norm) |
+| `devices.py` | waiting for the device, the compute dtype and the residency per device kind |
+| `profile.py` | the benchmark that produces the number |
+
+A commit that touches none of them leaves every profile fresh. Runs still record the whole engine hash. A test runs the benchmark in a fresh process and fails when the engine files it loaded are not exactly this list (`tests/bench/test_session14_registry.py`).
+
+### 13.4 What the planner does with a record
+
+| the record of a host for the shape | what the planner does | source in the table |
+|---|---|---|
+| fresh | uses it | `registry` |
+| stale | uses it and names the rule. The host is enrolled again in the background | `registry`, stale |
+| missing, and the host has a device summary or profiles of other shapes | estimates the shape (below) and writes the shape to the catalog, so every host profiles it in the background | `estimated` |
+| nothing at all | measures the host now, as `--fresh` does, and writes the result | `fresh` |
+
+Nothing blocks a request except the checks of 13.5.
+
+**The estimate.** Code: `nocturne/registry/estimate.py`, pure. The decode time of a layer is close to memory bound. So it is the number of weights of each stored type times a rate for that type, plus a fixed time per layer. The device summary measures both on two reference layers per stored type, with the engine's own layer code. Where the host has profiles of other shapes, the estimate is scaled by the median of measured over estimated on those shapes. A host with profiles and no device summary gets its rates from the profiles alone. The check: each shape of the host in turn is estimated from the others (leave one out). The gate: the median absolute error of `decode_ms` is 15 percent or less, over three estimates or more. Fewer than three are not a check. The gate is taken per family of shapes: unquantized (every layer kind stored as bf16 or f16) and quantized (some kind stored quantized). An estimate of a shape is trusted by the check of the shapes of its own family. The reason is measured: on the M5 the eight quantized shapes are estimated within 3 percent, and the three unquantized ones are off by 10, 38 and 56 percent, while the median over all eleven is 0.5 percent. One gate per host would hide that. The numbers are in `experiments/session14_trust/VERIFY.md` section 3; `python -m nocturne.registry check` prints them for the registry at hand. A plan that uses an estimate says so. When the gate is not met for the host and the family of the shape, it says "estimated, low confidence". An estimate is never stored as a profile.
+
+**Links.** The registry holds a link per pair and path type. The planner takes the link of the path the run will take: the LAN link for two hosts on one LAN, else the first direct path in ladder order that was measured (`mapped`, then `reverse`), else the relay link. Only the steps that are on for the run count (`--paths`; a run without `--tracker` has the LAN step alone). The table names the path of every pair, in the lines under "Where the numbers come from".
+
+**Hosts behind an agent.** `plan --auto --tracker HOST:PORT` and `hybrid_run --auto --tracker HOST:PORT` read their profiles and links from the registry as for a LAN host. The `--profiles` and `--links` files of session 14 part 0 are no longer needed. `--fresh` measures over ssh, so it refuses a host behind an agent unless both files are given. With `--no-checks` and no tracker, a host known only to the registry gets its entry from its inventory there.
+
+### 13.5 What still runs at request time
+
+Only cheap checks, in parallel over the hosts, with a target of 3 s for four hosts. Code: `nocturne/registry/checks.py` (pure rules) and `nocturne/engines/torch_tp/regplan.py` (`request_checks`, the I/O).
+
+- **Reachable now.** One light host probe per host, over ssh or through the agent's order. A host that does not answer in time is left out, and the plan says so. The requester is this machine.
+- **The memory budget now.** A cpu or xpu host: its free RAM by the rule of `docs/BACKENDS_TORCH.md` section 4. A GPU host: the budget of its entry, as before. A budget is never read from the registry. It moves by gigabytes in minutes.
+- **Power.** A host on battery is planned. The plan says so, and the run record marks the run not valid, as before.
+- **One round trip per pair.** A single small frame, for the pairs of LAN hosts, each pair on its own port of 50070 to 50078. A pair whose round trip moved by more than 50 percent from the registry, or whose record is older than 6 hours or missing, is probed with 2 MiB and written before planning. A pair with a host behind an agent has no round trip check: it is probed again by the age of its record alone, on the steps `lan` and `relay` only, so no router is asked.
+
+`--no-checks` plans from the registry alone. It is for hosts that are off and for a backtest. `--fresh` profiles and probes now, as before this session, and writes what it measured. `--profiles FILE` and `--links FILE` win over both.
+
+### 13.6 What the tracker serves and what an agent posts
+
+The tracker reads and writes the same file (`docs/INTERNET.md` section 3). An agent posts the profile and the device summary of its own host with its worker key (`POST /api/registry/profile`, `/api/registry/device`). Its inventory arrives with the announcement. Links are written from the tracker host only. Anyone may read: `GET /api/registry/profiles`, `/links`, `/host/NAME`, `/history/NAME`, `/state`.
+At an announcement the tracker lists what the host lacks: every shape of the catalog and every mode of the host with no fresh record, and the device summary. The agent runs them and posts each as it ends.
+
+### 13.7 Commands
+
+```bash
+# the shapes of the models in peers.yaml, into the registry (engine Python: it reads the model files)
+~/dev/nocturne-torch/bin/python -m nocturne.engines.torch_tp.autoplan catalog
+# the old caches, once
+.venv/bin/python -m nocturne.registry import-cache
+# a host: inventory, device summary, profiles (300 s of them), links to the hosts that answer
+~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air
+# the same with the whole catalog, however long it takes; a host behind an agent: add --tracker HOST:PORT
+~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air --budget-s 0
+# what the registry holds, and the leave one out check of the estimate per host
+.venv/bin/python -m nocturne.registry state
+.venv/bin/python -m nocturne.registry check
+# a plan from the registry; hosts that are off: add --no-checks; as before session 14: add --fresh
+~/dev/nocturne-torch/bin/python -m nocturne.engines.torch_tp plan --auto --hosts m5,air,gtx --model qwen2.5-7b-bf16 --k 3
+```
+
+The link probe of `enroll` and of the checks listens on the far host's own address of `peers.yaml`, port 50078 (the round trips: 50070 to 50078), for one connection and without authentication. Security is deferred by ADR-009.
+
+### 13.8 Limits
+
+- The registry trusts what a host posts. A host can post a false profile for its own name (ADR-009).
+- A stale record is used. The table says so, and the choice may rest on an old number until the background enroll ends.
+- The thread count of a cpu host is part of its profile and not of the registry key. A host that changes its thread count keeps its old record until it is enrolled again.
+- The round trip check uses the run ports 50070 to 50078. A firewall that drops them makes the round trip fail; the age of the link record then decides alone.
+- A new shape is added to the catalog, so every host profiles it later, not only the hosts of the chosen group.
+- The prefill time of an estimate is weaker than its decode time. It is not gated (`VERIFY.md` section 3).
+- Between hosts, only the M5 loopback was run in part 1. The checks over ssh and through an agent are tested with stand-ins (`experiments/session14_trust/VERIFY.md`).
+
+## 14. The share factor (session 14, B6)
+
+Question: a rank of a TP group holds a share of every layer. Does half a layer cost half the time?
+
+**What is measured.** `python -m nocturne.engines.torch_tp.profile bench --share 1,0.5,0.33` builds one layer per kind with a slice of its heads and of its MLP rows, as `shard.py` cuts them for a rank. The slice is rounded to whole heads and to whole blocks of a quantized type, and never to less than one unit. The decode step runs with a local all-reduce: sync the device, copy the partial to the host, add, copy back. That is the work a rank does around its own share, without a peer and without a link. With `plain` the same slice also runs with no all-reduce at all.
+
+**The factor.** `factor = decode_ms(share) / (weights_share * decode_ms(1))`. A factor of 1.0 means the time follows the share. Above 1.0, a rank costs more than its share of the layer.
+
+**Where it is stored.** The device summary of every host carries the factor per stored type at shares 0.5 and 0.33 (`types[...]["shares"]`, on the reference layers of hidden size 2560). `estimate.share_factor(summary, qtype, share)` reads it.
+
+**What the M5 says** (2026-12-09, torch 2.14.1, mps; the full tables are in `experiments/session14_trust/VERIFY.md`):
+
+| layer | share 1 | share 0.5 | share 0.33 | factor at 0.5 | factor at 0.33 |
+|---|---|---|---|---|---|
+| reference BF16, with the all-reduce work | 3.35 ms | 2.25 ms | 2.02 ms | 1.34 | 1.81 |
+| reference BF16, matrix products only | 2.24 ms | 1.21 ms | 0.83 ms | 1.08 | 1.11 |
+| reference Q4_K | 69.2 ms | 35.9 ms | 23.7 ms | 1.02 | 1.05 |
+| reference Q8_0 | 33.4 ms | 17.3 ms | 12.2 ms | 1.04 | 1.09 |
+| 1.5B bf16, with the all-reduce work | 2.10 ms | 1.62 ms | 1.50 ms | 1.54 | 2.15 |
+| 7B bf16, with the all-reduce work | 5.15 ms | 3.16 ms | 2.58 ms | 1.23 | 1.51 |
+
+**Reading.** Half a quantized layer costs half, within 2 to 5 percent. The matrix products of a bf16 layer also follow the share, within about 10 percent. Half a bf16 layer on MPS costs far more than half once the rank's own all-reduce work is counted: about 1.1 ms per layer of sync and copies that does not shrink with the share. The smaller the layer, the larger the factor.
+
+**What it does not change.** The cost model of section 3 is not changed. It still takes the time of a rank as its share of the layer time plus the fitted `tp_fixed_ms`. The share factor is a measured input for a later change, and one more reason the TP rows of section 7 are predicted too fast.

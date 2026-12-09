@@ -138,6 +138,9 @@ def collect(run_dir: str | Path) -> dict:
         data["network"] = rec["network"]
     if rec.get("prediction"):           # a run the planner planned (session 12)
         data["prediction"], data["prediction_info"] = prediction_rows(rec), rec["prediction"]
+    if (rec.get("profile") or {}).get("sources"):       # where the planner's numbers came from (session 14)
+        from ...registry.freshness import source_lines
+        data["sources"] = source_lines(rec["profile"]["sources"])
     run = timeline.load(d, clocks)
     if not run["ranks"]:                # no timeline files: the record still has the requests and the clock measurements
         ph = timeline.phases(run, requests)
@@ -225,7 +228,9 @@ def prediction_html(data: dict) -> str:
             + (" --allow-extra-hosts was on." if p.get("allow_extra_hosts") else "")
             + (" This run did not run the workload of the prediction, so the rate, the step time of a request and the time to the "
                "first token are not compared; the rows per token are." if any(OTHER_WORKLOAD in q for q, *_ in rows) else "") + "</p>")
-    return "<h2>Predicted against measured</h2>" + note + body
+    src = data.get("sources") or []
+    where = ("<p class=\"note\">Where the planner's numbers came from:</p><ul class=\"note\">" + "".join(f"<li>{esc(x)}</li>" for x in src) + "</ul>") if src else ""
+    return "<h2>Predicted against measured</h2>" + note + where + body
 
 
 def title_of(data: dict) -> str:

@@ -37,7 +37,7 @@ PROMPTS = ROOT / "nocturne" / "bench" / "prompts"
 SHIP_DEFAULT = True
 # the planner's options (autoplan.add_arguments): left out of the record of a run that did not plan, which stays as it was
 PLANNER_ARGS = ("auto", "hosts", "model", "k", "k_max", "requester", "budget", "allow_extra_hosts", "reprofile", "workload_tokens",
-                "profiles", "links", "max_seq_len", "no_modes")
+                "profiles", "links", "max_seq_len", "no_modes", "fresh", "no_checks", "registry")
 
 
 def sh(peer: dict, cmd: str, timeout: float = 120) -> subprocess.CompletedProcess:
@@ -153,7 +153,7 @@ TIMESYNC = "-m nocturne.bench.probes.timesync --json --samples 4"
 S13_ARGS = {"resident": None, "compute_dtype": None, "ram_fraction": None, "os_reserve_gib": None, "allow_battery": False,
             "host_probe": False}
 # session 14, net mode (docs/INTERNET.md): the same rule
-S14_ARGS = {"tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None}
+S14_ARGS = {"tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None, "fresh": False, "no_checks": False, "registry": None}
 OPTIONAL_ARGS = {**S13_ARGS, **S14_ARGS}
 
 
@@ -588,10 +588,11 @@ def _main(argv, guard: dict) -> int:
                 from ...net.netrun import net_peers_file
                 a.peers, behind = net_peers_file(a.peers, [h.strip() for h in a.hosts.split(",") if h.strip()], parse_tracker(a.tracker),
                                                  name=f"peers_plan_{a.run_id}.yaml")
-                if behind and not (a.profiles and a.links):
-                    raise ValueError(f"hosts behind an agent ({', '.join(behind)}) are planned from files: give --profiles and --links "
-                                     f"(python -m nocturne.net.netlinks --out, --profiles-out)")
-            auto = autoplan.from_args(a, a.workload, log)
+                if behind and a.fresh and not (a.profiles and a.links):     # the registry serves them; --fresh measures over ssh
+                    raise ValueError(f"--fresh measures over ssh, and {', '.join(behind)} are behind an agent: leave --fresh out "
+                                     f"(the registry, docs/PLANNER.md section 13), or give --profiles and --links")
+            net = {"tracker": parse_tracker(a.tracker), "steps": net_steps} if a.tracker else {}     # a LAN run calls the planner as before
+            auto = autoplan.from_args(a, a.workload, log, **net)
             files = autoplan.write(auto, run_dir)
         except Exception as e:      # noqa: BLE001 - a host that is off, a model that cannot be read: say it, start nothing
             auto, err = None, f"{type(e).__name__}: {e}"
@@ -861,6 +862,14 @@ def _main(argv, guard: dict) -> int:
         except Exception as e:      # noqa: BLE001 - a broken chart must not lose the run
             rec["timeline"] = {"error": f"{type(e).__name__}: {e}"}
             log(traceback.format_exc())
+        try:                        # the registry keeps what the run measured per host (docs/PLANNER.md section 13.2)
+            from . import regplan
+            wrote = regplan.write_observation(rec, a.registry)
+            if wrote:
+                rec["observation"] = wrote
+                log("[run] observation to the registry: " + ", ".join(f"{h} {v:.2f} ms per layer" for h, v in wrote["hosts"].items()))
+        except Exception as e:      # noqa: BLE001 - the registry never fails a run
+            log(f"[run] the observation was not written: {type(e).__name__}: {e}")
     logits = dict(np.load(run_dir / "first_logits.npz"))
     if a.save_reference:
         (run_dir / "reference.json").write_text(json.dumps({"run_id": a.run_id, "model": op.placement.model,

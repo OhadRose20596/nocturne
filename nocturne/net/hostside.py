@@ -41,6 +41,20 @@ def inventory() -> dict:
             out["backend"], out["device"] = "cpu", "cpu"
     except ImportError:
         out["torch"] = None
+    if out.get("device"):
+        from ..engines.torch_tp import devices
+        out["hardware"] = devices.hardware_id(out["device"])       # what a profile is tied to (nocturne/registry/freshness.py)
+    try:
+        from ..engines.torch_tp import hostprobe
+        out["power"] = hostprobe.power_and_frequency([]).get("power")
+    except Exception:      # noqa: BLE001 - the power state is a note, not a condition
+        pass
+    try:
+        from .. import registry
+        from . import code_hashes
+        out["code"] = dict(code_hashes(), compute=registry.compute_hash())
+    except OSError:
+        pass
     return out
 
 

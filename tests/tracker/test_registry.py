@@ -82,3 +82,268 @@ def test_two_writers_at_once(tmp_path):
     r = Registry(path)
     assert r.count() == 180 and all(len(r.history(n)) == 60 for n in ("a", "b", "c"))
     assert r.get_links(["a", "x"])["a -> x"]["i"] == 59
+
+
+# ---- session 14 part 1: the catalog, what a host owes, observations, the import of the old caches --------------------------
+import json
+
+from nocturne.registry import catalog, enroll
+from nocturne.registry.__main__ import state_rows, state_text
+
+NOW = time.time()
+COMP = "c" * 64
+
+
+def a_shape(hidden=1536, inter=8960, heads=12, kv=2, q=None):
+    return {"arch": "qwen2", "hidden": hidden, "intermediate": inter, "n_heads": heads, "n_kv_heads": kv, "head_dim": hidden // heads,
+            "vocab": 1000, "dtype": "bfloat16", "head_qtype": None, "embed_qtype": None,
+            "kinds": [{"layers": [0, 1], "qtypes": ({r: q for r in ("q", "k", "v", "o", "gate", "up", "down")} if q else None)}]}
+
+
+def a_profile(**more):
+    return dict({"kinds": [{"layers": [0, 1], "qtypes": None, "decode_ms": 1.0, "prefill_ms": 0.01}], "head_ms": 1.0, "embed_ms": 0.1,
+                 "step_ms": 0.3, "contention": 1.0, "time": NOW - 60, "compute_sha256": COMP, "torch": "2.14.1", "device": "mps"}, **more)
+
+
+def test_a_shape_is_written_once_and_again_only_when_it_changes(reg):
+    first = reg.put_shape("A", a_shape(), models=["m1"])
+    assert reg.put_shape("A", a_shape(), models=["m1"]) == first and reg.count() == 1
+    assert reg.put_shape("A", a_shape(), models=["m2"]) != first and reg.shapes(raw=True)["A"]["models"] == ["m1", "m2"]
+    assert reg.shapes() == {"A": a_shape()} and reg.hosts() == {} and reg.names() == []       # the catalog is not a host
+
+
+def test_what_a_host_owes_follows_the_catalog_and_the_stale_rules(reg):
+    reg.put_shape("A", a_shape())
+    reg.put_shape("B", a_shape(3584, 18944, 28, 4))
+    reg.put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.14.1"})
+    w = reg.wanted("m5", COMP)
+    assert [(i["shape_key"], i["mode"]) for i in w["items"]] == [("A", "default"), ("B", "default")] and w["summary"] and w["device"] == "mps"
+    reg.put_profile("m5", "A", "default", a_profile())
+    reg.put_device_summary("m5", {"types": {}, "time": NOW - 60, "compute_sha256": COMP, "torch": "2.14.1", "device": "mps"})
+    w = reg.wanted("m5", COMP)
+    assert [i["shape_key"] for i in w["items"]] == ["B"] and not w["summary"]
+    assert [i["shape_key"] for i in reg.wanted("m5", "d" * 64)["items"]] == ["A", "B"] and reg.wanted("m5", "d" * 64)["summary"]   # the compute code changed
+    reg.put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.15.0"})
+    assert [i["shape_key"] for i in reg.wanted("m5", COMP)["items"]] == ["A", "B"]                                                 # torch changed
+    assert [i["shape_key"] for i in reg.wanted("m5", COMP, only={"B"})["items"]] == ["B"]
+
+
+def test_a_cpu_host_owes_every_mode_and_a_small_host_skips_what_does_not_fit(reg):
+    reg.put_shape("A", a_shape(q="Q4_K"))
+    reg.put_shape("BIG", a_shape(5120, 27648, 40, 8))
+    reg.put_host({"host": "surface", "device": "cpu", "backend": "cpu", "ram_gb": 3})
+    w = reg.wanted("surface", COMP)
+    assert [(i["shape_key"], i["mode"]) for i in w["items"]] == [("A", "default"), ("A", "float32+chunked"), ("A", "bfloat16+dense"), ("A", "float32+dense")]
+    assert {s["shape_key"] for s in w["skipped"]} == {"BIG"} and all("budget" in s["why"] for s in w["skipped"])
+
+
+def test_host_state_and_its_text_say_fresh_stale_and_missing(reg):
+    reg.put_shape("A", a_shape())
+    reg.put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.14.1", "hardware": "Apple M5", "power": "ac"})
+    rows = state_rows(reg, now=NOW, compute_sha256=COMP)
+    assert rows[0]["state"] == "missing" and rows[0]["owed"] == 1 and rows[0]["owed_summary"]
+    reg.put_profile("m5", "A", "default", a_profile())
+    reg.put_link("m5", "air", {"rtt_ms": 4.0, "mb_per_s": 30.0, "time": NOW - 7 * 3600}, path="lan")
+    row = state_rows(reg, now=NOW, compute_sha256=COMP)[0]
+    assert row["state"] == "fresh" and row["profiles"][0]["state"] == "fresh" and row["links"][0]["state"] == "stale"
+    text = "\n".join(state_text([row]))
+    assert "m5: fresh; mps (Apple M5), torch 2.14.1, power ac" in text and "device summary: missing" in text and "link to air on lan: stale, 7 hours old" in text
+    reg.put_profile("m5", "A", "default", a_profile(compute_sha256="old"))
+    assert state_rows(reg, now=NOW, compute_sha256=COMP)[0]["state"] == "stale"
+    assert state_rows(reg, ["nobody"], NOW, COMP) == [{"host": "nobody", "state": "missing", "profiles": [], "links": [], "owed": 0}]
+
+
+def test_a_host_with_records_and_no_inventory_is_listed_as_not_enrolled(reg):
+    reg.put_profile("gtx", "A", "default", a_profile())
+    assert reg.names() == ["gtx"] and reg.host_state("gtx")["inventory"] == {}
+    assert "gtx: fresh; no inventory (not enrolled)" in state_text(state_rows(reg, now=NOW, compute_sha256=COMP))[0]
+
+
+def test_observations_are_kept_per_run_and_are_not_profiles(reg):
+    reg.put_observation("m5", "A", "run1", {"ms_per_layer": 5.0})
+    reg.put_observation("m5", "A", "run2", {"ms_per_layer": 6.0})
+    reg.put_observation("m5", "B", "run3", {"ms_per_layer": 9.0})
+    assert sorted(o["ms_per_layer"] for o in reg.observations("m5", "A")) == [5.0, 6.0] and len(reg.observations("m5")) == 3
+    assert reg.host_profiles("m5") == {} and reg.get_profiles(["m5"], "A") == {}
+
+
+def old_cache(tmp_path, fresh: bool):
+    """A profile cache and a phase folder as sessions 12 and 13 left them."""
+    shape = a_shape()
+    key = catalog.shape_key(shape)
+    prof = a_profile(shape_key=key, time=NOW - 3600)
+    if not fresh:
+        prof.pop("compute_sha256")
+    cache = tmp_path / "profile" / "m5"
+    cache.mkdir(parents=True)
+    (cache / f"{key}.json").write_text(json.dumps(prof))
+    (cache / "broken.json").write_text("{")
+    phase = tmp_path / "repo" / "experiments" / "session12_planner" / "phase_a"
+    phase.mkdir(parents=True)
+    (phase / "profile_x_r1.json").write_text(json.dumps({"shape": shape, "model": "qwen-x", "hosts": {
+        "air": dict(prof, time=NOW - 7200), "gtx": {"kinds": [], "time": NOW}}}))
+    (phase / "links_median.json").write_text(json.dumps({"links": {"m5 -> air": {"rtt_ms": 4.0, "mb_per_s": 30.0}}}))
+    return str(tmp_path / "profile"), tmp_path / "repo", key
+
+
+def test_the_import_keeps_what_passes_the_rules_and_says_why_for_the_rest(reg, tmp_path, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    cache, root, key = old_cache(tmp_path, fresh=True)
+    log = []
+    res = enroll.import_cache(reg, cache, root, log=log.append, now=NOW)
+    assert [(r["host"], r["shape_key"], r["mode"]) for r in res["kept"]] == [("air", key, "default"), ("m5", key, "default")]
+    assert res["stale"] == [] and [s["why"] for s in res["skipped"]] == ["not a complete profile"] and res["links"] == 1
+    assert reg.shapes(raw=True)[key]["models"] == ["qwen-x"]
+    assert reg.host_profiles("m5")[(key, "default")]["_source"].startswith("import:~/.nocturne/profile/m5/")
+    assert reg.host_profiles("air")[(key, "default")]["_source"] == "import:experiments/session12_planner/phase_a/profile_x_r1.json"
+    again = enroll.import_cache(reg, cache, root, log=log.append, now=NOW)       # once: a second import adds nothing
+    assert not again["kept"] and {s["why"] for s in again["skipped"]} == {"not a complete profile", "already in the registry"} and again["links"] == 0
+
+
+def test_a_stale_import_is_a_row_no_read_returns_unless_asked_to_keep_it(reg, tmp_path, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    cache, root, key = old_cache(tmp_path, fresh=False)
+    log = []
+    res = enroll.import_cache(reg, cache, root, log=log.append, now=NOW)
+    assert not res["kept"] and len(res["stale"]) == 2 and "not kept" in log[0] and "no compute code hash" in log[0]
+    row = [h for h in reg.history("m5") if h["kind"] == "profile"][0]
+    assert reg.host_profiles("m5") == {} and row["valid"] is False and "compute code" in row["note"]
+    other = Registry(str(tmp_path / "keep.sqlite"))
+    res = enroll.import_cache(other, cache, root, keep_stale=True, log=log.append, now=NOW)
+    assert len(res["stale"]) == 2 and (key, "default") in other.host_profiles("m5")
+    assert state_rows(other, ["m5"], NOW, COMP)[0]["profiles"][0]["state"] == "stale"
+
+
+# ---- enroll with stand-in hosts ---------------------------------------------------------------------------------------------
+LAN = {"peers": {"m5": {"host": "x", "ssh": None, "bind": "127.0.0.1"}, "air": {"host": "a", "ssh": "air", "bind": "10.0.0.3"},
+                 "gtx": {"host": "g", "ssh": "gtx", "bind": "10.0.0.2"}, "m5b": {"host": "x", "ssh": None, "bind": "127.0.0.1"}}}
+
+
+def a_host(log):
+    """What a host answers to the three commands of the fixed test."""
+    def run(peer, module, args, mark, timeout):
+        log.append((peer["name"], module.rsplit(".", 1)[1], args[0]))
+        if args[0] == "inventory":
+            return {"device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.14.1", "hardware": "Apple M5", "power": "ac"}
+        if args[0] == "summary":
+            return {"types": {"BF16": {"ns_per_weight": 0.02, "layer_ms": 0.0}}, "time": time.time(), "compute_sha256": COMP, "torch": "2.14.1", "device": "mps"}
+        if '"hidden": 3584' in args[2] and "fail" in peer:
+            raise RuntimeError("out of memory")
+        return a_profile(time=time.time())
+    return run
+
+
+def test_enroll_of_a_lan_host_writes_inventory_summary_and_every_owed_profile_cheapest_first(reg, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    reg.put_shape("BIG", a_shape(3584, 18944, 28, 4))
+    reg.put_shape("SMALL", a_shape())
+    calls, said = [], []
+    res = enroll.enroll_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls))
+    assert [c[2] for c in calls] == ["inventory", "summary", "bench", "bench"] and all(c[0] == "air" for c in calls)
+    assert [p["shape_key"] for p in res["profiles"]] == ["SMALL", "BIG"] and all(p["ok"] for p in res["profiles"]) and res["left"] == []
+    assert reg.hosts()["air"]["hardware"] == "Apple M5" and reg.hosts()["air"]["_source"] == "enroll" and reg.device_summary("air")["_source"] == "enroll"
+    assert set(reg.host_profiles("air")) == {("SMALL", "default"), ("BIG", "default")} and res["summary_s"] is not None
+    assert state_rows(reg, ["air"], compute_sha256=COMP)[0]["state"] == "fresh"
+    again = enroll.enroll_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls))        # nothing owed: the inventory alone
+    assert again["profiles"] == [] and again["summary_s"] is None and [c[2] for c in calls[4:]] == ["inventory"]
+
+
+def test_the_order_goes_by_the_summary_rates_where_the_host_has_them_and_by_memory_where_not():
+    """A small quantized shape is slower than a large plain one on a device whose K quant rate is 30 times the plain rate."""
+    items = [{"shape_key": "PLAIN_BIG", "mode": "default", "shape": a_shape(3584, 18944, 28, 4)},
+             {"shape_key": "QUANT_SMALL", "mode": "default", "shape": a_shape(q="Q4_K")}]
+    by_memory = [i["shape_key"] for i in enroll.cheapest_first(items)]
+    assert by_memory == ["QUANT_SMALL", "PLAIN_BIG"]
+    summary = {"types": {"BF16": {"ns_per_weight": 0.02, "layer_ms": 0.1}, "Q4_K": {"ns_per_weight": 0.6, "layer_ms": 0.3}}}
+    assert [i["shape_key"] for i in enroll.cheapest_first(items, summary)] == ["PLAIN_BIG", "QUANT_SMALL"]
+    lacks = {"types": {"BF16": {"ns_per_weight": 0.02, "layer_ms": 0.1}}}                    # no rate for Q4_K: the memory order for all
+    assert [i["shape_key"] for i in enroll.cheapest_first(items, lacks)] == by_memory
+    assert enroll.cheapest_first([]) == [] and enroll.cheapest_first([], summary) == []
+
+
+def test_enroll_stops_starting_benchmarks_after_its_budget_and_says_what_is_left(reg, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    for k, s in (("A", a_shape()), ("B", a_shape(3584, 18944, 28, 4)), ("C", a_shape(5120, 27648, 40, 8))):
+        reg.put_shape(k, s)
+    ticks = iter(range(0, 100000, 70))              # every look at the clock is 70 s later
+    calls, said = [], []
+    res = enroll.enroll_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls), budget_s=300.0, clock=lambda: next(ticks))
+    assert [p["shape_key"] for p in res["profiles"]] == ["A"] and res["left"] == [{"shape_key": "B", "mode": "default"}, {"shape_key": "C", "mode": "default"}]
+    assert "2 benchmarks left after 300 s" in said[-1] and [i["shape_key"] for i in reg.wanted("air", COMP)["items"]] == ["B", "C"]
+
+
+def test_a_benchmark_that_fails_is_reported_and_the_rest_runs(reg, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    reg.put_shape("BIG", a_shape(3584, 18944, 28, 4))
+    reg.put_shape("SMALL", a_shape())
+    res = enroll.enroll_shell(reg, "air", dict(LAN["peers"]["air"], fail=True), lambda *a: None, run=a_host([]))
+    assert [(p["shape_key"], p["ok"]) for p in res["profiles"]] == [("SMALL", True), ("BIG", False)] and "out of memory" in res["profiles"][1]["why"]
+    assert set(reg.host_profiles("air")) == {("SMALL", "default")}
+
+
+class FakeTracker:
+    """The tracker's side of the order fixed_test: the agent's results arrive in the same registry."""
+
+    def __init__(self, reg):
+        self.reg, self.orders = reg, []
+
+    def run(self, host, op, args, timeout_s=None):
+        self.orders.append((host, op, [i["shape_key"] for i in args["items"]], args["summary"]))
+        for i in args["items"]:
+            self.reg.put_profile(host, i["shape_key"], i["mode"], a_profile(time=time.time(), device="cuda:0"), source="agent")
+        if args["summary"]:
+            self.reg.put_device_summary(host, {"types": {}, "time": time.time(), "compute_sha256": COMP}, source="agent")
+        return {"items": [{"shape_key": i["shape_key"], "mode": i["mode"], "ok": True, "s": 1.0} for i in args["items"]],
+                "summary": {"ok": True, "s": 2.0} if args["summary"] else None}
+
+
+def test_enroll_of_an_agent_host_is_the_same_test_through_its_agent(reg, monkeypatch):
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    for i in range(6):
+        reg.put_shape(f"S{i}", a_shape(1024 + 256 * i, 4096 + 1024 * i, 8, 2))
+    reg.put_host({"host": "pc", "device": "cuda:0", "backend": "cuda", "gpu_gb": 12, "torch": "2.14.1"})
+    tr = FakeTracker(reg)
+    res = enroll.enroll_agent(tr, reg, "pc", lambda *a: None)
+    assert [(o[1], o[2], o[3]) for o in tr.orders] == [("fixed_test", ["S0", "S1", "S2", "S3"], True), ("fixed_test", ["S4", "S5"], False)]
+    assert res["how"] == "agent" and len(res["profiles"]) == 6 and res["summary_s"] == 2.0 and res["left"] == []
+    assert reg.wanted("pc", COMP) == {"items": [], "skipped": [], "device": "cuda:0", "summary": False}
+    assert enroll.enroll_agent(tr, reg, "pc", lambda *a: None)["profiles"] == [] and len(tr.orders) == 2      # nothing owed: no order
+
+
+def a_pair(calls, fail=()):
+    def pair(a, b, peers, port, mib, log):
+        calls.append((a, b, port, mib))
+        if b in fail:
+            raise RuntimeError("connection refused")
+        return {"rtt_median_ns": 4e6, "rtt_min_ns": 3e6, "out": {"mb_per_s": 30.0}, "back": {"mb_per_s": 20.0}}
+    return pair
+
+
+def test_the_links_of_a_new_host_go_to_every_registered_host_that_answers_on_a_run_port(reg):
+    for h in ("m5", "air", "gtx", "m5b"):
+        reg.put_host({"host": h})
+    calls = []
+    res = enroll.enroll_links(reg, "m5", LAN, lambda *a: None, answers=lambda p: p["name"] != "gtx", pair=a_pair(calls))
+    assert calls == [("m5", "air", 50078, 2)] and res["links"] == ["air"] and res["failed"] == {"gtx": "no answer in 3 s"} and res["port"] == 50078
+    got = reg.get_links(["m5", "air"], by_path=True)
+    assert got["m5 -> air"]["lan"]["mb_per_s"] == 30.0 and got["air -> m5"]["lan"]["mb_per_s"] == 20.0
+    assert got["m5 -> air"]["lan"]["port"] == 50078 and got["m5 -> air"]["lan"]["mib"] == 2 and got["m5 -> air"]["lan"]["_source"] == "enroll"
+    assert 50070 <= enroll.LINK_PORT <= 50078 and enroll.AGENT_PATHS == "lan,relay"         # a run port; no router is asked by default
+
+
+def test_a_pair_with_an_agent_host_needs_the_tracker_and_one_failed_pair_does_not_end_the_rest(reg):
+    for h in ("m5", "air", "gtx", "pc"):
+        reg.put_host({"host": h})
+    calls = []
+    res = enroll.enroll_links(reg, "m5", LAN, lambda *a: None, answers=lambda p: True, pair=a_pair(calls, fail={"air"}))
+    assert [c[1] for c in calls] == ["air", "gtx"] and res["links"] == ["gtx"]
+    assert "connection refused" in res["failed"]["air"] and res["failed"]["pc"] == "an agent host: give --tracker HOST:PORT"
+
+
+def test_the_refresher_probes_every_online_lan_pair_once(reg):
+    for h in ("m5", "air", "gtx", "m5b", "pc"):
+        reg.put_host({"host": h})
+    calls = []
+    res = enroll.refresh_links(reg, LAN, lambda *a: None, answers=lambda p: p["name"] != "gtx", pair=a_pair(calls))
+    assert [(c[0], c[1]) for c in calls] == [("air", "m5"), ("air", "m5b")] and res["online"] == ["air", "m5", "m5b"] and not res["failed"]
+    assert reg.get_links(["m5", "air"], by_path=True)["air -> m5"]["lan"]["_source"] == "refresh"

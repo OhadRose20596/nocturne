@@ -9,7 +9,8 @@ main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 48px; } h1 { font-s
 .sub { color: var(--mute); font-size: 13px; } section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-top: 14px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; } th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--mute); font-weight: 600; font-size: 12px; } td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.pill { display:inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; } .on { color: var(--ok); } .gone { color: var(--off); }
+.pill { display:inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; } .on, .good { color: var(--ok); } .gone { color: var(--off); }
+.warn { color: #b26a00; } .bad { color: #c0392b; }
 .bar { height: 8px; background: var(--line); border-radius: 6px; overflow: hidden; } .bar i { display:block; height:100%; background: var(--bar); }
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; overflow:auto; font-size: 12px; max-height: 260px; }
 code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font-size: 13px; word-break: break-all; }
@@ -19,6 +20,8 @@ code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 <div class="sub">Read only. This page has no sign in: security is deferred by ADR-009. A run can be started only on the coordinator's own machine.</div>
 <section><h2>Workers</h2><div class="scroll"><table id="hosts"><thead><tr><th>Host</th><th>State</th><th>Last seen</th><th>Seen from</th><th>Reach</th><th>Machine</th><th>Agent</th></tr></thead><tbody></tbody></table></div>
 <p class="sub" id="hostnote"></p></section>
+<section><h2>Registry</h2><div class="scroll"><table id="reg"><thead><tr><th>Host</th><th>Records</th><th>Why</th><th class="num">Profiles</th><th class="num">Owed</th><th>Device summary</th><th>Links</th></tr></thead><tbody></tbody></table></div>
+<p class="sub" id="regnote">The profiles and links a plan reads. A record is stale when the compute code, torch or the device changed, or after 30 days; a link after 6 hours.</p></section>
 <section><h2>Live run</h2><div id="live" class="sub">No run in flight.</div></section>
 <section><h2>Runs</h2><div class="scroll"><table id="runs"><thead><tr><th>Run</th><th>When</th><th>Model</th><th>Outcome</th><th class="num">ms per decode step</th><th>Pages</th></tr></thead><tbody></tbody></table></div>
 <p class="sub" id="runnote"></p></section>
@@ -46,11 +49,19 @@ async function tick() {
       return `<div><b>${esc(a.run_id)}</b> <span class="sub">${esc(a.session)}, running for ${dur(a.elapsed_s)}</span>${ship}<div class="sub" style="margin-top:6px">${a.prompts_done} of ${a.prompts_total} prompts done, ${a.tokens_done} tokens</div><div class="bar"><i style="width:${pct}%"></i></div><pre>${esc((a.log || []).join("\n"))}</pre></div>`; }).join("") : esc(d.note || "No run in flight.");
   } catch (e) { $("#live").textContent = String(e); }
 }
+const old = s => s == null ? "age unknown" : s < 90 ? Math.round(s) + " s old" : s < 5400 ? Math.round(s / 60) + " minutes old" : s < 172800 ? Math.round(s / 3600) + " hours old" : Math.round(s / 86400) + " days old";
+async function registry() {
+  try { const d = await get("/api/registry/state");
+    $("#reg tbody").innerHTML = d.hosts.map(r => { const ds = r.device_summary;
+      const links = (r.links || []).map(k => `${esc(k.key.replace("|", " on "))}: ${esc(k.state)}, ${old(k.age_s)}${k.rtt_ms != null ? ", " + Number(k.rtt_ms).toFixed(1) + " ms" : ""}`).join("<br>");
+      return `<tr><td><b>${esc(r.host)}</b></td><td><span class="pill ${esc(r.badge.cls)}">${esc(r.badge.text)}</span></td><td>${esc(r.badge.why)}</td><td class="num">${(r.profiles || []).length}</td><td class="num">${r.owed || 0}</td><td>${ds ? esc(ds.state) + ", " + old(ds.age_s) : "missing"}</td><td>${links || "none"}</td></tr>`; }).join("") || `<tr><td colspan="7" class="sub">No host has a record yet.</td></tr>`;
+  } catch (e) { $("#regnote").textContent = String(e); }
+}
 async function runs() {
   try { const d = await get("/api/view/runs");
     $("#runs tbody").innerHTML = d.runs.map(r => { const pages = (r.pages || []).map(f => `<a href="/view/files/${encodeURIComponent(r.session)}/${encodeURIComponent(r.run_id)}/${encodeURIComponent(f)}">${esc(f.replace(".html", "").replace("_", " "))}</a>`).join(" ");
       return `<tr><td><b>${esc(r.run_id)}</b><div class="sub">${esc(r.session)}</div></td><td>${ago(r.ts)}</td><td>${esc(r.model)}<div class="sub">${esc(r.mode || "")} on ${esc((r.hosts || []).join(", "))}</div></td><td>${esc(r.outcome)}</td><td class="num">${r.ms_per_step != null ? Number(r.ms_per_step).toFixed(1) : ""}</td><td>${pages}</td></tr>`; }).join("") || `<tr><td colspan="6" class="sub">${esc(d.note || "No runs.")}</td></tr>`;
   } catch (e) { $("#runnote").textContent = String(e); }
 }
-tick(); runs(); setInterval(tick, 3000); setInterval(runs, 30000);
+tick(); runs(); registry(); setInterval(tick, 3000); setInterval(runs, 30000); setInterval(registry, 30000);
 </script></body></html>

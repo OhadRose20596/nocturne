@@ -80,7 +80,7 @@ def apply(report: str, peer: str, dry_run: bool = True, force: bool = False) -> 
     path = (join_module().INBOX / Path(report).name)
     if Path(report).name != report or not path.is_file():
         raise JoinError("no such report in the inbox")
-    argv = [sys.executable, str(JOIN_SCRIPT), "apply", str(path), "--peer", peer, "--no-hash"]
+    argv = [sys.executable, str(JOIN_SCRIPT), "apply", str(path), "--peer", peer, "--no-hash", "--no-enroll"]      # the page enrolls, with progress
     argv += ["--dry-run"] if dry_run else []
     argv += ["--force"] if force else []
     try:

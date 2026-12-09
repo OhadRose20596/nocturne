@@ -5,6 +5,21 @@ The link profile is the file of nocturne.net.netlinks: every link carries the `p
 MB = 1e6
 
 
+LADDER = ("lan", "mapped", "reverse", "relay")
+
+
+def pick_links(by_path: dict, steps=("lan",)) -> dict:
+    """{"a -> b": {path: link}} -> {"a -> b": link with its "path"}: for each direction the link of the path a run with
+    these steps on takes. That is the LAN link for two hosts on one LAN, else the first direct path in ladder order
+    that was measured (mapped, then reverse), else the relay link. A step that is off for the run is not looked at."""
+    out = {}
+    for key, paths in (by_path or {}).items():
+        p = next((s for s in LADDER if s in steps and s in paths), None)
+        if p is not None:
+            out[key] = dict(paths[p], path=p)
+    return out
+
+
 def with_path(links: dict) -> dict:
     """The links that say which path they were measured on. Empty for a LAN link profile: nothing is added to the plan."""
     return {k: v for k, v in (links or {}).items() if isinstance(v, dict) and v.get("path")}

@@ -104,7 +104,9 @@ def read(plan_id: str) -> dict:
         placement = {"file": str(d / "placement_auto.yaml"), "yaml": text, "sha256": hashlib.sha256(text.encode()).hexdigest(),
                      "name": f"auto_{stem}_{c['form']}_{c['n_hosts']}m_k{c['k']}", "model": model_name(v["model"]),
                      "mode": MODE.get(c["form"], c["form"]), "hosts": c["hosts"]}
+    from .regview import plan_badge
     return {"plan": plan_id, "dir": str(d), "request": v, "summary": j["summary"], "profile": j["profile"], "rows": rows, "chosen": i,
+            "badge": plan_badge(j["summary"]), "source_lines": j["summary"].get("source_lines") or [],
             "placement": placement, "links": str(d / "links.json")}
 
 

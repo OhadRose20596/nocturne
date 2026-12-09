@@ -30,7 +30,10 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
 nocturne/     Python package (O5): requester/ (stub)
   tracker/               the tracker (docs/INTERNET.md): HTTP API, order channel, relay, read only page, join script. No torch. python -m nocturne.tracker --bind ADDR
   worker_agent/          the agent of a volunteer host: outbound only, runs a fixed list of orders with the engine Python. python -m nocturne.worker_agent --tracker HOST:PORT
-  registry/              append-only SQLite store of hosts, profiles and links per path type (store.py)
+  registry/              append-only SQLite store of hosts, profiles, device summaries and links per (pair, path) (store.py; docs/PLANNER.md section 13)
+                         freshness (pure: when a record is stale), estimate (pure: a profile for a shape not measured, the gate per family), checks (pure: what still
+                         runs at request time), catalog (the shapes every host profiles), enroll (the fixed test: over ssh for a LAN host, by the agent's order for an agent host)
+                         python -m nocturne.registry state | import-cache | enroll HOST | check; the catalog is written by python -m nocturne.engines.torch_tp.autoplan catalog
   net/                   runs over the internet: ladder, handshake (pure), connector, relay, orders (pure), portmap (UPnP, NAT-PMP), client,
                          netrun (the operator of hybrid_run --tracker), netlinks (link profile per path type), pathrec and shipview (pure), linkprobe, hostside
   placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md
@@ -38,9 +41,11 @@ nocturne/     Python package (O5): requester/ (stub)
                          paths.py (pure): the path and rate per pair of a plan, the weights to ship per host (docs/INTERNET.md section 9)
   bench/                 experiment matrix runner (cells x decode x network). README.md there; run with .venv (uv, Python 3.12)
   dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
+                         regview (pure: the registry badges of the Workers and New run pages)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
                          timeline (phases, device states), probe, runconfig, card (run card), report (across runs), palette
-                         Planner (docs/PLANNER.md): profile (compute benchmark, cached), linkprofile, autoplan (plan --auto, hybrid_run --auto)
+                         Planner (docs/PLANNER.md): profile (compute benchmark, cached; --share), linkprofile, autoplan (plan --auto, hybrid_run --auto),
+                         regplan (profiles and links of a plan from the registry by default, the checks at request time, run observations back)
                          Hosts with no discrete GPU (docs/BACKENDS_TORCH.md): devices (sync, memory, dtype and residency per device kind), hostprobe (RAM, power, frequency)
 experiments/  RESULTS.md (append-only), R0_PROTOCOL.md, r0/, r3/, inventory/. Raw run folders are evidence; never edit them
 docs/         CURRENT_CONTEXT, GOAL_AND_OBJECTIVES (v4), FLOW, PLATFORM, BACKGROUND_AND_DESIGN, ARCHITECTURE,

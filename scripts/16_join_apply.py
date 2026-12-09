@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Coordinator side of scripts/15_join: print the invite commands, receive reports, apply one to ssh config and peers.yaml.
-Usage: python3 scripts/16_join_apply.py invite | listen [--once] | apply <report.txt> --peer <name> [--dry-run] [--force]   (docs/JOIN.md)
+Usage: python3 scripts/16_join_apply.py invite | listen [--once] | apply <report.txt> --peer <name> [--dry-run] [--force] [--no-enroll]   (docs/JOIN.md)
 """
 import argparse
 import datetime
@@ -503,6 +503,36 @@ def cmd_apply(args):
         print("\n".join(gguf_commands(ssh_target, miss_gg, mine_gg, hashes)))
     fails = [c for c in checks if c[1] == "FAIL"]
     print("\npeer '%s' applied. %d failed check(s) in its report." % (args.peer, len(fails)))
+    if not args.no_enroll:
+        sys.exit(enroll(args.peer, main_peers))
+
+
+def engine_python(peers_text):
+    """The `python` of the operator's own entry in peers.yaml (the peer with ssh: null), or None."""
+    name, own, py = None, {}, {}
+    for line in peers_text.splitlines():
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if m:
+            name = m.group(1)
+            continue
+        m = re.match(r"^    (ssh|python):\s*(.*?)\s*(#.*)?$", line)
+        if m and name:
+            (own if m.group(1) == "ssh" else py)[name] = m.group(2).strip("'\"")
+    for n, v in own.items():
+        if v in ("null", "~", "") and py.get(n):
+            return str(pathlib.Path(py[n]).expanduser())
+    return None
+
+
+def enroll(peer, peers_file, run=subprocess.call):
+    """The fixed test of the new host into the registry (docs/PLANNER.md section 13): python -m nocturne.registry enroll."""
+    py = engine_python(peers_file.read_text())
+    if not py or not pathlib.Path(py).exists():
+        print("\nnot enrolled: the operator entry of %s names no engine python. Enroll by hand:"
+              "\n  <engine python> -m nocturne.registry enroll %s" % (peers_file, peer))
+        return 0
+    print("\nenroll: the fixed test of '%s' (inventory, device summary, compute profiles, links). About 5 minutes; --no-enroll skips it." % peer, flush=True)
+    return run([py, "-m", "nocturne.registry", "enroll", peer, "--peers", str(peers_file)], cwd=str(REPO))
 
 
 def main():
@@ -512,7 +542,8 @@ def main():
     p = sub.add_parser("listen"); p.add_argument("--once", action="store_true"); p.set_defaults(fn=cmd_listen)
     p = sub.add_parser("apply"); p.add_argument("report"); p.add_argument("--peer", required=True)
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--force", action="store_true")
-    p.add_argument("--no-hash", action="store_true", help="do not compute sha256 of missing GGUF files"); p.set_defaults(fn=cmd_apply)
+    p.add_argument("--no-hash", action="store_true", help="do not compute sha256 of missing GGUF files")
+    p.add_argument("--no-enroll", action="store_true", help="do not run the fixed test of the host after it is applied"); p.set_defaults(fn=cmd_apply)
     args = ap.parse_args()
     args.fn(args)
 

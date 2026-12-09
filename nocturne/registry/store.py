@@ -1,16 +1,19 @@
-"""The registry store (experiments/session14_trust/01_BUILD.md A2, built in part 0; docs/INTERNET.md section 3).
+"""The registry store (docs/PLANNER.md section 13, docs/INTERNET.md section 3).
 One SQLite file. Every write appends a row with its time and source; nothing is updated or deleted. A read returns the
 newest valid row of a key. One write is one transaction; two processes may write at once (WAL, 10 s busy wait).
-Pure Python and sqlite3. The stale rules of part 1 (freshness.py) are not here yet: stale_reasons knows only the age."""
+Pure Python and sqlite3. The stale rules are in freshness.py."""
 import json
 import os
 import sqlite3
 import time
 
+from . import freshness
+
 SCHEMA = 1
 MAX_AGE_S = 30 * 86400
 PATHS = ("lan", "mapped", "reverse", "punch", "relay")
-KINDS = ("host", "profile", "device", "link")
+KINDS = ("host", "profile", "device", "link", "shape", "observation")
+CATALOG = "catalog"                 # the host name the shapes of the fixed test are stored under
 DEFAULT_PATH = "~/.nocturne/registry.sqlite"
 
 
@@ -69,6 +72,18 @@ class Registry:
             raise ValueError(f"registry: unknown path type {path!r}")
         return self._put("link", a, f"{b}|{path}", link, source, **kw)
 
+    def put_shape(self, shape_key: str, shape: dict, models=(), source: str = "catalog", **kw) -> int:
+        """A shape of the fixed test: every host is asked for its profile. Written again only when it changed."""
+        body = {"shape": shape, "models": sorted(set(models) | set((self.shapes(raw=True).get(shape_key) or {}).get("models") or []))}
+        old = self.shapes(raw=True).get(shape_key)
+        if old is not None and {k: old[k] for k in ("shape", "models")} == body:
+            return old["_id"]
+        return self._put("shape", CATALOG, shape_key, body, source, **kw)
+
+    def put_observation(self, host: str, shape_key: str, run_id: str, body: dict, source: str = "run", **kw) -> int:
+        """What a run with --timeline measured on a host. The planner does not read it (docs/PLANNER.md 13.2)."""
+        return self._put("observation", host, f"{shape_key}|{run_id}", body, source, **kw)
+
     # ---- reads: the newest valid row ---------------------------------------------------------------------------------
     def _newest(self, kind: str, hosts=None, key_like: str | None = None) -> list:
         q = ("SELECT r.id, r.t, r.host, r.key, r.source, r.body FROM rows r JOIN (SELECT MAX(id) AS id FROM rows WHERE kind=? AND valid=1 "
@@ -120,29 +135,89 @@ class Registry:
             return all_
         return {k: v[next(p for p in PATHS if p in v)] for k, v in all_.items()}
 
+    def shapes(self, raw: bool = False) -> dict:
+        """{shape key: shape} of the catalog. With raw: {shape key: {"shape", "models", "_t", "_id"}}."""
+        rows = self._newest("shape", [CATALOG])
+        if raw:
+            return {r["key"]: dict(r["body"], _t=r["t"], _id=r["id"]) for r in rows}
+        return {r["key"]: r["body"]["shape"] for r in rows}
+
+    def observations(self, host: str, shape_key: str | None = None) -> list:
+        like = (self._like(shape_key) + "|%") if shape_key else None
+        return [dict(r["body"], _t=r["t"], _key=r["key"]) for r in self._newest("observation", [host], like)]
+
+    def host_profiles(self, host: str) -> dict:
+        """{(shape key, mode): profile} of everything the host has a valid profile for."""
+        out = {}
+        for r in self._newest("profile", [host]):
+            key, _, mode = r["key"].rpartition("|")
+            out[(key, mode)] = dict(r["body"], _t=r["t"], _source=r["source"])
+        return out
+
+    def wanted(self, host: str, compute_sha256: str | None = None, now: float | None = None, only=None) -> dict:
+        """What the fixed test of a host still owes: {"items": [{"shape_key", "mode", "shape"}], "skipped": [...],
+        "summary": bool, "device"}. An item is owed when its record is missing or stale. `only`: shape keys to look at."""
+        from ..placement.budget import machine_budget
+        from . import catalog
+        inv = self.hosts().get(host) or {}
+        device = str(inv.get("device") or "cpu")
+        mem = inv.get("gpu_gb") if inv.get("backend") == "cuda" else inv.get("ram_gb")
+        budget = machine_budget({"backend": inv.get("backend") or "cpu", "mem_gb": mem})[0] if mem else None
+        shapes = {k: v for k, v in self.shapes().items() if only is None or k in only}
+        items, skipped = catalog.items_for(shapes, device, budget)
+        have, now = self.host_profiles(host), now or time.time()
+        owed = [i for i in items if (i["shape_key"], i["mode"]) not in have
+                or freshness.record_stale(have[(i["shape_key"], i["mode"])], now, compute_sha256, inv)]
+        dev = self.device_summary(host)
+        return {"items": owed, "skipped": skipped, "device": device,
+                "summary": dev is None or bool(freshness.record_stale(dev, now, compute_sha256, inv))}
+
     def device_summary(self, host: str) -> dict | None:
         rows = self._newest("device", [host])
         return dict(rows[0]["body"], _t=rows[0]["t"], _source=rows[0]["source"]) if rows else None
 
-    def host_state(self, host: str, now: float | None = None) -> dict | None:
-        """What the registry holds for one host, with the stale reasons of each record."""
+    def host_state(self, host: str, now: float | None = None, compute_sha256: str | None = None) -> dict | None:
+        """What the registry holds for one host, with the stale reasons of each record (freshness.py). With the
+        compute code hash of the coordinator the first rule is checked too."""
         inv = self._newest("host", [host])
-        if not inv:
-            return None
-        now = now or time.time()
         prof = self._newest("profile", [host])
         links = self._newest("link", [host])
         dev = self._newest("device", [host])
-        return {"host": host, "inventory": inv[0]["body"], "t": inv[0]["t"], "source": inv[0]["source"],
-                "profiles": [{"key": r["key"], "t": r["t"], "stale": self.stale_reasons(r["t"], now)} for r in prof],
-                "links": [{"key": r["key"], "t": r["t"], "stale": self.stale_reasons(r["t"], now)} for r in links],
-                "device_summary": bool(dev), "device_summary_t": dev[0]["t"] if dev else None}
+        if not (inv or prof or links or dev):
+            return None
+        now = now or time.time()
+        if not inv:             # records without an inventory (imported): the host has not enrolled yet
+            inv = [{"body": {}, "t": None, "source": None}]
+        body = inv[0]["body"]
+
+        def rec(r):
+            return dict(r["body"], _t=r["t"])
+
+        return {"host": host, "inventory": body, "t": inv[0]["t"], "source": inv[0]["source"],
+                "profiles": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)),
+                              "stale": self.stale_reasons(rec(r), now, compute_sha256=compute_sha256, inventory=body)} for r in prof],
+                "links": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)), "rtt_ms": r["body"].get("rtt_ms"), "mb_per_s": r["body"].get("mb_per_s"),
+                           "stale": freshness.link_stale(rec(r), now)} for r in links],
+                "device_summary": bool(dev), "device_summary_t": dev[0]["t"] if dev else None,
+                "device_summary_stale": self.stale_reasons(rec(dev[0]), now, compute_sha256=compute_sha256, inventory=body) if dev else None}
 
     @staticmethod
-    def stale_reasons(t: float, now: float | None = None, max_age_s: float = MAX_AGE_S) -> list:
-        """Part 0 knows one rule: age. Part 1 adds the compute code hash, torch and the device (freshness.py)."""
-        age = (now or time.time()) - t
-        return [f"older than {max_age_s / 86400:.0f} days"] if age > max_age_s else []
+    def stale_reasons(rec, now: float | None = None, max_age_s: float = MAX_AGE_S, compute_sha256: str | None = None,
+                      inventory: dict | None = None) -> list:
+        """The stale rules a profile or a device summary breaks (freshness.record_stale). A bare time is checked for age alone."""
+        now = now or time.time()
+        if isinstance(rec, (int, float)):
+            return [f"older than {max_age_s / 86400:.0f} days"] if now - rec > max_age_s else []
+        return freshness.record_stale(rec, now, compute_sha256, inventory, max_age_s)
+
+    def names(self) -> list:
+        """Every host with a row of any kind (the catalog is not a host)."""
+        db = self._db()
+        try:
+            rows = db.execute("SELECT DISTINCT host FROM rows WHERE valid=1 AND kind IN ('host','profile','device') AND host != ?", (CATALOG,)).fetchall()
+        finally:
+            db.close()
+        return sorted(r[0] for r in rows)
 
     def history(self, host: str, limit: int = 500) -> list:
         """Every row of a host, valid or not, newest first. A link row is listed under its first host."""

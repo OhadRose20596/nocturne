@@ -74,6 +74,8 @@ def md_text(rs: list, k_max: int, summary: dict) -> str:
     if s.get("allow_extra_hosts"):
         out.append("`--allow-extra-hosts` was on: a larger group could win on speed (experiments only).")
     out += [f"{n}" for n in s.get("notes") or []]
+    if s.get("source_lines"):
+        out += ["", "Where the numbers come from (docs/PLANNER.md section 13):"] + [f"- {x}" for x in s["source_lines"]]
     if s.get("path_lines"):
         out += ["", "Paths of the chosen layout (link profile per path type):"] + [f"- {x}" for x in s["path_lines"]]
     out += ["", "| " + " | ".join(header(k_max)) + " |", "|" + "---|" * len(header(k_max))]

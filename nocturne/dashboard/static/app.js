@@ -264,6 +264,39 @@ async function pageWorkers(main) {
   main.append(head("Workers", "Every machine in peers.yaml on this operator. Reachable means its ssh port answers; no login is made. The history starts when this page first ran.",
     seg([[24, "24 hours"], [168, "7 days"]], workerHours, v => { workerHours = v; draw(); }), probe), body);
 
+  let reg = { exists: false, hosts: {}, enroll: {} };
+  const enrollBox = h("div");
+  const ageOf = sec => sec == null ? "age unknown" : sec < 90 ? `${Math.round(sec)} s old` : sec < 5400 ? `${Math.round(sec / 60)} minutes old` : sec < 172800 ? `${Math.round(sec / 3600)} hours old` : `${Math.round(sec / 86400)} days old`;
+  async function enroll(body) {
+    try { await api.post("/api/registry/enroll", body); } catch (e) { alert(e.message); }
+    draw();
+  }
+  function enrollStatus() {
+    const e = reg.enroll || {};
+    if (e.running) return h("div", { class: "callout" },
+      h("div", { class: "row" }, h("span", { class: "pill live" }, "Enrolling"), h("span", null, `${e.what.text}, started ${ago(e.since)} (${e.what.why}). No run or plan starts until it ends.`),
+        h("button", { onclick: () => enroll({ stop: true }) }, "Stop")),
+      e.log.length ? h("pre", { class: "small" }, e.log.join("\n")) : null);
+    if (e.last) return h("div", { class: "muted small" }, `Last enroll: ${e.last.text}, ${dur(e.last.s)}, ${e.last.rc === 0 ? "done" : "ended with code " + e.last.rc}, ${ago(e.last.ended)}.`);
+    return null;
+  }
+  function records(p, up) {
+    const r = reg.hosts[p.name];
+    if (!reg.exists) return h("div", { class: "small muted", style: { marginTop: "10px" } }, "No registry on this machine yet. The first enroll creates it.");
+    if (!r) return null;
+    const b = r.badge, links = r.links || [];
+    const btn = h("button", { disabled: !up || (reg.enroll || {}).running, title: up ? "Run the fixed test on this machine now: inventory, device summary, every profile it owes, its links" : "The machine does not answer",
+      onclick: () => enroll({ peer: p.name }) }, "Enroll now");
+    return h("div", { style: { marginTop: "10px" } },
+      h("div", { class: "row" }, h("span", { class: "pill " + b.cls }, b.text), h("span", { class: "small muted" }, b.why), btn),
+      h("details", null, h("summary", { class: "small" }, `Registry: ${r.profiles.length} profile${r.profiles.length === 1 ? "" : "s"}, ${r.owed || 0} owed, ${links.length} link${links.length === 1 ? "" : "s"}`),
+        r.profiles.length ? dataTable([{ label: "Profile", get: x => x.key.replace("|default", "") }, { label: "State", get: x => x.state + (x.stale.length ? ": " + x.stale.join("; ") : "") },
+          { label: "Age", get: x => ageOf(x.age_s) }, { label: "From", get: x => x.source }], r.profiles) : null,
+        h("div", { class: "small muted" }, "Device summary: " + (r.device_summary ? `${r.device_summary.state}, ${ageOf(r.device_summary.age_s)}` + ((r.device_summary.stale || []).length ? ` (${r.device_summary.stale.join("; ")})` : "") : "missing")),
+        links.length ? dataTable([{ label: "Link", get: x => "to " + x.key.replace("|", " on ") }, { label: "State", get: x => x.state }, { label: "Age", get: x => ageOf(x.age_s) },
+          { label: "Round trip", get: x => x.rtt_ms == null ? NA : ms(x.rtt_ms) }, { label: "MB/s", get: x => x.mb_per_s == null ? NA : x.mb_per_s.toFixed(1) }], links) : h("div", { class: "small muted" }, "No link measured."),
+        (r.skipped || []).map(x => h("div", { class: "small muted" }, `Skipped ${x.shape_key} (${x.mode}): ${x.why}`))));
+  }
   function card(p) {
     const f = (p.join && p.join.facts) || {}, st = p.status, up = reachable(p);
     const fails = p.join ? p.join.checks.filter(c => c.status === "FAIL") : [];
@@ -296,13 +329,15 @@ async function pageWorkers(main) {
         h("summary", null, `Join report of ${p.join.date ? p.join.date.slice(0, 10) : "unknown date"}: ${fails.length ? fails.length + " check" + (fails.length > 1 ? "s" : "") + " failed" : "all checks passed or were skipped"}`),
         dataTable([{ label: "Check", get: c => c.name }, { label: "Result", get: c => c.status }, { label: "Message", get: c => c.message }], p.join.checks))
         : h("div", { class: "small muted", style: { marginTop: "10px" } }, "No join report from this machine. ", h("a", { href: "#/connect" }, "Run the join tool on it.")),
+      records(p, up),
       h("div", { class: "row", style: { marginTop: "12px" } }, check), result);
   }
   async function draw() {
     const d = await loadPeers(workerHours);
+    try { reg = await api.get("/api/registry"); } catch (e) { reg = { exists: false, hosts: {}, enroll: {} }; }
     const up = d.peers.filter(reachable), down = d.peers.filter(p => !reachable(p));
     navCounts();
-    put(body, 
+    put(body, enrollStatus(),
       h("div", { class: "tiles" },
         tile("Reachable now", String(up.length), `of ${d.peers.length} machines`),
         tile("Memory reachable", up.reduce((a, p) => a + (Number(p.mem_gb) || 0), 0).toFixed(0), "sum of the memory in peers.yaml", "GB"),
@@ -315,6 +350,7 @@ async function pageWorkers(main) {
   }
   await draw();
   timers.push(setInterval(draw, 60000));
+  timers.push(setInterval(() => { if ((reg.enroll || {}).running) draw(); }, 10000));
 }
 
 // ---- connect a device ------------------------------------------------------------------------------------------------------------
@@ -365,7 +401,22 @@ async function pageConnect(main) {
         put(out, h("div", { class: "callout" + (r.ok ? "" : " bad") }, r.ok ? (dry ? "Preview only. Nothing was written." : "Applied. Backups are in ~/.nocturne/join/backups.") : `The join tool ended with code ${r.rc}.`), h("pre", null, r.output || "no output"));
         s4.classList.toggle("done", !dry && r.ok);
         applyBtn.disabled = !previewed;
-        if (!dry && r.ok) { out.append(h("div", { class: "row" }, h("a", { class: "btn", href: "#/workers" }, "See it under Workers"))); await api.post("/api/peers/probe"); navCounts(true); }
+        if (!dry && r.ok) {
+          const prog = h("div", { class: "callout" });
+          out.append(h("div", { class: "row" }, h("a", { class: "btn", href: "#/workers" }, "See it under Workers")), prog);
+          const e = r.enroll || {};
+          if (e.error) put(prog, "Not enrolled: " + e.error + " Enroll it on the Workers page.");
+          else {
+            const tick = async () => {
+              let st; try { st = (await api.get("/api/registry")).enroll; } catch (x) { return; }
+              put(prog, h("div", null, st.running ? `Enrolling ${st.what.text}: inventory, device summary, compute profiles, links. About 5 minutes.` : `Enroll ${st.last && st.last.rc === 0 ? "done" : "ended"}${st.last ? " in " + dur(st.last.s) : ""}. The rest of the catalog is measured in the background.`),
+                st.log.length ? h("pre", { class: "small" }, st.log.join("\n")) : null);
+              if (!st.running) clearInterval(iv);
+            };
+            const iv = setInterval(tick, 5000); timers.push(iv); tick();
+          }
+          await api.post("/api/peers/probe"); navCounts(true);
+        }
       } catch (e) { put(out, h("div", { class: "callout bad" }, e.message)); }
     };
     const applyBtn = h("button", { class: "primary", disabled: true, onclick: () => { if (confirm(`Write peer "${previewed}" to ~/.ssh/config and peers.yaml?`)) run(false); } }, "Apply");
@@ -472,8 +523,11 @@ async function pageRun(main) {
     put(decisionBox,
       h("header", null, h("div", null, h("h2", null, c ? `${FORM_NAME[c.form] || c.form} on ${c.hosts.join(", ")}` : "No placement fits"),
         h("p", null, c ? "Chosen by the partition planner. The engine's memory check accepts it." : "No layout of the ticked machines holds this model.")),
-        c ? h("span", { class: "pill good" }, "Fits") : h("span", { class: "pill bad" }, "Does not fit")),
+        h("span", { class: "row" }, decision.badge ? h("span", { class: "pill " + decision.badge.cls, title: decision.badge.why }, decision.badge.text) : null,
+          c ? h("span", { class: "pill good" }, "Fits") : h("span", { class: "pill bad" }, "Does not fit"))),
       h("div", { class: c ? "callout" : "callout bad" }, why),
+      decision.badge && decision.badge.text.startsWith("estimated") ? h("div", { class: "callout" + (decision.badge.cls === "bad" ? " bad" : "") },
+        `This plan is ${decision.badge.text}: ${decision.badge.why}. Plan again after the Workers page shows the profile.`) : null,
       s.allow_extra_hosts ? h("div", { class: "callout" }, "More machines than needed were allowed (--allow-extra-hosts). This is for experiments. The run record says so.") : null,
       c ? [stagesView(c.stages, s.requester),
         h("div", { class: "tiles" },
@@ -487,6 +541,7 @@ async function pageRun(main) {
         h("p", { class: "muted small" }, "Rule: the smallest group of machines that holds the model, always with this machine. Inside that group, the layout with the highest predicted token rate at the K asked. "
           + "Larger groups are computed for the table and not chosen. The numbers are predictions of a cost model with measured limits (docs/PLANNER.md)."),
         hostLine ? h("p", { class: "muted small" }, `Compute profiles: ${hostLine}.` + (linkLine ? ` Round trips: ${linkLine}.` : "")) : null,
+        (decision.source_lines || []).length ? h("p", { class: "muted small" }, "Where the numbers come from: " + decision.source_lines.join("; ") + ".") : null,
         (s.notes || []).map(n => h("p", { class: "muted small" }, n))),
       h("div", { class: "row" }, btn, h("span", { class: "muted small" }, "A change of the model, the machines, a budget or K needs a new plan.")));
   }

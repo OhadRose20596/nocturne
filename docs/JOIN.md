@@ -39,6 +39,9 @@ Backups go to `~/.nocturne/join/backups/`. It rewrites whole lines, so a trailin
 Then it pings the peer, opens an ssh session without a password, and lists the models the peer still lacks with the `scp` commands.
 For a GGUF file the peer lacks, or holds with another size, it also prints a check command and the sha256 of the file on the coordinator (computed once, cached in `~/.nocturne/join/sha256_cache.json`). Run the check on the peer after the copy and compare. `--no-hash` skips the hashing.
 
+**Enroll.** `apply` ends with the fixed test of the new host: `python -m nocturne.registry enroll <name>`, run with the engine Python of the operator's own entry in `peers.yaml`. It writes the host into the registry (`docs/PLANNER.md` section 13): the inventory, the device summary, the compute profile of every model shape of the catalog (the cheapest first, no new benchmark after 300 s), and the link to every registered host that answers within 3 s. It prints the time of each part. What it did not reach stays owed, and an estimate serves it until the dashboard's background enroll or `enroll <name> --budget-s 0` measures it. `--no-enroll` skips the step. The link probe listens on the far host's own address, port 50078 (a run port, so a firewall that allows runs allows it), for one connection and without authentication (ADR-009).
+The catalog must exist once on the coordinator: `<engine python> -m nocturne.engines.torch_tp.autoplan catalog`.
+
 Networks are stored by link type. A report from a wired interface sets `networks.wired` and leaves `wifi` and every other type alone, and the other way round. When the report says `unknown`, a peer that already has `networks` keeps them, and a new peer gets an empty `networks` mapping; both print a warning. `bind` still follows the reported address.
 On Linux and WSL2 the coordinator address (`lan_ip()`) is read from `ip route` and `ip addr`.
 

@@ -103,9 +103,10 @@ def probe_all(peers: dict) -> list[dict]:
 class Prober(threading.Thread):
     """Probes every peer every `interval` seconds and stores the answers."""
 
-    def __init__(self, store: Store, peers_path: str = PEERS_PATH, interval: float = 60.0):
+    def __init__(self, store: Store, peers_path: str = PEERS_PATH, interval: float = 60.0, after=None):
         super().__init__(daemon=True)
         self.store, self.peers_path, self.interval = store, peers_path, interval
+        self.after = after              # called with the rows of every round (the background enroll, regview.Enroller.tick)
         self.wake = threading.Event()
 
     def once(self) -> list[dict]:
@@ -114,10 +115,17 @@ class Prober(threading.Thread):
             self.store.add_probes(rows)
         return rows
 
+    def round(self) -> list[dict]:
+        """One round of the loop: the probes, then what follows them. A probe asked on the page is `once` alone."""
+        rows = self.once()
+        if self.after is not None:
+            self.after(rows)
+        return rows
+
     def run(self):
         while True:
             try:
-                self.once()
+                self.round()
             except Exception as e:      # noqa: BLE001 - a broken peers file must not end the probe loop
                 print(f"[dashboard] probe: {type(e).__name__}: {e}", flush=True)
             self.wake.wait(self.interval)

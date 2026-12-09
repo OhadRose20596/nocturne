@@ -53,7 +53,7 @@ def replace(host: str, port: int, pid: int):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m nocturne.dashboard")
-    ap.add_argument("--host", default="127.0.0.1", help="address to listen on; never 0.0.0.0 (no authentication, ADR-009)")
+    ap.add_argument("--host", "--bind", dest="host", default="127.0.0.1", help="address to listen on; never 0.0.0.0 (no authentication, ADR-009)")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--peers", default=PEERS_PATH)
     ap.add_argument("--probe-interval", type=float, default=60.0, help="seconds between reachability probes of the peers; 0 turns them off")
@@ -61,6 +61,9 @@ def main(argv=None) -> int:
     ap.add_argument("--restart", action="store_true", help="when a dashboard already holds the port, stop it and take its place")
     ap.add_argument("--placement-v1", action="store_true", help="the New run page uses automatic placement v1 (memory only, expected "
                     "times from past runs) in place of the partition planner (docs/PLANNER.md)")
+    ap.add_argument("--registry", default=None, help="the registry file the page reads and enrolls into (default ~/.nocturne/registry.sqlite)")
+    ap.add_argument("--no-enroll", action="store_true", help="no background enroll: a host with stale records is enrolled only on its button, "
+                    "and the links are not probed again every 30 minutes (docs/DASHBOARD.md)")
     a = ap.parse_args(argv)
     if is_wildcard(a.host):             # every spelling of all addresses: 0.0.0.0, 0, 0x0, ::, empty
         ap.error("choose one address on purpose; this page starts processes and has no authentication (ADR-009)")
@@ -88,7 +91,7 @@ def main(argv=None) -> int:
             return 1
         srv, url = got
         print(f"[dashboard] stopped the {'running' if current else 'older'} copy (pid {pid})", flush=True)
-    app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1)
+    app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1, registry=a.registry, background_enroll=not a.no_enroll)
     srv.RequestHandlerClass.app = app
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))       # a --restart from another copy: leave through atexit
     print(f"[dashboard] {url}", flush=True)

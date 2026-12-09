@@ -89,7 +89,7 @@ def check(op: str, args) -> dict:
         items = a.get("items") or []
         _need(isinstance(items, list) and len(items) <= MAX_SHAPES, f"fixed_test: at most {MAX_SHAPES} shapes")
         out = {"items": [{"shape_key": tag(i.get("shape_key"), "shape key"), "mode": str(i.get("mode") or "default")[:64], "shape": shape(i.get("shape"))}
-                         for i in items], "contend": bool(a.get("contend", True))}
+                         for i in items], "contend": bool(a.get("contend", True)), "summary": bool(a.get("summary"))}
         if a.get("device") is not None:
             _need(isinstance(a["device"], str) and DEVICE.fullmatch(a["device"]) is not None, "fixed_test: device")
             out["device"] = a["device"]

@@ -346,7 +346,14 @@ def test_the_catalog_is_what_a_new_host_is_asked_for(tmp_path):
     c = Tracker("127.0.0.1", t.port, key=KEY)
     assert [i["shape_key"] for i in announce(c)["want"]] == ["shapeA"]
     c.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default", "profile": {"decode_ms": 1.0}})
+    assert [i["shape_key"] for i in announce(c)["want"]] == ["shapeA"]      # a record without the compute code hash is stale (session 14 part 1)
+    from nocturne.registry import compute_hash
+    c.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default",
+                                                  "profile": {"decode_ms": 1.0, "compute_sha256": compute_hash()}})
     assert announce(c)["want"] == []                    # the record is there and fresh: nothing to measure
+    assert announce(c)["want_summary"] is True          # the device summary is still owed
+    c.call("POST", "/api/registry/device", json={"host": "w1", "summary": {"copy_gb_s": 50.0, "compute_sha256": compute_hash()}})
+    assert announce(c)["want_summary"] is False
     t.stop()
 
 
@@ -522,7 +529,9 @@ def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(
     cat = tmp_path / "catalog.json"
     cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8, "intermediate": 16}}]))
     fake = tmp_path / "fake_python"
-    fake.write_text('#!/bin/sh\necho "$@" >> "%s"\necho \'PROFILE_JSON {"decode_ms": 1.5, "device": "cpu"}\'\n' % (tmp_path / "calls"))
+    from nocturne.registry import compute_hash
+    body = '{"decode_ms": 1.5, "device": "cpu", "compute_sha256": "%s"}' % compute_hash()
+    fake.write_text('#!/bin/sh\necho "$@" >> "%s"\necho \'PROFILE_JSON %s\'\necho \'SUMMARY_JSON %s\'\n' % (tmp_path / "calls", body, body))
     fake.chmod(0o755)
     t = TrackerThread(tmp_path, catalog=str(cat))
     c = Tracker("127.0.0.1", t.port, key=KEY)
@@ -543,11 +552,18 @@ def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(
         time.sleep(0.1)
     assert got["w1"]["default"]["decode_ms"] == 1.5                        # the agent measured and posted by itself
     calls = (tmp_path / "calls").read_text().splitlines()
-    assert len(calls) == 1 and "nocturne.engines.torch_tp.profile bench --shape" in calls[0] and "--device cpu" in calls[0]
+    end = time.time() + 10
+    while time.time() < end and len(calls) < 2:         # then the device summary, once
+        time.sleep(0.1)
+        calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == 2 and "nocturne.engines.torch_tp.profile bench --shape" in calls[0] and "--device cpu" in calls[0]
+    assert "nocturne.engines.torch_tp.profile summary --device cpu" in calls[1]
+    while time.time() < end and c.call("GET", "/api/registry/host/w1")["device_summary"] is False:
+        time.sleep(0.1)
     a.stop(), th.join(5)
     a2, th2, _ = start()                                                # a second connect: the record is there and fresh
     time.sleep(1.0)
-    assert len((tmp_path / "calls").read_text().splitlines()) == 1
+    assert len((tmp_path / "calls").read_text().splitlines()) == 2      # the benchmark and the summary of the first connect, nothing more
     a2.stop(), th2.join(5)
     t.stop()
 

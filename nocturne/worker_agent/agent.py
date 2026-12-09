@@ -183,9 +183,10 @@ class Agent:
         return getattr(self, "do_" + op)(a)
 
     def do_fixed_test(self, a: dict) -> dict:
-        """The compute benchmark of every asked shape, posted to the registry one by one. Not while a rank runs here."""
+        """The compute benchmark of every asked shape and, when asked, the device summary, posted to the registry one
+        by one (docs/PLANNER.md section 13). Not while a rank runs here."""
         device = a.get("device") or self.inventory.get("device") or "cpu"
-        done, t0 = [], time.time()
+        done, t0, summary = [], time.time(), None
         self.busy = "fixed_test"
         try:
             for item in a["items"]:
@@ -202,9 +203,18 @@ class Agent:
                 self.tracker.call("POST", "/api/registry/profile", json={"host": self.name, "shape_key": item["shape_key"], "mode": item["mode"],
                                                                         "profile": prof})
                 done.append({"shape_key": item["shape_key"], "mode": item["mode"], "ok": True, "s": time.time() - t1})
+            if a.get("summary") and not any(self.alive().values()):
+                t1 = time.time()
+                r = self.engine("nocturne.engines.torch_tp.profile", ["summary", "--device", device], timeout=900.0, hold=True)
+                got = marked(r.stdout, "SUMMARY_JSON ")
+                if got is None:
+                    summary = {"ok": False, "why": (r.stderr or r.stdout)[-300:]}
+                else:
+                    self.tracker.call("POST", "/api/registry/device", json={"host": self.name, "summary": got})
+                    summary = {"ok": True, "s": time.time() - t1}
         finally:
             self.busy = None
-        return {"device": device, "items": done, "s": time.time() - t0}
+        return {"device": device, "items": done, "summary": summary, "s": time.time() - t0}
 
     def _net_file(self, net: dict, name: str) -> Path:
         d = self.root / "net"
@@ -409,7 +419,8 @@ class Agent:
         inv["engine_python"] = self.python
         try:                # the code this host runs, by hash: the operator refuses a host whose code differs before it maps a port
             from ..net import code_hashes
-            inv["code"] = code_hashes(Path(self.src) / "nocturne")
+            from ..registry import compute_hash
+            inv["code"] = dict(code_hashes(Path(self.src) / "nocturne"), compute=compute_hash(Path(self.src) / "nocturne" / "engines" / "torch_tp"))
         except OSError as e:
             inv["code"] = {"error": str(e)}
         return inv
@@ -455,8 +466,9 @@ class Agent:
                     r = self.announce()
                     announced = True
                     self.log(f"[agent] announced as {self.name} to {self.tracker.base}; the tracker sees {self.observed}")
-                    if r.get("want"):
-                        threading.Thread(target=self._order, args=({"id": "", "op": "fixed_test", "args": {"items": r["want"]}},), daemon=True).start()
+                    if r.get("want") or r.get("want_summary"):
+                        threading.Thread(target=self._order, args=({"id": "", "op": "fixed_test", "args": {"items": (r.get("want") or [])[:orders.MAX_SHAPES],
+                                                                                                           "summary": bool(r.get("want_summary"))}},), daemon=True).start()
                 r = self.tracker.poll(self.name, self.poll_s, self.state(), self.running)
                 if r.get("announce"):
                     announced = False

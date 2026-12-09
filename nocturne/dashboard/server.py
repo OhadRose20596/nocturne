@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 
 from ..engines.torch_tp import palette, report
-from . import autoplace, jobs, join, peers, planner
+from . import autoplace, jobs, join, peers, planner, regview
 from .runs import RunIndex, brief
 from .store import Store
 
@@ -44,14 +44,16 @@ CODE = code_id()          # read once, when the server starts: the code it runs,
 class App:
     """The state one server shares between its request threads."""
 
-    def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0, placement_v1: bool = False):
+    def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0, placement_v1: bool = False,
+                 registry: str | None = None, background_enroll: bool = True):
         self.store, self.peers_path = store, peers_path
+        self.enroller = regview.Enroller(peers_path, registry, background=background_enroll and bool(probe_interval))
         self.planner = "v1" if placement_v1 else "v2"       # v2: the partition planner (docs/PLANNER.md); v1: placement/auto.py
         models = peers.load_peers(peers_path).get("models") or {}
         self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
                                        if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
         self.listener = join.Listener()
-        self.prober = peers.Prober(store, peers_path, probe_interval or 60.0)
+        self.prober = peers.Prober(store, peers_path, probe_interval or 60.0, after=self.enroller.tick)
         self.probing = bool(probe_interval)
         if self.probing:
             self.prober.start()
@@ -76,6 +78,8 @@ class App:
         if path == "/api/models":
             return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, self.store.latest()),
                     "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX}
+        if path == "/api/registry":
+            return dict(regview.state(self.peers_path, self.enroller.registry), enroll=self.enroller.status())
         if path == "/api/active":
             return {"active": jobs.live(self.store)}
         if path == "/api/join":
@@ -96,7 +100,13 @@ class App:
             if path == "/api/placements/auto":
                 return autoplace.decide(body, self.index.all(), self.peers_path, self.store.latest())
             if path == "/api/placements/plan":
+                if self.enroller.running():
+                    raise jobs.JobError(f"an enroll is running ({self.enroller.what['text']}); it times the machines. Plan when it has ended, or stop it on the Workers page")
                 return planner.decide(body, self.peers_path, self.store.latest())
+            if path == "/api/registry/enroll":
+                if body.get("stop"):
+                    return self.enroller.stop()
+                return self.enroller.start(None if body.get("links") else str(body.get("peer")), links=bool(body.get("links")))
             if path == "/api/estimate":
                 info = body.get("placement_info")
                 if isinstance(info, dict) and all(k in info for k in ("sha256", "model", "mode", "hosts")):
@@ -104,6 +114,8 @@ class App:
                 pl = next((p for p in jobs.placements() if p["file"] == body.get("placement")), None)
                 return jobs.estimate(pl, body, self.index.all()) if pl else (404, {"error": "unknown placement"})
             if path == "/api/runs/launch":
+                if self.enroller.running():
+                    raise jobs.JobError(f"an enroll is running ({self.enroller.what['text']}); it times the machines. Start the run when it has ended, or stop it on the Workers page")
                 return jobs.launch(body, self.store, self.index.all(), self.peers_path)
             if path == "/api/runs/stop":
                 if not self.store.job(str(body.get("run_id"))):
@@ -116,8 +128,14 @@ class App:
             if path == "/api/compare":
                 return self.compare(body.get("runs"))
             if path == "/api/join/apply":
-                return join.apply(str(body.get("report")), str(body.get("peer")), dry_run=bool(body.get("dry_run", True)),
-                                  force=bool(body.get("force")))
+                res = join.apply(str(body.get("report")), str(body.get("peer")), dry_run=bool(body.get("dry_run", True)),
+                                 force=bool(body.get("force")))
+                if res["ok"] and not res["dry_run"]:        # the fixed test of the new host, with its progress on the page
+                    try:
+                        res["enroll"] = self.enroller.start(str(body.get("peer")), why="the host joined", budget_s=regview.ENROLL_BUDGET_S)
+                    except jobs.JobError as e:
+                        res["enroll"] = {"running": False, "error": str(e)}
+                return res
         except (jobs.JobError, join.JoinError, report.ReportError) as e:
             return 400, {"error": str(e)}
         return 404, {"error": "not found"}

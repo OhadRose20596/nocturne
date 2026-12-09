@@ -49,6 +49,9 @@ def main(argv=None):
                     "candidate table and choose a placement; needs --hosts and --model")
     pl.add_argument("--out", default=None, help="--auto: where plan_table.json, .csv, .md and placement_auto.yaml go (default: here)")
     pl.add_argument("--workload", default=None, help="--auto: the workload file the rate is predicted for")
+    pl.add_argument("--tracker", default=None, help="--auto: HOST:PORT of the tracker on this machine, for hosts with a worker agent "
+                    "(docs/INTERNET.md). Security is deferred by ADR-009")
+    pl.add_argument("--paths", default=None, help="--auto with --tracker: the ladder steps a run would have on (default lan,mapped,reverse,relay)")
     from .autoargs import add_arguments
     add_arguments(pl)
     la = sub.add_parser("launch")

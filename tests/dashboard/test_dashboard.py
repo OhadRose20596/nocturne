@@ -586,3 +586,129 @@ def test_the_server_names_its_planner_and_v1_stays_behind_a_flag(tmp_path, monke
     assert "/api/placements/plan" in js and "/api/placements/auto" in js and 'md.planner !== "v1"' in js
     from nocturne.dashboard import __main__ as entry
     assert "--placement-v1" in Path(entry.__file__).read_text()
+
+
+# ---- the registry on the page (session 14 part 1) ---------------------------------------------------------------------------
+from nocturne.dashboard import regview  # noqa: E402
+from nocturne.registry.store import Registry  # noqa: E402
+
+T0 = 1_800_000_000.0
+FRESH = {"state": "fresh", "owed": 0, "owed_summary": False}
+
+
+def test_what_the_background_does_next():
+    nj = regview.next_job
+    states = {"m5": FRESH, "air": {"state": "stale", "owed": 2, "owed_summary": False}, "gtx": {"state": "missing", "owed": 0, "owed_summary": True}}
+    assert nj(["m5", "air", "gtx"], states, {}, T0, T0, False, False) == ("enroll", "air")              # one host at a time, by name
+    assert nj(["m5", "gtx"], states, {}, T0, T0, False, False) == ("enroll", "gtx")                     # air does not answer now
+    assert nj(["m5", "air", "gtx"], states, {}, T0, T0, True, False) is None                            # never while a run is active
+    assert nj(["m5", "air", "gtx"], states, {}, T0, T0, False, True) is None                            # nor beside another enroll
+    tried = {"air": T0 - 3600, "gtx": T0 - 7 * 3600}
+    assert nj(["m5", "air", "gtx"], states, tried, T0, T0, False, False) == ("enroll", "gtx")           # air was tried an hour ago: not again yet
+    assert nj(["m5", "pc"], {"m5": FRESH}, {}, T0, T0, False, False) == ("enroll", "pc")                # a host the registry has never seen
+    assert nj(["m5", "air"], {"m5": FRESH, "air": dict(FRESH, owed=3)}, {}, T0, T0, False, False) == ("enroll", "air")   # the rest of the catalog
+    both = {"m5": FRESH, "air": FRESH}
+    assert nj(["m5", "air"], both, {}, T0 - 1700, T0, False, False) is None
+    assert nj(["m5", "air"], both, {}, T0 - 1801, T0, False, False) == ("links", None)                  # every 30 minutes
+    assert nj(["m5"], both, {}, T0 - 9999, T0, False, False) is None                                    # one host online: no pair
+
+
+def test_the_badge_of_a_plan_says_registry_estimated_or_low_confidence():
+    reg = {"source": "registry", "age_s": 600, "stale": []}
+    b = regview.plan_badge({"sources": {"hosts": {"m5": reg, "air": dict(reg, age_s=7200)}, "links": {}}})
+    assert b["cls"] == "good" and b["text"] == "from registry, 2 hours old"
+    b = regview.plan_badge({"sources": {"hosts": {"m5": dict(reg, stale=["older than 30 days"])}, "links": {}}})
+    assert b["cls"] == "warn" and b["text"].startswith("from registry") and "m5" in b["why"]
+    est = {"source": "estimated", "confidence": "estimated", "basis": ["the device summary"]}
+    assert regview.plan_badge({"sources": {"hosts": {"m5": reg, "air": est}}})["text"] == "estimated"
+    low = regview.plan_badge({"sources": {"hosts": {"m5": reg, "air": dict(est, confidence="estimated, low confidence")}}})
+    assert low["cls"] == "bad" and low["text"] == "estimated, low confidence" and "air" in low["why"]
+    assert regview.plan_badge({"sources": {"hosts": {"m5": {"source": "fresh", "age_s": 0, "stale": []}}}})["text"] == "measured now"
+    assert regview.plan_badge({}) is None and regview.plan_badge({"sources": {"hosts": {}}}) is None    # a plan from files alone
+
+
+class FakeProc:
+    def __init__(self, argv, **kw):
+        self.argv, self.rc = argv, None
+        kw["stdout"].write("[enroll] air: device summary in 20.0 s\n")
+
+    def poll(self):
+        return self.rc
+
+    @property
+    def returncode(self):
+        return self.rc
+
+    def terminate(self):
+        self.rc = -15
+
+
+def enroller(tmp_path, runs=(), background=True):
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers:\n  m5: {host: x, ssh: null, python: /engine/python, backend: metal}\n  air: {host: a, ssh: air, backend: metal}\n")
+    started = []
+
+    def popen(argv, **kw):
+        started.append(FakeProc(argv, **kw))
+        return started[-1]
+
+    e = regview.Enroller(str(peers), str(tmp_path / "r.sqlite"), background, popen, lambda: list(runs), tmp_path / "enroll.log")
+    return e, started
+
+
+def test_an_enroll_from_the_page_is_one_child_process_at_a_time(tmp_path):
+    e, started = enroller(tmp_path)
+    st = e.start("air")
+    argv = started[0].argv
+    assert argv[:4] == ["/engine/python", "-u", "-m", "nocturne.registry"] and argv[-3:] == ["air", "--budget-s", "0.0"]
+    assert argv[argv.index("--registry") + 1] == str(tmp_path / "r.sqlite") and "enroll" in argv
+    assert st["running"] and st["what"]["host"] == "air" and st["log"] == ["[enroll] air: device summary in 20.0 s"]
+    with pytest.raises(jobs.JobError, match="an enroll is running"):
+        e.start("m5")
+    with pytest.raises(jobs.JobError, match="no such peer"):
+        regview.Enroller(e.peers_path, e.registry, popen=None, active_runs=lambda: [], log_path=tmp_path / "x.log").start("nobody")
+    started[0].rc = 0
+    done = e.status()
+    assert not done["running"] and done["last"]["rc"] == 0 and done["last"]["host"] == "air"
+    e.start(links=True)
+    assert started[1].argv[-1] == "--refresh-links" and e.stop()["last"]["rc"] == -15
+
+
+def test_no_enroll_starts_while_a_run_is_in_flight(tmp_path):
+    e, started = enroller(tmp_path, runs=[{"run_id": "R7", "pid": 1}])
+    with pytest.raises(jobs.JobError, match="run R7 is in flight"):
+        e.start("air")
+    assert started == []
+
+
+def test_the_background_enrolls_only_where_a_registry_exists_and_only_what_is_owed(tmp_path):
+    e, started = enroller(tmp_path)
+    probes = [{"peer": "m5", "ok": True}, {"peer": "air", "ok": True}]
+    assert e.tick(probes) is None and started == []                        # no registry on this machine: nothing starts by itself
+    Registry(e.registry).put_host({"host": "m5", "device": "mps"})
+    assert e.tick(probes) == ("enroll", "air") and started[0].argv[-3] == "air" and e.what["why"].startswith("background")
+    started[0].rc = 0
+    assert e.tick(probes) == ("enroll", "m5")                              # then the next host; air is not tried again for 6 hours
+    started[1].rc = 0
+    assert e.tick(probes) is None
+    off, none = enroller(tmp_path, background=False)
+    assert off.tick(probes) is None and none == []
+
+
+def test_the_registry_routes_of_the_page(tmp_path):
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers:\n  m5: {host: x, ssh: null, backend: metal}\n")
+    reg = tmp_path / "r.sqlite"
+    srv, url = serve(App(Store(tmp_path / "s.sqlite"), str(peers), probe_interval=0, registry=str(reg)), port=0)
+    try:
+        ok = {"X-Nocturne-Dashboard": "1", "Content-Type": "application/json"}
+        code, body = call(url + "api/registry")
+        d = json.loads(body)
+        assert code == 200 and d["exists"] is False and d["hosts"] == {} and d["enroll"]["running"] is False and d["enroll"]["background"] is False
+        Registry(str(reg)).put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24})
+        d = json.loads(call(url + "api/registry")[1])
+        assert d["exists"] and d["hosts"]["m5"]["badge"] == {"cls": "bad", "text": "No records", "why": "the host has not enrolled"} or d["hosts"]["m5"]["badge"]["cls"] in ("warn", "good")
+        assert call(url + "api/registry/enroll", data={"peer": "nobody"}, headers=ok)[0] == 400
+        assert call(url + "api/registry/enroll", data={"peer": "m5"})[0] == 403                    # the same guard as every POST
+    finally:
+        srv.shutdown()

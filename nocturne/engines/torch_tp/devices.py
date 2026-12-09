@@ -2,7 +2,7 @@
 the dtype a rank computes in and how it holds quantized weights. docs/BACKENDS_TORCH.md.
 Kinds: mps (Metal), cuda, xpu (an Intel GPU through torch.xpu), cpu. A device string may carry an index ("cuda:1").
 A cpu or xpu rank has no memory of its own: it shares the system RAM with the OS (SHARED_RAM).
-Pure except synchronize, memory and place, which take the torch module of the caller (tests pass a stand-in)."""
+Pure except synchronize, memory, place and hardware_id, which take the torch module of the caller (tests pass a stand-in)."""
 KINDS = ("mps", "cuda", "xpu", "cpu")
 BACKEND_DEVICE = {"metal": "mps", "mps": "mps", "cuda": "cuda", "xpu": "xpu", "cpu": "cpu"}
 SHARED_RAM = ("cpu", "xpu")
@@ -41,6 +41,28 @@ def synchronize(device: str, torch=None) -> None:
         t.cuda.synchronize(device)          # the rank's own device: without the argument torch waits for the current one (GPU 0)
     else:
         t.xpu.synchronize(device)
+
+
+def hardware_id(device: str, torch=None, system=None, read=None) -> str | None:
+    """The hardware behind a device string on this host: the GPU name on cuda and xpu, the chip of a Mac, the CPU model
+    elsewhere. None when the OS does not say. A profile is tied to it (nocturne/registry/freshness.py)."""
+    import platform
+    import subprocess
+    k = kind(device)
+    try:
+        if k in ("cuda", "xpu"):
+            t = torch or _torch()
+            return str(getattr(t, k).get_device_name(device)) or None
+        if (system or platform.system()) == "Darwin":
+            text = read("sysctl") if read else subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5).stdout
+            return text.strip() or None
+        text = read("cpuinfo") if read else open("/proc/cpuinfo").read()
+        for line in text.splitlines():
+            if line.lower().startswith("model name"):
+                return line.partition(":")[2].strip() or None
+    except Exception:      # noqa: BLE001 - an id that cannot be read is no id; the device kind is still compared
+        return None
+    return None
 
 
 def process_rss() -> int | None:

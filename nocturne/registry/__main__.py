@@ -1,0 +1,175 @@
+"""The registry from the command line (docs/PLANNER.md section 13.7).
+Usage: python -m nocturne.registry state [HOST] | import-cache [--keep-stale] | enroll HOST [--shapes catalog|KEY,...]
+         [--links online|none] [--refresh-links] [--tracker HOST:PORT] [--paths lan,relay] | check [--out FILE]
+state, import-cache and check run under any Python. enroll needs the engine Python of the coordinator host."""
+import argparse
+import json
+import sys
+import time
+
+from . import compute_hash, freshness
+from .store import DEFAULT_PATH, Registry
+
+
+def state_rows(reg: Registry, hosts=None, now: float | None = None, compute_sha256: str | None = None) -> list:
+    """One dict per host: the inventory in short, every profile, the device summary and every link with its state."""
+    comp, now, out = compute_sha256 or compute_hash(), now or time.time(), []
+    for h in sorted(hosts or reg.names()):
+        st = reg.host_state(h, now, comp)
+        if st is None:
+            out.append({"host": h, "state": "missing", "profiles": [], "links": [], "owed": 0})
+            continue
+        want = reg.wanted(h, comp, now) if st["t"] is not None else {"items": [], "summary": True, "skipped": []}     # no inventory: the device is not known
+        inv = st["inventory"]
+        worst = "stale" if any(p["stale"] for p in st["profiles"]) or st["device_summary_stale"] else "fresh"
+        if want["items"] and not st["profiles"]:
+            worst = "missing"
+        out.append({"host": h, "state": worst, "device": inv.get("device"), "hardware": inv.get("hardware"), "torch": inv.get("torch"),
+                    "power": inv.get("power"), "inventory_age_s": None if st["t"] is None else now - st["t"], "owed": len(want["items"]), "owed_summary": want["summary"],
+                    "skipped": want["skipped"],
+                    "profiles": [{"key": p["key"], "state": freshness.state(p, p["stale"]), "stale": p["stale"], "source": p["source"],
+                                  "age_s": now - (p["measured"] or p["t"])} for p in st["profiles"]],
+                    "device_summary": None if not st["device_summary"] else {"state": freshness.state({}, st["device_summary_stale"]),
+                                                                             "stale": st["device_summary_stale"], "age_s": now - st["device_summary_t"]},
+                    "links": [{"key": k["key"], "state": freshness.state(k, k["stale"]), "stale": k["stale"], "age_s": now - (k["measured"] or k["t"]),
+                               "rtt_ms": k["rtt_ms"], "mb_per_s": k["mb_per_s"], "source": k["source"]} for k in st["links"]]})
+    return out
+
+
+def badge(row: dict) -> dict:
+    """The pill of one host: {"cls", "text", "why"}."""
+    if row["state"] == "missing":
+        return {"cls": "bad", "text": "No records", "why": "the host has not enrolled"}
+    reasons = sorted({r for p in row["profiles"] for r in p["stale"]} | set((row.get("device_summary") or {}).get("stale") or []))
+    ages = [p["age_s"] for p in row["profiles"] if p["age_s"] is not None]
+    if row["state"] == "stale":
+        return {"cls": "warn", "text": "Records stale", "why": "; ".join(reasons) or "the device summary is missing or stale"}
+    owed = row.get("owed") or 0
+    return {"cls": "good", "text": "Records fresh", "why": (f"newest {freshness.age_text(min(ages))}" if ages else "no profile yet")
+            + (f"; {owed} benchmark{'s' if owed != 1 else ''} of the catalog not measured yet" if owed else "")}
+
+
+def state_text(rows: list) -> list:
+    out = []
+    for r in rows:
+        if r["state"] == "missing" and not r.get("device"):
+            out.append(f"{r['host']}: not in the registry")
+            continue
+        out.append(f"{r['host']}: {r['state']}; " + ("no inventory (not enrolled); " if r["inventory_age_s"] is None else
+                   f"{r.get('device')} ({r.get('hardware') or 'no hardware id'}), torch {r.get('torch')}, "
+                   f"power {r.get('power') or 'unknown'}; inventory {freshness.age_text(r['inventory_age_s'])}; ") +
+                   f"{r['owed']} profile{'s' if r['owed'] != 1 else ''} owed" + (", device summary owed" if r["owed_summary"] else ""))
+        for p in r["profiles"]:
+            out.append(f"  profile {p['key']}: {p['state']}, {freshness.age_text(p['age_s'])}, from {p['source']}"
+                       + (f" ({'; '.join(p['stale'])})" if p["stale"] else ""))
+        d = r["device_summary"]
+        out.append("  device summary: " + ("missing" if d is None else f"{d['state']}, {freshness.age_text(d['age_s'])}"
+                                            + (f" ({'; '.join(d['stale'])})" if d["stale"] else "")))
+        for k in r["links"]:
+            out.append(f"  link to {k['key'].replace('|', ' on ')}: {k['state']}, {freshness.age_text(k['age_s'])}, "
+                       f"round trip {k['rtt_ms']:.2f} ms, {k['mb_per_s']:.1f} MB/s" if k["rtt_ms"] is not None and k["mb_per_s"] is not None
+                       else f"  link to {k['key']}: {k['state']}")
+        for s in r.get("skipped") or []:
+            out.append(f"  skipped {s['shape_key']} ({s['mode']}): {s['why']}")
+    return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--registry", default=DEFAULT_PATH)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("state")
+    s.add_argument("host", nargs="?")
+    s.add_argument("--json", action="store_true")
+    i = sub.add_parser("import-cache")
+    i.add_argument("--keep-stale", action="store_true", help="write a stale profile as a readable row; every read then marks it stale")
+    i.add_argument("--cache-root", default=None)
+    e = sub.add_parser("enroll")
+    e.add_argument("host", nargs="?")
+    e.add_argument("--shapes", default="catalog", help="catalog, or shape keys comma separated")
+    e.add_argument("--links", choices=["online", "none"], default="online")
+    e.add_argument("--refresh-links", action="store_true", help="no fixed test: the links of every online pair, one pair at a time")
+    e.add_argument("--tracker", default=None, help="HOST:PORT of the tracker, for a host behind an agent")
+    e.add_argument("--paths", default=None, help="with --tracker: the path types to probe (default lan,relay; mapped and reverse ask a router)")
+    e.add_argument("--peers", default="~/.nocturne/peers.yaml")
+    e.add_argument("--no-contend", action="store_true")
+    e.add_argument("--budget-s", type=float, default=None, help="no benchmark starts after this many seconds (default 300); 0: the whole "
+                   "catalog, however long it takes. What is left stays owed and an estimate serves it")
+    c = sub.add_parser("check", help="the leave one out check of the estimate, per host")
+    c.add_argument("--out", default=None)
+    a = ap.parse_args(argv)
+    reg = Registry(a.registry)
+    log = lambda *x: print(*x, flush=True)      # noqa: E731
+    if a.cmd == "state":
+        rows = state_rows(reg, [a.host] if a.host else None)
+        print(json.dumps(rows, indent=1) if a.json else "\n".join(state_text(rows)) or "the registry is empty")
+        return 0
+    if a.cmd == "import-cache":
+        from . import enroll
+        res = enroll.import_cache(reg, a.cache_root or enroll.CACHE_ROOT, keep_stale=a.keep_stale, log=log)
+        print(f"import-cache: {len(res['kept'])} fresh, {len(res['stale'])} stale ({'kept and marked' if a.keep_stale else 'not kept'}), "
+              f"{len(res['skipped'])} skipped, {res['links']} links")
+        return 0
+    if a.cmd == "check":
+        from .estimate import gate, leave_one_out
+        from .catalog import DEFAULT_MODE
+        shapes, out = reg.shapes(), {}
+        for h in reg.names():
+            rec = {k: (shapes[k], p) for (k, m), p in reg.host_profiles(h).items() if m == DEFAULT_MODE and k in shapes}
+            rows = leave_one_out(rec, reg.device_summary(h))
+            out[h] = {"rows": rows, "gate": gate(rows), "by_family": {f: gate(rows, family=f) for f in ("plain", "quant")}, "shapes": len(rec),
+                      "summary": reg.device_summary(h) is not None}
+            said = lambda g: (f"median absolute error of decode_ms {g['median_abs_error'] * 100:.1f} percent over {g['n']} estimate{'s' if g['n'] != 1 else ''}: "
+                              + (f"meets the gate of {g['limit'] * 100:.0f} percent" if g["ok"] else f"fails the gate ({g['limit'] * 100:.0f} percent, "
+                                 f"at least {g['min_n']} estimates)")) if g["n"] else "no estimate possible"
+            print(f"{h}: {len(rec)} shapes, all: " + said(out[h]["gate"]))
+            for f, words in (("plain", "unquantized shapes"), ("quant", "quantized shapes")):
+                print(f"  {words}: " + said(out[h]["by_family"][f]) + ". An estimate of such a shape is marked "
+                      + ("estimated" if out[h]["by_family"][f]["ok"] else "estimated, low confidence"))
+            for r in rows:
+                print(f"  {r['shape_key']}: decode {r['decode_ms']:.3f} ms, " + (f"estimated {r['est_decode_ms']:.3f} ({r['decode_error'] * 100:+.1f} percent); "
+                      f"prefill {r['prefill_ms']:.4f}, estimated {r['est_prefill_ms']:.4f}" if "est_decode_ms" in r else f"no estimate: {r['error']}"))
+        if a.out:
+            with open(a.out, "w") as f:
+                json.dump(out, f, indent=1)
+        return 0
+    from ..engines.torch_tp.launch import load_peers
+    from . import enroll
+    peers = load_peers(a.peers)
+    if a.refresh_links:
+        res = enroll.refresh_links(reg, peers, log)
+        print(f"refresh-links: {len(res['pairs'])} pairs in {res['s']:.1f} s" + (f"; failed: {res['failed']}" if res["failed"] else ""))
+        return 0
+    if not a.host:
+        ap.error("enroll needs a host name")
+    only = None if a.shapes == "catalog" else {k for k in a.shapes.split(",") if k}
+    budget = enroll.BUDGET_S if a.budget_s is None else (a.budget_s or None)
+    known = peers.get("peers") or {}
+    tracker = None
+    if a.tracker:
+        from ..net.client import Tracker, parse
+        tracker = parse(a.tracker)
+    if a.host in known and not known[a.host].get("agent"):
+        res = enroll.enroll_shell(reg, a.host, known[a.host], log, only, not a.no_contend, budget_s=budget)
+    elif tracker is not None:
+        res = enroll.enroll_agent(Tracker(*tracker), reg, a.host, log, only, not a.no_contend, budget_s=budget)
+    else:
+        print(f"enroll: {a.host} is not a LAN host of {a.peers}; for a host behind an agent give --tracker HOST:PORT")
+        return 2
+    lk = enroll.enroll_links(reg, a.host, peers, log, tracker=tracker, peers_path=a.peers, paths=a.paths or enroll.AGENT_PATHS) \
+        if a.links == "online" else {"links": [], "failed": {}, "s": 0.0}
+    ok = [p for p in res["profiles"] if p.get("ok")]
+    print(f"enroll {a.host} ({res['how']}): inventory {res['inventory_s']:.1f} s; {len(ok)} profiles {sum(p.get('s') or 0 for p in ok):.1f} s"
+          + (f", {len(res['profiles']) - len(ok)} failed" if len(ok) < len(res["profiles"]) else "")
+          + f"; device summary {'%.1f s' % res['summary_s'] if res['summary_s'] is not None else 'not owed'}; "
+          f"links to {', '.join(lk['links']) or 'no host'} {lk['s']:.1f} s; total {res['s'] + lk['s']:.1f} s"
+          + (f"; {len(res['left'])} benchmarks left for a later enroll (--budget-s 0 runs them all)" if res.get("left") else ""))
+    for s_ in res["skipped"]:
+        print(f"  skipped {s_['shape_key']} ({s_['mode']}): {s_['why']}")
+    for h, why in lk["failed"].items():
+        print(f"  no link to {h}: {why}")
+    return 0 if len(ok) == len(res["profiles"]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

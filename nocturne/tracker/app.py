@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from ..net import orders as order_rules
 from ..net.ladder import address_kind
+from ..registry import compute_hash
 from ..registry.store import PATHS, Registry
 
 POLL_S, GONE_S = 25.0, 90.0
@@ -131,15 +132,21 @@ class State:
                         "agent_state": (lv or {}).get("state") or {}})
         return out
 
-    def wanted(self, host: str) -> list:
-        """Fixed test items of the catalog this host has no fresh record for."""
-        out = []
+    def wanted(self, host: str) -> tuple:
+        """(fixed test items this host has no fresh record for, whether its device summary is owed). The items are the
+        shapes of the registry's catalog in every mode of the host, and the items of --catalog (docs/PLANNER.md 13.6)."""
+        comp = compute_hash()
+        from ..registry.enroll import cheapest_first
+        owed = self.reg.wanted(host, comp)
+        out, inv = cheapest_first(owed["items"], self.reg.device_summary(host)), self.reg.hosts().get(host)
+        have = {(i["shape_key"], i["mode"]) for i in out}
         for item in self.catalog:
-            got = self.reg.get_profiles([host], item["shape_key"], [item.get("mode") or "default"]).get(host)
-            rec = (got or {}).get(item.get("mode") or "default")
-            if rec is None or self.reg.stale_reasons(rec["_t"]):
+            mode = item.get("mode") or "default"
+            got = self.reg.get_profiles([host], item["shape_key"], [mode]).get(host)
+            rec = (got or {}).get(mode)
+            if (item["shape_key"], mode) not in have and (rec is None or self.reg.stale_reasons(rec, compute_sha256=comp, inventory=inv)):
                 out.append(item)
-        return out
+        return out, owed["summary"] and bool(self.reg.shapes() or self.catalog)
 
     # ---- orders ------------------------------------------------------------------------------------------------------
     def give(self, host: str, op: str, args: dict, ttl_s: float = 120.0) -> dict:
@@ -234,7 +241,9 @@ def build_app(st: State) -> FastAPI:
                          "state": b.get("state") if isinstance(b.get("state"), dict) else {}}
         if first:
             st.log(f"[tracker] {host} announced from {observed}")
-        return {"ok": True, "observed": observed, "poll_s": st.poll_s, "gone_s": st.gone_s, "want": st.wanted(host), "tracker_time": now}
+        want, want_summary = st.wanted(host)
+        return {"ok": True, "observed": observed, "poll_s": st.poll_s, "gone_s": st.gone_s, "want": want, "want_summary": want_summary,
+                "tracker_time": now}
 
     @app.post("/api/heartbeat")
     async def heartbeat(request: Request):
@@ -442,6 +451,12 @@ def build_app(st: State) -> FastAPI:
         if s is None:
             raise HTTPException(404, "no such host")
         return s
+
+    @app.get("/api/registry/state")
+    async def reg_state(host: str | None = None):
+        """Every host of the registry with the state of its records: fresh, stale with the rule, or missing."""
+        from ..registry.__main__ import badge, state_rows
+        return {"hosts": [dict(r, badge=badge(r)) for r in state_rows(st.reg, [_host(host)] if host else None)], "tracker_time": time.time()}
 
     @app.get("/api/registry/history/{host}")
     async def reg_history(host: str, limit: int = 100):

@@ -11,7 +11,8 @@ It is a first step toward a service that wraps the project. It is not the tracke
 .venv/bin/python -m nocturne.dashboard
 ```
 
-Then open http://127.0.0.1:8095/. Flags: `--port`, `--host`, `--peers`, `--probe-interval` (seconds, 0 turns the probes off), `--state`.
+Then open http://127.0.0.1:8095/. Flags: `--port`, `--bind` (the address to listen on, default `127.0.0.1`; `--host` is the older name of the same flag), `--peers`, `--probe-interval` (seconds, 0 turns the probes off), `--state`, `--registry` (the registry file, default `~/.nocturne/registry.sqlite`), `--no-enroll` (no background enroll).
+`--bind` takes one address chosen on purpose. Every spelling of all addresses (`0.0.0.0`, `::`, empty) is refused: the page starts processes and has no sign-in (ADR-009).
 The server loads its Python code once, at start. After the code changes, a copy that is still running is an older copy: the command says so and names its pid. Add `--restart` to stop that copy and take its place. With the same code running, the command only prints the address.
 In Claude Code the launch configuration `dashboard` starts the same server.
 
@@ -23,7 +24,7 @@ No new tool was added, so `docs/LEARNING_RESOURCES.md` has no new entry.
 | page | what it shows | where the data comes from |
 |---|---|---|
 | Overview | Machines reachable, runs, tokens, the largest model completed. Runs per day, runs per machine, where a decode step goes per machine, and one panel per model that compares one machine with many for each split | the run index and the probe store |
-| Workers | Every peer of `peers.yaml`, split into available and not available. Address, GPU, memory, torch version, the last join report, a reachability strip, the runs it took part in | `peers.yaml`, `~/.nocturne/join/*.txt`, the probe store, the run index |
+| Workers | Every peer of `peers.yaml`, split into available and not available. Address, GPU, memory, torch version, the last join report, a reachability strip, the runs it took part in, the state of its registry records and the button "Enroll now" | `peers.yaml`, `~/.nocturne/join/*.txt`, the probe store, the run index, the registry |
 | Connect a device | Four steps: start the receiver, run one command on the new machine, pick the report, add the machine to the peer list | `scripts/16_join_apply.py` (invite, listen, apply) |
 | New run | Choose a model of this machine and the machines to use. The engine decides the split and shows why. Write prompts or take the evaluation set, see a time estimate, start. A panel follows the run in flight. A placement file written by hand can be used instead | `~/models`, `nocturne/placement`, the engine planner, `hybrid_run` |
 | Runs | Every recorded run, with filters. A run page shows the machines and the split, the time per decode step per rank, memory, shipped weights, every prompt with its answer, and the files of the run | `record.json`, `job.json`, `coordinator.log` of each run folder |
@@ -58,16 +59,46 @@ The history starts when the dashboard first runs, and it has holes when the dash
 
 This is not the tracker of ADR-008. The peer list is still the static `peers.yaml`. The probe history lives on the operator only.
 
+## The registry on the page (session 14)
+
+The registry of `docs/PLANNER.md` section 13 holds the compute profiles and the links a plan reads. The page shows it and keeps it fresh. Code: `nocturne/dashboard/regview.py`.
+
+**Workers page.** Every machine has a badge:
+
+| badge | meaning |
+|---|---|
+| Records fresh | every profile and the device summary pass the stale rules. The text beside it gives the age of the newest profile and how many benchmarks of the catalog are not measured yet |
+| Records stale | a profile or the device summary breaks a rule. The text names the rule: the compute code changed, torch changed, the device changed, older than 30 days |
+| No records | the machine has not enrolled |
+
+Under the badge, "Registry" opens the list: every profile with its state, age and source, the device summary, and every link with its state, age, round trip and rate. A link is stale after 6 hours.
+"Enroll now" runs the fixed test on that machine: `python -m nocturne.registry enroll NAME --budget-s 0` in the engine Python, as a child process of the dashboard. The box at the top of the page shows its log and a Stop button. One enroll runs at a time. No run and no plan starts while it runs, and it does not start while a run is in flight: it would time the machines the run is measuring.
+
+**In the background.** After every round of reachability probes the page looks at the registry. A machine that answers and has stale or missing records, or benchmarks of the catalog still owed, is enrolled, one machine at a time, and not again within 6 hours. Every 30 minutes the links of the online pairs are probed again (`enroll --refresh-links`). Neither starts while a run is in flight. Neither happens on a machine that has no registry file yet: the first enroll is always asked for by a person. `--no-enroll` turns both off. `--probe-interval 0` turns them off too.
+
+**Connect a device.** After Apply the page enrolls the new machine (300 s of benchmarks) and shows the progress. The rest of the catalog follows in the background.
+
+**New run page.** A plan reads the registry, so it appears after the checks at request time and not after a benchmark. Beside "Fits" a badge says where the numbers came from:
+
+| badge | meaning |
+|---|---|
+| from registry, N minutes old | every profile was read from the registry. N is the age of the oldest one. The badge turns yellow when a record that was read is stale |
+| estimated | a machine has no profile of this model shape; the planner estimated it from the device summary and the machine's other profiles. The shape is measured in the background |
+| estimated, low confidence | the same, and the estimate of that machine did not pass its check (`docs/PLANNER.md` section 13.4). A callout says so beside the chosen layout |
+| measured now | a machine with no record at all was measured for this plan |
+
+Under the table, "Where the numbers come from" lists every machine and every pair with its source, its age and the stale rule that applies.
+
 ## The partition planner on the New run page
 
 Since session 12 the New run page asks the partition planner of `docs/PLANNER.md`. It is the same code as `python -m nocturne.engines.torch_tp plan --auto` and `hybrid_run --auto`.
 
 - You choose a model, tick machines, set a budget per machine, the context length and K (requests in flight, 1 to 4). Then you press Plan.
-- The page does not plan on every change. Every plan probes the links between the machines. The server makes one plan at a time and refuses a plan while a run is in flight: the probe and the profile would disturb what that run measures, and the link probe uses one port. It also refuses to start a run while a plan is being made. One lock covers both, so a second browser tab cannot slip in between. The first plan on a machine also times a layer there, about a minute. That profile is cached for 7 days.
+- The page does not plan on every change. A plan asks every machine a few cheap things (reachable, free memory, power, one round trip per pair; `docs/PLANNER.md` section 13.5) and probes a link again only when its record is old or its round trip moved. The server makes one plan at a time and refuses a plan while a run is in flight: a probe would disturb what that run measures. It also refuses to start a run while a plan is being made. One lock covers both, so a second browser tab cannot slip in between. Before session 14 every plan probed every link and the first plan on a machine timed a layer there for about a minute; a machine with no record at all is still measured that way.
 - The server runs `plan --auto` with the engine Python (`nocturne/dashboard/planner.py`). The plan files go to `~/.nocturne/dashboard/jobs/plans/<plan id>/`. The newest 30 plans are kept.
 - The page shows the chosen layout, the predicted rate, the time per token of one request, the mean time to the first token, the bytes per token, and the table of every layout the planner compared with the reason each one was not chosen.
 - The rule is the planner's rule: the smallest group of machines that holds the model, always with this machine, and inside it the highest predicted token rate at the K asked. "Allow more machines than needed" is off by default and is for experiments.
-- Start run starts `hybrid_run --auto` with the same request and the link numbers of the plan shown (`--links`). The compute profiles come from the cache. The run writes `placement_auto.yaml` and the plan table into its own folder, runs with `--slots K`, and records `prediction`, `profile` and `planner`.
+- Start run starts `hybrid_run --auto` with the same request and the link numbers of the plan shown (`--links`). The compute profiles come from the registry. The run writes `placement_auto.yaml` and the plan table into its own folder, runs with `--slots K`, and records `prediction`, `profile` and `planner`.
 - The run card of such a run has the section "Predicted against measured". The planner predicts the rate for the standard workload. A run on your own prompts is compared per token only (compute per token per machine, bytes per token), and the card says so.
 - The predictions are those of a cost model whose backtest gate failed on tensor parallel groups (`experiments/session12_planner/BACKTEST.md`). Read the table as a ranking with stated limits, not as a promise.
 
@@ -175,6 +206,7 @@ nocturne/dashboard/
   planner.py      the partition planner for the page: one `plan --auto` call, its table, the request of the run
   launch_run.py   the process the page starts: hybrid_run with an optional prompt list
   join.py         wrapper around scripts/16_join_apply.py
+  regview.py      the registry for the page: state and badges, Enroll now, the background enroll and link refresh
   store.py        SQLite: probe history and the runs the page started
   static/         index.html, app.css, app.js, charts.js (no library, no build step)
 nocturne/placement/
@@ -189,10 +221,11 @@ The API functions return plain dictionaries, so moving the HTTP layer to FastAPI
 
 Deferred by ADR-009, not forgotten. The page has no sign-in. It can start processes on every joined machine and edit `~/.ssh/config` and `peers.yaml`.
 
-- It binds `127.0.0.1` by default. `--host` takes one address chosen on purpose. `0.0.0.0` is refused.
+- It binds `127.0.0.1` by default. `--bind` (or `--host`) takes one address chosen on purpose. `0.0.0.0` is refused.
 - Every request must carry the Host the server was started on. A POST also needs the header `X-Nocturne-Dashboard`, which a page of another site cannot send.
 - Run files are served only from `experiments/*/runs/*`, and only `.html`, `.json`, `.log`, `.csv`, `.yaml`, `.txt`.
 - Comparison files are served only from `experiments/dashboard/compare/<12 hex digits>/`, and only the five files the report writes. A compare request takes 2 to 60 run ids, and each must be a run of the index.
+- An enroll and a plan open a link probe: a listener on the far machine's own address, port 50070 to 50078, for one connection, without authentication.
 - The receiver of the join step is the join tool's own. It binds the LAN address on port 50079 and has no authentication. Use it only on a network you trust (`docs/JOIN.md`).
 
 ## Not done yet
