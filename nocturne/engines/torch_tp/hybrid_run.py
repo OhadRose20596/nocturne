@@ -151,9 +151,10 @@ def host_state(peer: dict, local: bool, osname: str, has_cuda: bool, run=None, l
 TIMESYNC = "-m nocturne.bench.probes.timesync --json --samples 4"
 # session 13: named in a record only when they are set, so the record of a run without them is the record of before
 S13_ARGS = {"resident": None, "compute_dtype": None, "ram_fraction": None, "os_reserve_gib": None, "allow_battery": False,
-            "host_probe": False,
-            # session 14, net mode (docs/INTERNET.md): the same rule
-            "tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None}
+            "host_probe": False}
+# session 14, net mode (docs/INTERNET.md): the same rule
+S14_ARGS = {"tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None}
+OPTIONAL_ARGS = {**S13_ARGS, **S14_ARGS}
 
 
 def model_shape(op, auto, log) -> dict | None:
@@ -172,9 +173,9 @@ def model_shape(op, auto, log) -> dict | None:
 
 
 def record_args(a) -> dict:
-    """The arguments of a run as its record holds them: the planner's only with --auto, the ones of session 13 only
-    when they differ from their default. A run that uses neither has the args of before."""
-    return {k: v for k, v in vars(a).items() if (getattr(a, "auto", False) or k not in PLANNER_ARGS) and (k not in S13_ARGS or v != S13_ARGS[k])}
+    """The arguments of a run as its record holds them: the planner's only with --auto, the ones of sessions 13 and 14
+    only when they differ from their default. A run that uses neither has the args of before."""
+    return {k: v for k, v in vars(a).items() if (getattr(a, "auto", False) or k not in PLANNER_ARGS) and (k not in OPTIONAL_ARGS or v != OPTIONAL_ARGS[k])}
 
 
 def _probe(op, h: str, args: list, run=None, timeout: float = 300.0) -> dict:

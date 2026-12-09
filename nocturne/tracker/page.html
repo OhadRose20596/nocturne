@@ -20,7 +20,7 @@ code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 <section><h2>Workers</h2><div class="scroll"><table id="hosts"><thead><tr><th>Host</th><th>State</th><th>Last seen</th><th>Seen from</th><th>Reach</th><th>Machine</th><th>Agent</th></tr></thead><tbody></tbody></table></div>
 <p class="sub" id="hostnote"></p></section>
 <section><h2>Live run</h2><div id="live" class="sub">No run in flight.</div></section>
-<section><h2>Runs</h2><div class="scroll"><table id="runs"><thead><tr><th>Run</th><th>When</th><th>Model</th><th>Outcome</th><th class="num">ms per token</th><th>Pages</th></tr></thead><tbody></tbody></table></div>
+<section><h2>Runs</h2><div class="scroll"><table id="runs"><thead><tr><th>Run</th><th>When</th><th>Model</th><th>Outcome</th><th class="num">ms per decode step</th><th>Pages</th></tr></thead><tbody></tbody></table></div>
 <p class="sub" id="runnote"></p></section>
 <section><h2>Join as a worker</h2><p class="sub">Paste this line into a terminal on a Mac or a Linux machine. It installs under <code>~/.nocturne</code> only. The same line with <code>--leave</code> removes everything.</p>
 <p><code id="joinline"></code></p><p><code id="leaveline"></code></p></section>
@@ -48,8 +48,8 @@ async function tick() {
 }
 async function runs() {
   try { const d = await get("/api/view/runs");
-    $("#runs tbody").innerHTML = d.runs.map(r => { const pages = (r.files || []).filter(f => f.endsWith(".html")).map(f => `<a href="/view/files/${encodeURIComponent(r.session)}/${encodeURIComponent(r.run_id)}/${encodeURIComponent(f)}">${esc(f.replace(".html", ""))}</a>`).join(" ");
-      return `<tr><td><b>${esc(r.run_id)}</b><div class="sub">${esc(r.session)}</div></td><td>${ago(r.ts)}</td><td>${esc(r.model_name || r.model)}</td><td>${esc(r.outcome)}</td><td class="num">${r.ms_per_step != null ? Number(r.ms_per_step).toFixed(1) : ""}</td><td>${pages}</td></tr>`; }).join("") || `<tr><td colspan="6" class="sub">${esc(d.note || "No runs.")}</td></tr>`;
+    $("#runs tbody").innerHTML = d.runs.map(r => { const pages = (r.pages || []).map(f => `<a href="/view/files/${encodeURIComponent(r.session)}/${encodeURIComponent(r.run_id)}/${encodeURIComponent(f)}">${esc(f.replace(".html", "").replace("_", " "))}</a>`).join(" ");
+      return `<tr><td><b>${esc(r.run_id)}</b><div class="sub">${esc(r.session)}</div></td><td>${ago(r.ts)}</td><td>${esc(r.model)}<div class="sub">${esc(r.mode || "")} on ${esc((r.hosts || []).join(", "))}</div></td><td>${esc(r.outcome)}</td><td class="num">${r.ms_per_step != null ? Number(r.ms_per_step).toFixed(1) : ""}</td><td>${pages}</td></tr>`; }).join("") || `<tr><td colspan="6" class="sub">${esc(d.note || "No runs.")}</td></tr>`;
   } catch (e) { $("#runnote").textContent = String(e); }
 }
 tick(); runs(); setInterval(tick, 3000); setInterval(runs, 30000);

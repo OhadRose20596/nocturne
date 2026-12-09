@@ -1,6 +1,17 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-07. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-09. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## State on 2026-12-09 (session 14, part 0: runs over the internet, built and tested on the M5 only)
+
+1. The work prompt is `experiments/session14_trust/03_INTERNET.md`. Sections 0 to 2 are done: the design (`docs/INTERNET.md`), the code, the tests. **Section 3, the runs between two homes, has not started.** Nothing has crossed a home router yet.
+2. New: a tracker (`python -m nocturne.tracker`), a worker agent with outbound connections only (`python -m nocturne.worker_agent`), a connectivity ladder per link (lan, mapped, reverse, relay), a relay inside the tracker, port mapping (UPnP, NAT-PMP, by hand), `hybrid_run --tracker HOST:PORT [--paths ...] [--ship-only]`, a link profile per path type (`python -m nocturne.net.netlinks`), one command to join and to leave (`docs/GUEST_JOIN.md`), a read only page on the tracker's port.
+3. A run without `--tracker` sends the same frames and bytes as commit 580f79d (`VERIFY_INTERNET.md` section 3). The engine hash changed, so every host needs `git pull` before its next run.
+4. Decisions: ADR-005 is superseded and ADR-009 accepted with an amendment (no VPN, security deferred). **ADR-010 (tracker, agent, ladder) is proposed and waits for Ohad and Lior.**
+5. Not built: TCP hole punching, PCP. Not run: any real router mapping, Linux, WSL2, a second home. The operator of a net mode run must sit on the tracker's machine.
+6. Found on the M5: its default route goes through a VPN tunnel while the work VPN is on; the macOS application firewall blocks incoming connections to an unsigned Python, so the `lan` step fails after 3 s and the link falls to the relay; `~/.nocturne/peers.yaml` gives m5 a bind address of an old hotspot.
+7. Before section 3: the Codex review (`REVIEW_REQUEST_CODEX_INTERNET.md`), a forwarded port for the tracker on Ohad's router, and Ohad's word on asking real routers for mappings.
+8. Records: `experiments/session14_trust/VERIFY_INTERNET.md`; `experiments/RESULTS.md`, the section of 2026-12-09 (function checks on loopback, not result rows).
 
 ## State on 2026-12-07, 00:45 (session 13, part 2, not complete)
 

@@ -1,7 +1,7 @@
 # Runs over the internet: tracker, worker agent, the connectivity ladder
 
-Status: design written on 2026-12-09, before the code (session 14, part 0, `experiments/session14_trust/03_INTERNET.md`).
-Section 12 says what is built and what is tested. Decisions: ADR-009 (accepted 2026-12-09, no VPN) and ADR-010 (proposed).
+Status: design written on 2026-12-09, before the code (session 14, part 0, `experiments/session14_trust/03_INTERNET.md`). The page was corrected the same day to what was built.
+Section 12 says what is built and what is tested. Nothing here has run between two homes yet. Decisions: ADR-009 (accepted 2026-12-09, no VPN) and ADR-010 (proposed).
 A run on one LAN does not use anything on this page. It sends the frames and bytes it sent before.
 
 Security is deferred by ADR-009, not forgotten. Every port named here accepts any peer that knows a job token. Nothing is encrypted. Nobody is authenticated. Section 11 lists what that means.
@@ -44,7 +44,7 @@ HTTP API (JSON):
 | path | who | what |
 |---|---|---|
 | `POST /api/announce` | agent | Host inventory, agent version, code hashes, the addresses the agent sees (LAN, gateway, mapped public address), its NAT guess. The answer holds the address the tracker saw, the settings, and which records are stale |
-| `GET /api/orders?host=H&wait=25` | agent | A long poll. It is the heartbeat. It returns the orders for this host, or nothing after `wait` seconds |
+| `POST /api/orders/poll` | agent | A long poll. It is the heartbeat. It returns the orders for this host, or nothing after the wait. The body names the orders the agent is working on |
 | `POST /api/heartbeat` | agent | The same sign of life without asking for orders |
 | `POST /api/orders/{id}/result` | agent | The result of an order |
 | `GET /api/hosts` | anyone | Every host with its state: `online` or `gone`. A gone host stays in the list |
@@ -53,9 +53,12 @@ HTTP API (JSON):
 | `/api/registry/...` | agent writes, anyone reads | The registry of `01_BUILD.md` part A: hosts, profiles, device summaries, links per path type |
 | `PUT /api/blobs/{job}/{host}`, `GET` | agent with the job token; the tracker host | The run files of a remote host, as one tar file |
 | `GET /join`, `GET /dist/nocturne.tar.gz` | anyone | The join script with this tracker's address filled in, and the code it installs |
-| `GET /`, `/api/runs`, `/api/peers`, `/files/...` | anyone | The read only pages of the dashboard, section 10 |
+| `GET /`, `/api/view/active`, `/api/view/runs`, `/view/files/{session}/{run}/{page}.html` | anyone | The read only page, section 10 |
+| `GET /api/whoami` | anyone | The address the tracker sees the caller at, and whether the caller is the tracker host |
 
-"The tracker host only" means the request came from the loopback address of the tracker's machine. The tracker knows the real peer of every HTTP request, because its own front end accepted the connection.
+"The tracker host only" means the request came from a loopback address of the tracker's machine, or from the address the tracker is bound to. The tracker knows the real peer of every HTTP request, because its own front end accepted the connection.
+
+**Orders are not lost and not run twice.** Only the newest poll of a host takes orders. An older poll that is still open (a connection that may be dead) is answered with `superseded`. An order that was handed out and that the agent does not name as running in a later poll is queued again after 5 s. The agent keeps the ids it has taken and never runs one a second time. An order that no agent takes ends as `expired` after its time to live (120 s by default).
 
 Settings, all on the command line:
 
@@ -66,6 +69,12 @@ Settings, all on the command line:
 | `--relay-cap-gib` | 64 | bytes one job may pass through the relay, both directions together. 0 is no cap |
 | `--pair-s` | 600 | how long a relay connection waits for its other half |
 | `--registry` | `~/.nocturne/registry.sqlite` | the SQLite file |
+| `--port` | 50080 | the one port |
+| `--public` | none | `HOST:PORT` under which the outside reaches the tracker. The join script and the page print it. Without it they print the address of the request |
+| `--blob-dir` | `~/.nocturne/tracker_blobs` | where the run files of remote hosts wait for the operator |
+| `--catalog` | none | a JSON list of `{shape_key, mode, shape}`: the shapes of the fixed test. An agent is asked for every one the registry lacks or holds stale |
+
+When `--bind` is not a loopback address the tracker also listens on `127.0.0.1`, so the operator on the same machine always reaches it.
 
 **Where it runs now.** On the M5 at Ohad's home, with one port forwarded on the home router by hand, or by UPnP. That is the only port of the system that must face the internet. Later it moves to a public host. The address is a setting everywhere.
 
@@ -82,7 +91,10 @@ Settings, all on the command line:
 | `fixed_test` | profile the shapes it is given, post them |
 | `probe_link` | open one link to a named peer over one path type and measure it (section 8) |
 | `preflight` | engine hash, torch version, clock offset, power, free disk |
-| `start_rank` | ask the router for the rank's port, start one rank process, answer with its addresses |
+| `host_probe` | RAM, power and frequency of the host (the probe of session 13) |
+| `map_ports` | ask the router for the ports of a run, answer with the public address of each or the reason there is none |
+| `unmap_ports` | remove such mappings |
+| `start_rank` | start one rank process with the engine Python, answer with its pid and its first log lines |
 | `status` | which processes of a run are alive, the last lines of their logs |
 | `stop_run` | end every process of a run, remove its port mappings |
 | `collect` | pack the run files of this host and upload them to the tracker |
@@ -90,8 +102,12 @@ Settings, all on the command line:
 
 There is no order that runs a shell command.
 
-4. When the connection drops it tries again by itself: after 1 s, then 2, 4, up to 60 s.
+4. When the connection drops it tries again by itself: after 1 s, then 2, 4, up to 60 s. Then it announces again.
 5. It logs to `~/.nocturne/agent/agent.log`. Its state (pid, port mappings) is in `~/.nocturne/agent/`.
+6. `--no-map`, or `"map_ports": false` in `~/.nocturne/agent/config.json`, means the agent never asks its router for a mapping. The same file holds mappings made by hand: `"mapped": {"50071": ["84.1.2.3", 40071]}`.
+7. A rank may listen only on loopback and on the host's own addresses. The agent refuses any other listen address. It always uses its own tracker address, not one an order names.
+
+The model weights of an agent host are always shipped. Such a host needs no model file.
 
 **WSL2.** Outbound connections work in the default NAT mode, so the agent, the relay path and a reverse dial out of WSL2 need no mirrored mode.
 A mapped port does need it. In NAT mode the WSL machine sits behind a second, virtual NAT inside Windows. The router's discovery messages do not reach it, and a port mapped to the Windows address is not passed on to WSL without `netsh portproxy` and a firewall rule, both of which need an administrator. In mirrored mode WSL shares the Windows interfaces and a mapping can work. Status of this answer: from the Microsoft documentation and from how the join tool already treats WSL2 (`docs/JOIN.md`). It was not run on a WSL2 host in this part.
@@ -101,7 +117,7 @@ A mapped port does need it. In NAT mode the WSL machine sits behind a second, vi
 Like BitTorrent's handshake with its info hash. The first frame on every connection of an internet run is a HELLO frame whose JSON holds the job id, the job token and the link id.
 
 - The job id is the run tag.
-- The job token is 32 random bytes in hex, made by the operator for one run. The operator registers it at the tracker. An agent gets it in the `start_rank` order. It is in the PLAN frame too.
+- The job token is 32 random bytes in hex, made by the operator for one run. The operator registers it at the tracker. An agent gets it in the `start_rank` order and keeps it in a file only its user can read, which is removed with the run. A rank on a shell host reads it from such a file too. The token is not in the PLAN frame and not in the run folder.
 - The link id names the two ends: `c3` is the control link of rank 3, `d1.2` the data link between ranks 1 and 2.
 
 A listener, or the relay, reads that first frame with a size limit of 4096 bytes and a time limit of 10 s, before it reads anything else. It drops a connection whose first frame is not a HELLO, is too long, names another job, or carries another token. It answers a good one with a HELLO frame that says `ok`.
@@ -151,7 +167,10 @@ This is the idea of ICE (a path that always works first, then a better one), wit
 
 The agent asks the router, in this order: UPnP IGD (with `miniupnpc`), then NAT-PMP (our own client, RFC 6886). A router that answers neither gives "no mapping" in the record. A mapping made by hand is read from the agent's config and is never removed by the agent.
 
-- A mapping is asked for when a rank starts or a probe needs it, for that one port, with a lease of 2 hours.
+- A mapping is asked for before the ranks of a run start (order `map_ports`), or when a probe of the `mapped` step needs it, for the ports of that run, with a lease of 2 hours. It is asked only when the step `mapped` or `reverse` is on.
+- The operator's own machine has no agent in the way. Its ranks' ports are mapped by the operator process itself, with the same code, and removed when the run ends.
+- A host reached over ssh has only the mappings made by hand in `peers.yaml` (`mapped: {port: [address, port]}`).
+- `hybrid_run --paths lan,relay` asks no router for anything.
 - The agent renews at half the lease.
 - It removes the mapping when the run ends or the agent stops.
 - It writes every mapping it holds to `~/.nocturne/agent/mappings.json`. After a crash the next start removes what that file lists.
@@ -159,14 +178,16 @@ The agent asks the router, in this order: UPnP IGD (with `miniupnpc`), then NAT-
 
 ## 9. The planner and the record
 
-- A link is measured per path type. `probe_link` forces one path and runs the engine's own link probe on it. The registry stores `(a, b, path)` with round trip and rate.
-- The planner takes, for every pair, the first path in ladder order that the registry holds. The plan table has a line per pair: the path and its rate. A relayed pair gets a warning.
-- `record.json` gains `network.paths`: per pair the path used, the time of every ladder step, the bytes, and for a relayed pair the relay's own counters.
-- The run card prints one line per pair.
+- A link is measured per path type. `python -m nocturne.net.netlinks --tracker T --hosts a,b,c` walks every pair on every step asked. Both ends run the engine's own link probe on a link that has only that step on (order `probe_link` on an agent host, a shell on the others). The registry stores `(a, b, path)` with round trip and rate.
+- `--out FILE` writes the file `plan --auto --links FILE` reads. It holds, for every direction, the link of the first path in ladder order that worked. That is the path a run takes.
+- `--peers-out` and `--profiles-out` write the other two files the planner needs for hosts that only the tracker knows: the peer list merged with what the agents announced, and the compute profiles of the registry. `hybrid_run --auto --tracker` merges the peer list by itself and refuses to plan agent hosts without `--profiles` and `--links`.
+- When the link profile names paths, the plan table gets a block "Paths of the chosen layout": a line per pair that holds a link, with the path and the rate each way. Then a line per host with the weight bytes to ship and the time at the probed rate. A relayed pair gets a warning. With a LAN link profile the plan table is the table of before.
+- `record.json` gains `network`: the steps that were on, the candidates of every host, what each router answered, and `paths`. `paths` has one entry per link: the two hosts, the path used, who dialed, the time of every ladder step, the bytes, and for a relayed link the relay's own counter.
+- The run log prints one line per link. The run card has a section "Paths" and the relay warnings at its top.
 
 ## 10. Weights, joining, pages
 
-**Weights over a home upload.** Before shipping starts, the coordinator knows from the need list of every rank which bytes its cache lacks. It prints them with the time at the probed rate of that link, and then a progress line every few seconds: bytes, rate, time left. The dashboard shows the bar.
+**Weights over a home upload.** The plan gives an estimate per host (section 9). Before shipping starts, the coordinator knows from the need list of every rank which bytes its cache lacks and prints them (`[ship] need <rank> <bytes> of <total>`). Then it prints a progress line every 2 s: bytes, rate, time left. The dashboard and the tracker's page draw the bar from these lines.
 `hybrid_run --ship-only` brings the links up, ships and verifies the slices of a placement, and stops. So a remote host gets its weights the day before.
 A shipment that is cut loses at most the slice in flight. The next run sends only what is missing. Shipping through the relay is allowed and is warned about.
 
@@ -176,16 +197,17 @@ A shipment that is cut loses at most the slice in flight. The next run sends onl
 curl -fsSL http://TRACKER:PORT/join | bash
 ```
 
-It installs everything under `~/.nocturne`: `uv` (one file, no shell profile is changed), a Python it downloads, a venv with torch, the engine and the agent as served by the tracker, so the guest runs the tracker's commit. It starts the agent and prints what it did. No sudo. No Remote Login. No ssh key.
-`--leave` stops the agent, removes its port mappings, the venv, the agent folder, and the slice cache when the join created it. It prints what it removed.
+It installs everything under `~/.nocturne`: `uv` when the machine has none (one file, no shell profile is changed), a Python 3.12 when the machine has none, a venv with torch, the engine and the agent as served by the tracker, so the guest runs the tracker's commit and passes the engine hash check. It starts the agent and prints what it did. No sudo. No Remote Login. No ssh key.
+Options go after `bash -s --`: `--name NAME` (the name in the host list), `--no-map` (never ask the router for a port).
+`--leave` stops the agent (which ends its ranks and removes its port mappings), then removes the venv, the code, `uv`, the agent folder, and the slice cache and run files when the join created them. What was in `~/.nocturne` before the join stays. It prints what it removed.
 
-**The pages from anywhere.** The tracker serves the dashboard's read only pages on its public port: workers, runs, a live run. Every request that would change something is refused there. A run can be started only from the dashboard on `127.0.0.1` of the coordinator's machine. The pages have no sign in.
+**The pages from anywhere.** The tracker serves one read only page on its public port: workers, the live run with its shipping bars, and the runs with links to their run card and timeline. It reads the dashboard's own run index. A run row has a fixed list of fields: no path, no error text. Only HTML pages of a run folder are served, never a record or a log. The tracker has no request that starts a run. A run can be started only from the dashboard, which listens on `127.0.0.1` of the coordinator's machine. The page has no sign in.
 
 ## 11. What is open to the network, and what that means
 
 | what | reachable from | what a stranger can do |
 |---|---|---|
-| The tracker port | the internet | Read the host list, the registry and the read only pages. Announce a host that does not exist. Download the code. With a job token: join that job's links |
+| The tracker port | the internet | Read the host list, the registry and the read only pages. Announce a host that does not exist. Write a false profile or link of any host into the registry (every row keeps the address it came from). Download the code. With a job token: join that job's links |
 | A rank port, mapped by the router | the internet, while a run holds the mapping | Nothing without the job token. With it: act as a rank of that job |
 | The agent | nothing inbound | The tracker can order the agent to run the engine. Whoever controls the tracker controls what the agents start, inside the fixed order list |
 
@@ -193,4 +215,24 @@ The token is sent in the clear, so anyone on the path can read it. All of this i
 
 ## 12. What is built and what is tested
 
-Filled in at the end of the part. See `experiments/session14_trust/VERIFY_INTERNET.md`.
+State on 2026-12-09, after section 2 of the part. Details and numbers: `experiments/session14_trust/VERIFY_INTERNET.md`.
+
+| piece | code | state |
+|---|---|---|
+| Tracker: announce, heartbeat, hosts, registry API, order channel, relay, jobs, blobs | `nocturne/tracker/`, `nocturne/registry/`, `nocturne/net/relay.py` | built, tested on loopback |
+| Worker agent and its orders | `nocturne/worker_agent/`, `nocturne/net/orders.py` | built, tested on loopback (macOS). Not run on Linux or WSL2 |
+| Handshake and ladder: `lan`, `mapped`, `reverse`, `relay` | `nocturne/net/handshake.py`, `ladder.py`, `connector.py`, net mode in `hybrid.py` | built. Every step tested with fake hosts on loopback. `lan` and `relay` used by real runs on the M5 |
+| `punch` (TCP hole punching) | | not built. The step reports "not built" |
+| Port mapping: UPnP, NAT-PMP, by hand | `nocturne/net/portmap.py` | built, tested against a fake router only. No real router was asked. PCP is not built (a PCP router answers NAT-PMP) |
+| Link profile per path type, paths in the plan, the record and the run card | `nocturne/net/netlinks.py`, `pathrec.py`, `nocturne/placement/paths.py` | built, tested, run on loopback |
+| `--ship-only`, progress lines, the bar | `shipping.py`, `nocturne/net/shipview.py`, dashboard | built, tested. A cut shipment sends only the missing slices again |
+| Join and leave | `nocturne/tracker/join.sh` | run on the M5 in a scratch home folder, not as another macOS user (that needs sudo). The branch that downloads `uv` was not run |
+| Read only page | `nocturne/tracker/page.html`, `pages.py` | built, opened on the M5 |
+
+Limits that a reader must know:
+
+- The operator of a net mode run must run on the tracker's machine, because only that machine may give orders. The coordinator must be on a host the operator reaches over a shell (its own machine, or ssh).
+- The home of a host without an agent is guessed: the operator's machine, and ssh hosts in the same /24 as it, are taken to share the tracker's home.
+- On macOS the application firewall blocks an incoming connection to a Python that the user has not allowed. The `lan` step then fails after 3 s and the link goes on to the next step. Seen on the M5.
+- The WSL2 answer of section 4 is from documentation. It was not run.
+- The order channel is HTTP in clear text. So is the token. ADR-009.

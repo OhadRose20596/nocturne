@@ -119,10 +119,22 @@ class State:
         return out
 
 
-async def _json(request: Request, limit: int = MAX_BODY) -> dict:
-    body = await request.body()
-    if len(body) > limit:
+async def _body(request: Request, limit: int) -> bytes:
+    """The request body, read with a limit: a body larger than `limit` is refused before it is held in memory."""
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > limit:
         raise HTTPException(413, "body too large")
+    chunks, n = [], 0
+    async for c in request.stream():
+        n += len(c)
+        if n > limit:
+            raise HTTPException(413, "body too large")
+        chunks.append(c)
+    return b"".join(chunks)
+
+
+async def _json(request: Request, limit: int = MAX_BODY) -> dict:
+    body = await _body(request, limit)
     try:
         import json
         v = json.loads(body or b"{}")
@@ -296,9 +308,7 @@ def build_app(st: State) -> FastAPI:
         import hmac
         if j is None or not hmac.compare_digest(str(request.headers.get("x-nocturne-token") or "").encode(), j["token"].encode()):
             raise HTTPException(403, "no such job, or the wrong token")
-        data = await request.body()
-        if len(data) > MAX_BLOB:
-            raise HTTPException(413, "too large")
+        data = await _body(request, MAX_BLOB)
         d = st.blob_dir / job
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{host}.tar").write_bytes(data)

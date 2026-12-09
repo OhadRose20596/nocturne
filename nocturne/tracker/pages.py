@@ -63,6 +63,16 @@ def _runs():
     return _index["v"]
 
 
+PUBLIC_RUN = ("run_id", "session", "date", "ts", "outcome", "model", "mode", "hosts", "n_ranks", "ms_per_step", "tok_per_s", "tokens_out")
+
+
+def public_run(b: dict) -> dict:
+    """What the public page shows of one run: a fixed list of fields and the names of its pages. No path, no error text, no log."""
+    out = {k: b.get(k) for k in PUBLIC_RUN}
+    out["pages"] = [n for n, has in (("run_card.html", b.get("has_card")), ("timeline.html", b.get("has_timeline"))) if has]
+    return out
+
+
 def add_routes(app, st) -> None:
     @app.get("/", response_class=HTMLResponse)
     async def page():
@@ -103,7 +113,7 @@ def add_routes(app, st) -> None:
         r = _runs()
         if r is None:
             return {"runs": [], "note": "no run data on this tracker host"}
-        return {"runs": [r[1](s) for s in r[0].all()[:min(max(limit, 1), 200)]]}
+        return {"runs": [public_run(r[1](s)) for s in r[0].all()[:min(max(limit, 1), 200)]]}
 
     @app.get("/view/files/{session}/{run_id}/{name}")
     async def run_file(session: str, run_id: str, name: str):

@@ -81,6 +81,8 @@ def test_bad_names_and_bodies_are_refused(tt, tr):
             tr.call("POST", "/api/announce", json=body)
     r = httpx.post(tt.url + "/api/announce", content=b"not json", trust_env=False)
     assert r.status_code == 400
+    big = httpx.post(tt.url + "/api/announce", content=b'{"host": "w1", "pad": "' + b"x" * (5 << 20) + b'"}', trust_env=False)
+    assert big.status_code == 413                               # a body over 4 MiB is refused, also without a content length it trusts
 
 
 # ---- who may give orders ---------------------------------------------------------------------------------------------
@@ -283,6 +285,14 @@ def test_join_script_is_bash_32_safe_text():
         pages.join_script("no port")
 
 
+def test_the_public_run_row_has_a_fixed_list_of_fields():
+    b = {"run_id": "r1", "session": "s", "ts": 1.0, "outcome": "failed", "error": "ssh ohad@10.0.0.7 refused", "model": "m", "model_path": "/Users/x/models/m",
+         "placement_file": "experiments/x.yaml", "hosts": ["m5"], "ms_per_step": 30.0, "has_card": True, "has_timeline": False, "git": {"sha": "abc"}}
+    p = pages.public_run(b)
+    assert p["pages"] == ["run_card.html"] and p["run_id"] == "r1" and p["hosts"] == ["m5"]
+    assert not {"error", "model_path", "placement_file", "git"} & set(p)
+
+
 # ---- the agent against the tracker ------------------------------------------------------------------------------------
 FAKE_RANK = '''#!/bin/sh
 echo "[net] listening on 127.0.0.1:1; fake rank $*"
@@ -386,3 +396,37 @@ def test_an_order_is_never_run_twice(tt, tr, agent):
     oid = tr.order("w1", "status", {"tag": "real"})
     assert tr.wait(oid, 10)["state"] == "done"
     assert seen == ["real"] and oid in agent.taken and oid not in agent.running
+
+
+def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(tmp_path):
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8, "intermediate": 16}}]))
+    fake = tmp_path / "fake_python"
+    fake.write_text('#!/bin/sh\necho "$@" >> "%s"\necho \'PROFILE_JSON {"decode_ms": 1.5, "device": "cpu"}\'\n' % (tmp_path / "calls"))
+    fake.chmod(0o755)
+    t = TrackerThread(tmp_path, catalog=str(cat))
+    c = Tracker("127.0.0.1", t.port)
+
+    def start():
+        logs = []
+        a = Agent(("127.0.0.1", t.port), "w1", str(fake), tmp_path / "home" / ".nocturne", logs.append, map_ports=False)
+        a.inventory = {"os": "Test", "device": "cpu"}
+        th = threading.Thread(target=a.serve, daemon=True)
+        th.start()
+        return a, th, logs
+
+    a, th, logs = start()
+    end = time.time() + 10
+    got = {}
+    while time.time() < end and not (got.get("w1") or {}).get("default"):
+        got = c.call("GET", "/api/registry/profiles", params={"hosts": "w1", "shape_key": "shapeA"})
+        time.sleep(0.1)
+    assert got["w1"]["default"]["decode_ms"] == 1.5                        # the agent measured and posted by itself
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == 1 and "nocturne.engines.torch_tp.profile bench --shape" in calls[0] and "--device cpu" in calls[0]
+    a.stop(), th.join(5)
+    a2, th2, _ = start()                                                # a second connect: the record is there and fresh
+    time.sleep(1.0)
+    assert len((tmp_path / "calls").read_text().splitlines()) == 1
+    a2.stop(), th2.join(5)
+    t.stop()

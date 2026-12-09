@@ -27,9 +27,15 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
   15_join.sh, 15_join.ps1  run on a new machine: check, fix, write a report (docs/JOIN.md)
   16_join_apply.py       operator side: invite | listen | apply a join report to ssh config and peers.yaml
   17_timesync.sh, .ps1   clock offset of this host to one NTP server; --set steps the clock (sudo). docs/MEASUREMENT.md
-nocturne/     Python package (O5): tracker/, worker_agent/, requester/ (stubs)
+nocturne/     Python package (O5): requester/ (stub)
+  tracker/               the tracker (docs/INTERNET.md): HTTP API, order channel, relay, read only page, join script. No torch. python -m nocturne.tracker --bind ADDR
+  worker_agent/          the agent of a volunteer host: outbound only, runs a fixed list of orders with the engine Python. python -m nocturne.worker_agent --tracker HOST:PORT
+  registry/              append-only SQLite store of hosts, profiles and links per path type (store.py)
+  net/                   runs over the internet: ladder, handshake (pure), connector, relay, orders (pure), portmap (UPnP, NAT-PMP), client,
+                         netrun (the operator of hybrid_run --tracker), netlinks (link profile per path type), pathrec and shipview (pure), linkprobe, hostside
   placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md
                          the partition planner (session 12, docs/PLANNER.md): cost.py, sim.py, search.py, table.py (pure), fit.json
+                         paths.py (pure): the path and rate per pair of a plan, the weights to ship per host (docs/INTERNET.md section 9)
   bench/                 experiment matrix runner (cells x decode x network). README.md there; run with .venv (uv, Python 3.12)
   dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
@@ -42,6 +48,8 @@ docs/         CURRENT_CONTEXT, GOAL_AND_OBJECTIVES (v4), FLOW, PLATFORM, BACKGRO
               ENGINE_DESIGN (how a run of our torch engine works, step by step), MEASUREMENT (where every number comes from), JOIN,
               DASHBOARD (the operator console), PLANNER (the partition planner: the model, the fit, the limits),
               BACKENDS_TORCH (cpu and xpu ranks of our engine: what each backend needs, the RAM budget, compute dtype, residency)
+              INTERNET (tracker, worker agent, the connectivity ladder, the relay, port mapping; what is open to the network),
+              GUEST_JOIN (one line to join a session with your own machine, one to leave; Hebrew in docs/he/GUEST_JOIN.md)
 docs/he/      Hebrew: MEETING_CHEN_2026-10-11, NEXT_STEPS_2026-10-17, CONNECTIVITY, RUNBOOK_R0, GUIDE_R0_TO_R3,
               STATUS/ONE_PAGER (11.10 snapshots), PARTITIONING_DEEP_DIVE, SHARED_RESEARCH_AND_DECISIONS (private, gitignored)
 third_party/  llama.cpp checkout (gitignored)
@@ -56,7 +64,7 @@ third_party/  llama.cpp checkout (gitignored)
 4. **Verify llama.cpp flags against the checked-out version** (`$BIN/llama-cli --help`, `$BIN/ggml-rpc-server --help`) before assuming. Scripts were written against llama.cpp 0.4.0 (Sept 2026): `-st` single-turn, `--device`, `--rpc`, `-ts`, `ggml-rpc-server`. When a flag drifts, fix the script **and** docs/SETUP_GUIDE.md §7 in the same commit — people run the guide without an assistant.
 5. **Scripts must run on macOS bash 3.2 and Linux bash 4+.** No associative arrays, no `mapfile`, no `${var,,}`. Test with `bash -n` at minimum.
 6. **Placement is a pure function**: `place(peers: list[Peer], manifest: Manifest, policy) -> Placement` returning the `--rpc` string and `--tensor-split` list. No I/O inside. Unit-test it with synthetic peers.
-7. **Exposure**: workers bind to the address chosen on purpose (LAN, Tailscale, or the relay-facing address per docs/he/CONNECTIVITY.md). Never `0.0.0.0` in committed defaults. Security is deferred by ADR-009, not forgotten: say so wherever a port is opened.
+7. **Exposure**: workers bind to the address chosen on purpose (loopback, the LAN address; reached from outside through a mapped port or the relay per docs/INTERNET.md; no VPN since the ADR-009 amendment of 2026-12-09). Never `0.0.0.0` in committed defaults. Security is deferred by ADR-009, not forgotten: say so wherever a port is opened.
 8. **Language**: code, comments, docs in English. Hebrew only in `docs/he/`. Avoid Hebrew in shell files and command blocks; RTL characters have corrupted pasted commands before. `docs/he/SHARED_RESEARCH_AND_DECISIONS.md` is the private working log with Codex: gitignored, never link to it from public docs as if readers can open it.
 9. **Python**: 3.11+, `uv` or `pip`, FastAPI + SQLite for the tracker, `httpx` for agents, `pytest`. Keep dependencies minimal; the tracker must run on a Raspberry Pi.
 10. **Don't optimize what isn't measured.** Baselines from O1 and O2 come before any placement cleverness.
@@ -74,6 +82,7 @@ bash scripts/04_run_two_machines.sh <worker-ip> 0,1   # on the requester machine
 bash scripts/05_bench.sh
 bash -n scripts/*.sh                          # syntax check
 .venv/bin/python -m nocturne.dashboard        # operator console on http://127.0.0.1:8095 (docs/DASHBOARD.md)
+.venv/bin/python -m nocturne.tracker --bind 127.0.0.1   # tracker on port 50080 (docs/INTERNET.md); security deferred by ADR-009
 ```
 
 ## What to do next (in order)
@@ -84,6 +93,6 @@ The live list is docs/he/NEXT_STEPS_2026-10-17.md. In short:
 2. TP on 32B with logs, both directions: `SPLIT_MODE=tensor scripts/10_capacity.sh split ...` (supervisor question Q7).
 3. Recollect Table B in the Air to M5 direction (`08_r0.sh rpc`, then `09_r0_report.py`).
 4. NVIDIA machine: `07_preflight.sh`, build with `BACKEND=cuda`, Table A. WSL2 needs mirrored networking.
-5. 32B between two homes: Tailscale first, then without it (CONNECTIVITY.md section 3). ADR-007 by 15 Nov 2026.
+5. Runs between two homes without a VPN: `experiments/session14_trust/03_INTERNET.md` section 3 (tracker, agent, ladder; built and tested on the M5 only, docs/INTERNET.md section 12).
 6. O5 code, in this order: `nocturne/manifest.py` (GGUF header -> manifest), `placement/` v1 (memory-feasible, output layer local),
    `requester/cli.py` with a static `peers.toml`, heartbeat + replay, then `tracker/` and `worker_agent/` with the connectivity ladder.

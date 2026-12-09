@@ -254,3 +254,20 @@ def test_a_link_profile_per_path_type_puts_the_paths_into_the_plan(tmp_path):
         assert any("relayed through the tracker host" in line for line in s["path_lines"])
     files = autoplan.write(out, tmp_path / "plan")
     assert json.loads(Path(files["json"]).read_text())["summary"]["path_lines"] == s["path_lines"]
+
+
+def test_the_net_flags_are_off_and_absent_from_the_record_of_a_run_without_them():
+    import types
+    from pathlib import Path
+
+    from nocturne.engines.torch_tp import hybrid_run
+    from nocturne.engines.torch_tp.hybrid_run import PLANNER_ARGS, S13_ARGS, S14_ARGS
+    assert S14_ARGS == {"tracker": None, "paths": None, "ship_only": False, "relay_cap_gib": None}
+    plain = types.SimpleNamespace(placement="p.yaml", auto=False, dtype="bfloat16", **{k: None for k in PLANNER_ARGS if k != "auto"}, **S13_ARGS, **S14_ARGS)
+    got = hybrid_run.record_args(plain)
+    assert not set(got) & set(S14_ARGS) and not set(got) & set(S13_ARGS) and got["placement"] == "p.yaml"
+    net = types.SimpleNamespace(**{**vars(plain), "tracker": "127.0.0.1:50080", "paths": "relay", "ship_only": True})
+    assert {k: v for k, v in hybrid_run.record_args(net).items() if k in S14_ARGS} == {"tracker": "127.0.0.1:50080", "paths": "relay", "ship_only": True}
+    src = (Path(hybrid_run.__file__)).read_text()
+    for flag in ("--tracker", "--paths", "--ship-only", "--relay-cap-gib"):
+        assert f'"{flag}"' in src

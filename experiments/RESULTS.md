@@ -1005,3 +1005,27 @@ Profiles: the cached ones of the M5, the Air and gtx (session 12, engine `9818fb
 
 
 Decision for step 6 (Ohad, 2026-12-06): the Surface stays a slow cpu worker for part 2. A path with fewer bytes per weight is future work, with no ADR opened.
+
+## 2026-12-09: session 14 part 0, function checks of the relay and the worker agent on loopback (not result rows)
+
+Folder `experiments/session14_trust/runs/`, placements `experiments/session14_trust/placements/I0_*.yaml`. Host: the M5 alone (MMF4FWRG4R, mps), torch 2.14.1. Repo: between commits f225de7 and the commit of this block; every record names its git sha and is marked dirty, because the runs were made while the part was being built. Model Qwen2.5-1.5B-Instruct bf16 (safetensors), PP 2, layers 0 to 14 and 14 to 28, both ranks on the M5. Workload: `--subset 4 --tokens 32 --long 1 --fixed 128`, no warm-up, no timeline. Every link is a loopback link, so these numbers say what the relay's extra hop costs in the process, and nothing about a home network. The tracker ran on the same machine (`python -m nocturne.tracker --bind 127.0.0.1 --port 50181`).
+
+| run | links | path of c1 and d0.1 | ms per decode step, 5 prompts | mean | tokens equal to I0_direct_r1 | bytes per step |
+|---|---|---|---|---|---|---|
+| I0_direct_r1 | no tracker (the engine of before) | | 34.72, 32.38, 32.85, 32.87, 33.75 | 33.3 | yes | 3112 |
+| I0_direct_r2 | no tracker | | 35.16, 33.55, 32.62, 34.66, 34.12 | 34.0 | yes | 3112 |
+| I0_ladder_r1 | `--tracker --paths lan,relay` | lan, lan | 35.38, 37.47, 37.19, 36.66, 35.07 | 36.4 | yes | 3112 |
+| I0_ladder_r2 | `--tracker --paths lan,relay` | lan, lan | 33.81, 33.30, 33.59, 33.44, 35.40 | 33.9 | yes | 3112 |
+| I0_relay_r1 | `--tracker --paths relay` | relay, relay | 38.79, 36.40, 34.12, 34.68, 35.18 | 35.8 | yes | 3112 |
+| I0_relay_r2 | `--tracker --paths relay` | relay, relay | 38.52, 37.96, 35.14, 35.36, 40.06 | 37.4 | yes | 3112 |
+
+Reading: the relayed runs are 2.9 ms per step above the direct runs in the mean of two runs each (36.6 against 33.7). Two runs of one configuration differ by up to 2.4 ms, so the size of the effect is not established. The link probe below predicts about 0.5 ms per step for two frames. The relay counted 2,809,428 bytes in each relayed run.
+
+Link probe on loopback, 64 MiB each way, three probes each: direct (`linkprofile`) round trip 0.19 to 0.29 ms median, 754 to 783 MB/s out, 1122 to 1147 MB/s back. Through the relay (`netlinks --paths relay`): 0.43 to 0.54 ms, 486 to 504 MB/s out, 572 to 621 MB/s back. The relay is one Python process that copies bytes: on loopback it is the ceiling. On a home upload of a few MB/s it is not.
+
+| run | what it checks | outcome |
+|---|---|---|
+| I0_guest_cold_r1 | The second rank on a host known only to the tracker (a worker agent on the M5 under the name `guest`), cold cache, `--timeline`. The rank was started by an order. 1.777 GB of weights went through the relay in 3.07 s. The run files came back through the tracker. The `lan` step failed after 3.01 s (macOS application firewall), then the relay | completed, tokens as expected, run card with the Paths section |
+| I0_joined_r1 | The same with an agent installed by the one line join in a scratch home folder (torch 2.15.0 there, 2.14.1 on the coordinator). Join took 19 s. Shipping 3.65 s | completed, tokens equal to I0_guest_cold_r1. `--leave` then removed everything |
+
+The old gate (a run without the new options on the engine of commit 580f79d and on the working tree): runs `G0_gate_580f79d_r1`, `G0_gate_newcode_r1`, `G0_gate_new_r1`, `--subset 4 --tokens 16 --long 1 --fixed 64`. Tokens equal, 2.0 frames and 3112 bytes per decode step in all three, 38 of 40 link counters equal. The two that differ (2 bytes) are JSON text of measured values in READY and METRICS_REPLY. Details: `experiments/session14_trust/VERIFY_INTERNET.md` section 3.
