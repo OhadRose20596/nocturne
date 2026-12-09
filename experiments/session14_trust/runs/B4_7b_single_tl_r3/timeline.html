@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run timeline</title>
+<style>
+:root { color-scheme: light; --state-compute: #257de0; --state-transfer: #f47230; --state-net-wait: #fbb98c; --state-peer-wait: #7b8794; --state-idle: #c9ced6; --state-wait: #9a8c98; --group-compute: #257de0; --group-communication: #f47230; --group-idle: #7b8794; --phase-setup: #6a4ce2; --phase-warmup: #ee7fac; --phase-prefill: #00b894; --phase-decode: #008a17; --phase-post: #dcb93a; --phase-teardown: #5b4636; --req-0: #0072b2; --req-1: #e69f00; --req-2: #009e73; --req-3: #f0e442; --req-4: #cc79a7; --req-5: #000000; --req-6: #d55e00; --req-7: #56b4e9; --flight: #191919; --chart-surface: #ffffff; --chart-text: #191919; --chart-text2: #666666; --chart-grid: #e4e6ea; --warn-bg: #fff4e5; --plane: #f9f9f7; --surface: #fcfcfb; --raised: #f1f0ec; --text: #0b0b0b; --text2: #52514e; --muted: #898781; --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11, 11, 11, .10); --border2: rgba(11, 11, 11, .18); --s1: #2a78d6; --s2: #eb6834; --s3: #6250d6; --s1-soft: #b7d3f6; --idle: #c3c2b7; --idle-ink: #0b0b0b; --good: #0ca30c; --warn: #fab219; --serious: #ec835a; --critical: #d03b3b; --good-text: #006300; --warn-text: #b26a00; --critical-text: #a32a2a; --accent: #1c5cab; --accent-ink: #ffffff; --focus: #2a78d6; --track: #cde2fb; --on-series: #ffffff; --shadow: rgba(0, 0, 0, .14); }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --plane: #0d0d0d; --surface: #1a1a19; --raised: #242423; --text: #f0efec; --text2: #c3c2b7; --muted: #898781; --grid: #2c2c2a; --axis: #383835; --border: rgba(255, 255, 255, .10); --border2: rgba(255, 255, 255, .20); --s1: #3987e5; --s2: #d95926; --s3: #9085e9; --s1-soft: #184f95; --idle: #5c5b55; --idle-ink: #f0efec; --good: #0ca30c; --warn: #fab219; --serious: #ec835a; --critical: #d03b3b; --good-text: #0ca30c; --warn-text: #fab219; --critical-text: #e66767; --accent: #3987e5; --accent-ink: #0d0d0d; --focus: #6da7ec; --track: #1b2f49; --on-series: #ffffff; --shadow: rgba(0, 0, 0, .5); } }
+
+body { background: var(--surface); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; margin: 0; padding: 24px 16px 48px; }
+main { max-width: 1160px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 2px; }
+h2 { font-size: 15px; margin: 34px 0 4px; }
+p.sub, p.note { color: var(--text2); margin: 0 0 10px; max-width: 80ch; }
+.chart { background: var(--chart-surface); border-radius: 6px; padding: 8px 8px 6px; }
+.chart .legend { color: var(--chart-text2); margin: 0 0 8px; }
+svg { display: block; width: 100%; height: auto; }
+svg text { fill: var(--chart-text2); font-size: 11px; }
+svg text.lab { fill: var(--chart-text); font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 8px 0 6px; color: var(--text2); font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { width: 16px; height: 12px; border-radius: 2px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 12.5px; margin: 6px 0; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 12px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text2); font-weight: 600; }
+th:first-child, td:first-child, td.l, th.l { text-align: left; }
+tr.total td { font-weight: 600; border-top: 1px solid var(--text2); }
+#tip { position: fixed; pointer-events: none; background: var(--raised); color: var(--text); border: 1px solid var(--grid); border-radius: 6px; padding: 6px 9px; font-size: 12px; display: none; max-width: 300px; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Run timeline</h1>
+<p class="sub" id="sub"></p>
+
+<h2>Time per decode step, by rank</h2>
+<p class="note" id="bars-note"></p>
+<div class="chart"><div class="legend" id="legend1"></div><div id="bars"></div></div>
+<div class="scroll"><table id="bars-table"></table></div>
+
+<h2>Busy share and overlap share</h2>
+<p class="note" id="ov-note"></p>
+<div class="chart"><div class="legend" id="legend3"></div><div id="ov"></div></div>
+<div class="scroll"><table id="ov-table"></table></div>
+
+<h2 id="tl-title">Timeline</h2>
+<p class="note" id="tl-note"></p>
+<div id="tl"></div>
+<h2>Seconds per device, and bytes at both ends of every link</h2>
+<p class="note">The inference window of the whole run, warm-up left out. Seconds first, the share of the window in brackets. The frames are every frame of the run.</p>
+<div class="scroll" id="tl-table"></div>
+
+<h2>Bytes per link</h2>
+<p class="note">Bytes on the wire, frame headers included, counted by the sender. Decode steps only, then the whole run with prefill.</p>
+<div class="scroll"><table id="links"></table></div>
+
+<h2>Clock alignment</h2>
+<p class="note">Each rank's clock minus the coordinator's clock, from 16 round trips on the control link at the start and at the end of the run. The error is at most half the round trip. The table shows the wall clocks. Events are aligned with the same measurement of the monotonic clocks. The last column compares with the NTP measurement of the two hosts before the run.</p>
+<div class="scroll"><table id="clock"></table></div>
+
+<h2>Samplers per host</h2>
+<div class="scroll"><table id="hosts"></table></div>
+</main>
+<div id="tip"></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="pat-sync" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#257de0"/><circle cx="3" cy="3" r="1.3" fill="#ffffff" fill-opacity="0.9"/></pattern><pattern id="pat-send" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#f47230"/><path d="M3 0V6" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-net_wait" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#fbb98c"/><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-peer_wait" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#7b8794"/><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-copy_back" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#f47230"/><path d="M0 0L6 6M6 0L0 6" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-state-net_wait" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#fbb98c"/><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-state-peer_wait" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#7b8794"/><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern><pattern id="pat-state-wait" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="#9a8c98"/><path d="M0 0L6 6M6 0L0 6" stroke="#ffffff" stroke-width="1.4" stroke-opacity="0.85"/></pattern></defs></svg>
+<script>
+// Two lanes per device, one renderer for the timeline page, the dashboard run page and the explorer export (session 14, C1 to C4).
+// Usage: Lanes.mount(element, data) with the data of timeline.lanes_data(); Lanes.table(element, data.table). docs/MEASUREMENT.md section 23.
+const Lanes = (function () {
+  const KIND = ["copy", "send", "read", "wait", "net_wait", "peer_wait"];
+  const WORDS = { copy: "copy between the device and the host", send: "send call", read: "receive, the read", wait: "wait (network or peer, not separable)",
+                  net_wait: "wait, data in flight", peer_wait: "wait, the peer has not started to send" };
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const ms = v => v == null ? "not known" : v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 2 : 3) + " s" : v >= 10 ? v.toFixed(1) + " ms" : v >= 0.1 ? v.toFixed(3) + " ms" : (v * 1000).toFixed(1) + " µs";
+  const nb = b => b == null ? "not recorded" : Number(b).toLocaleString("en-US");
+  const lower = (a, t) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m][0] < t) lo = m + 1; else hi = m; } return lo; };
+  function ticks(a, b, n) {
+    const span = b - a || 1, raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = [1, 2, 5, 10].find(m => m * p >= raw) * p, out = [];
+    for (let t = Math.ceil(a / m) * m; t <= b + 1e-9; t += m) out.push(Math.round(t / m) * m);
+    return [out, m];
+  }
+  function style() {
+    if (document.getElementById("lanes-style")) return;
+    const s = document.createElement("style");
+    s.id = "lanes-style";
+    s.textContent = ".lanes-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;font-size:12px}" +
+      ".lanes-bar button{font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:3px 10px;cursor:pointer;opacity:.75}" +
+      ".lanes-bar button[aria-pressed=true]{opacity:1;font-weight:600}.lanes-bar .sep{width:10px}.lanes-bar .hint{opacity:.7}" +
+      ".lanes-wrap{position:relative}.lanes-wrap canvas{display:block;width:100%;border-radius:6px;cursor:grab}" +
+      ".lanes-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:8px 0 4px;font-size:12px}.lanes-legend span{display:inline-flex;align-items:center;gap:6px}" +
+      ".lanes-legend canvas{border-radius:2px}.lanes-def{font-size:12.5px;max-width:92ch;margin:4px 0 8px;opacity:.85}" +
+      ".lanes-tip{position:fixed;pointer-events:none;display:none;max-width:340px;font-size:12px;line-height:1.4;padding:6px 9px;border-radius:6px;z-index:50}" +
+      ".lanes-table{border-collapse:collapse;font-size:12.5px;margin:6px 0 12px;font-variant-numeric:tabular-nums}" +
+      ".lanes-table th,.lanes-table td{text-align:right;padding:4px 14px 4px 0;border-bottom:1px solid var(--grid, currentColor);white-space:nowrap}" +
+      ".lanes-table th:first-child,.lanes-table td:first-child{text-align:left}.lanes-table tr.total td{font-weight:600}";
+    document.head.appendChild(s);
+  }
+
+  function mount(el, D, opt) {
+    opt = opt || {};
+    style();
+    const C = D.colors, R = D.ranks, DV = D.devices, dpr = window.devicePixelRatio || 1;
+    const LW = 176, RP = 14, TOP = 8, REQ_H = 16, AX = 48, GAP = 20;
+    const FLIGHTS_MAX = 400;       // more frames in flight than this in one view: no line is drawn, a line of text says so
+    let mode = opt.mode || "two", view = (opt.view || D.domain).slice(), W = 0, H = 0, rows = [], sub = {}, crowded = false;
+    el.innerHTML = "";
+    const bar = document.createElement("div"), wrap = document.createElement("div"), cv = document.createElement("canvas"), leg = document.createElement("div"),
+          def = document.createElement("p"), tip = document.createElement("div");
+    bar.className = "lanes-bar"; wrap.className = "lanes-wrap"; leg.className = "lanes-legend"; def.className = "lanes-def"; tip.className = "lanes-tip";
+    tip.style.background = C.surface; tip.style.color = C.text; tip.style.border = "1px solid " + C.grid;
+    cv.setAttribute("role", "img");
+    cv.setAttribute("aria-label", "Timeline per device: a compute lane and a communication lane. The table below holds the same seconds.");
+    wrap.appendChild(cv); el.append(bar, wrap, leg, def); document.body.appendChild(tip);
+    const ctx = cv.getContext("2d");
+
+    // ---- data per rank lane, sorted by start ----
+    const mk = () => { const a = []; a.maxDur = 0; return a; };
+    const comp = R.map(mk), comm = R.map(() => KIND.map(mk)), fl = mk(), st = DV.map(() => [0, 1, 2, 3, 4, 5].map(mk));
+    const put = (a, it) => { a.push(it); a.maxDur = Math.max(a.maxDur, it[1] - it[0]); };
+    D.compute.forEach(c => put(comp[c[0]], [c[1], c[2], c[3], c[4], c[5]]));                       // t0, t1, req, step, sync
+    D.comm.forEach(c => put(comm[c[0]][c[1]], [c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]]));   // t0, t1, req, peer, bytes, far bytes, frame, step
+    D.flights.forEach(f => put(fl, [f[2], f[3], f[0], f[1], f[4], f[5], f[6], f[7]]));             // t0, t1, from, to, bytes, req, frame, far bytes
+    (D.states || []).forEach(s => put(st[s[0]][s[1]], [s[2], s[3], s[1]]));                         // t0, t1, state
+    [fl].concat(comp, ...st, ...comm).forEach(a => a.sort((x, y) => x[0] - y[0]));
+
+    // ---- fills ----
+    function pattern(color, cross) {
+      const c = document.createElement("canvas"), n = 6 * dpr; c.width = c.height = n;
+      const g = c.getContext("2d"); g.scale(dpr, dpr); g.fillStyle = color; g.fillRect(0, 0, 6, 6);
+      g.strokeStyle = C.surface; g.globalAlpha = .85; g.lineWidth = 1.4; g.beginPath();
+      if (cross) { g.moveTo(0, 0); g.lineTo(6, 6); g.moveTo(6, 0); g.lineTo(0, 6); }
+      else { g.moveTo(-1, 7); g.lineTo(7, -1); g.moveTo(-1, 1); g.lineTo(1, -1); g.moveTo(5, 7); g.lineTo(7, 5); }
+      g.stroke();
+      const p = ctx.createPattern(c, "repeat");
+      if (p.setTransform) p.setTransform(new DOMMatrix().scale(1 / dpr));
+      return p;
+    }
+    const F = { compute: C.state.compute, transfer: C.state.transfer, net_wait: pattern(C.state.net_wait, false), peer_wait: pattern(C.state.peer_wait, false),
+                wait: pattern(C.wait, true), idle: C.state.idle };
+    const stateFill = C.order.map(k => C.hatched.includes(k) ? F[k] : C.state[k]).concat([F.wait]);
+    const stateName = C.order.map(k => C.label[k]).concat([C.wait_label]);
+
+    // ---- layout ----
+    function layout() {
+      rows = []; sub = {};
+      let y = TOP + REQ_H + 10;
+      DV.forEach((d, di) => {
+        const rk = d.ranks.map(n => R.indexOf(n)), n = rk.length, h = mode === "one" ? 22 : (n > 1 ? 14 : 20);
+        const row = { di, y0: y, lanes: [] };
+        if (mode === "one") { row.lanes.push({ kind: "state", y, h }); y += h; }
+        else {
+          rk.forEach((r, k) => { row.lanes.push({ kind: "compute", r, y, h }); sub[r] = { c: y, h }; y += h + 1; });
+          y += 3;
+          rk.forEach((r, k) => { row.lanes.push({ kind: "comm", r, y, h }); sub[r].m = y; y += h + 1; });
+        }
+        row.y1 = y; rows.push(row); y += GAP;
+      });
+      H = y - GAP + 8 + AX;
+    }
+    const X = t => LW + (t - view[0]) / (view[1] - view[0]) * (W - LW - RP);
+    const Tm = x => view[0] + (x - LW) / (W - LW - RP) * (view[1] - view[0]);
+
+    function blocks(list, y, h, fill, deco) {
+      const x0v = LW, x1v = W - RP;
+      let px = -1, cov = 0;
+      const flush = () => { if (px >= 0 && cov > 0) { ctx.globalAlpha = Math.min(1, cov); ctx.fillStyle = fill; ctx.fillRect(px, y, 1, h); ctx.globalAlpha = 1; } px = -1; cov = 0; };
+      for (let i = lower(list, view[0] - list.maxDur); i < list.length; i++) {
+        const it = list[i];
+        if (it[0] > view[1]) break;
+        if (it[1] < view[0]) continue;
+        const a = Math.max(X(it[0]), x0v), b = Math.min(X(it[1]), x1v), w = b - a;
+        if (w >= 1) {
+          flush(); ctx.fillStyle = fill; ctx.fillRect(a, y, w, h);
+          if (deco) deco(it, a, w, y, h);
+        } else { const p = Math.floor(a); if (p !== px) { flush(); px = p; } cov += Math.max(w, 0); }
+      }
+      flush();
+    }
+    function tag(ink) {          // the request of a block: a strip in its color and its number
+      return (it, a, w, y, h) => {
+        if (it[2] == null || it[2] < 0) return;
+        ctx.fillStyle = C.request[it[2] % C.request.length]; ctx.fillRect(a, y, w, 3);
+        const s = String(it[2]);
+        if (w >= ctx.measureText(s).width + 6) { ctx.fillStyle = ink; ctx.fillText(s, a + 3, y + h - 3); }
+      };
+    }
+    function outline(it, a, w, y, h) {      // a copy: a box with the transfer color on its edge
+      ctx.fillStyle = C.surface; if (w > 2) ctx.fillRect(a + 1, y + 1, w - 2, h - 2);
+    }
+
+    function draw() {
+      W = wrap.clientWidth || 900; layout();
+      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = C.surface; ctx.fillRect(0, 0, W, H);
+      ctx.font = "11px -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"; ctx.textBaseline = "alphabetic";
+      const yb = H - AX, span = view[1] - view[0], sec = span >= 5000;
+      const [tk, step] = ticks(view[0], view[1], Math.max(4, Math.floor((W - LW) / 110)));
+      ctx.strokeStyle = C.grid; ctx.lineWidth = 1; ctx.fillStyle = C.text2; ctx.textAlign = "center";
+      tk.forEach(t => { const x = Math.round(X(t)) + .5; ctx.beginPath(); ctx.moveTo(x, TOP); ctx.lineTo(x, yb); ctx.stroke();
+        ctx.fillText(sec ? (t / 1000).toFixed(step >= 1000 ? 0 : step >= 100 ? 1 : 2) : t.toFixed(step >= 1 ? 0 : step >= .1 ? 1 : 2), x, yb + 14); });
+      ctx.fillText(`${D.origin || "time"} (${sec ? "s" : "ms"}), coordinator clock`, LW + (W - LW - RP) / 2, yb + 28);
+      ctx.save(); ctx.beginPath(); ctx.rect(LW, 0, W - LW - RP, H); ctx.clip();
+      // requests: one band per request, hatched for a warm-up request
+      (D.requests || []).forEach(q => {
+        const a = Math.max(X(q[1]), LW), b = Math.min(X(q[2]), W - RP);
+        if (b <= LW || a >= W - RP) return;
+        const y = TOP + (q[4] % 2) * 8, c = C.request[q[0] % C.request.length];
+        ctx.fillStyle = c; ctx.globalAlpha = q[3] ? .45 : 1; ctx.fillRect(a, y, Math.max(b - a, 1), 7); ctx.globalAlpha = 1;
+        if (b - a > 34) { ctx.textAlign = "left"; ctx.fillStyle = C.text; ctx.fillText((q[3] ? "warm-up " : "request ") + q[0], a + 3, TOP + REQ_H + 8); }
+      });
+      rows.forEach(row => row.lanes.forEach(L => {
+        ctx.fillStyle = C.grid; ctx.fillRect(LW, L.y + L.h, W - LW - RP, 1);
+        if (L.kind === "state") st[row.di].forEach((list, k) => blocks(list, L.y, L.h, stateFill[k]));
+        else if (L.kind === "compute") blocks(comp[L.r], L.y, L.h, F.compute, tag(C.surface));
+        else {
+          const h2 = Math.floor(L.h / 2), M = comm[L.r];
+          ctx.fillStyle = C.state.transfer; blocks(M[0], L.y, L.h, C.state.transfer, outline);
+          blocks(M[1], L.y, h2, F.transfer, tag(C.surface));
+          blocks(M[3], L.y + h2, L.h - h2, F.wait); blocks(M[4], L.y + h2, L.h - h2, F.net_wait); blocks(M[5], L.y + h2, L.h - h2, F.peer_wait);
+          blocks(M[2], L.y + h2, L.h - h2, F.transfer, tag(C.surface));
+        }
+      }));
+      // frames in flight: a thin line from the end of the send call to the start of the read
+      const seen = [];
+      ctx.strokeStyle = C.flight; ctx.lineWidth = 1;
+      let inView = 0;
+      for (let i = lower(fl, view[0] - fl.maxDur); i < fl.length; i++) { if (fl[i][0] > view[1]) break; if (fl[i][1] >= view[0]) inView++; }
+      crowded = inView > FLIGHTS_MAX;
+      for (let i = lower(fl, view[0] - fl.maxDur); i < fl.length && !crowded; i++) {
+        const f = fl[i];
+        if (f[0] > view[1]) break;
+        if (f[1] < view[0]) continue;
+        const p = ends(f); if (!p) continue;
+        ctx.globalAlpha = .55; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.stroke(); ctx.globalAlpha = 1;
+        if (p[2] - p[0] >= 64) {
+          const s = "in flight " + ms(f[1] - f[0]), w = ctx.measureText(s).width, mx = (p[0] + p[2]) / 2, my = (p[1] + p[3]) / 2 - 3;
+          if (!seen.some(b => Math.abs(b[0] - mx) < (b[2] + w) / 2 + 6 && Math.abs(b[1] - my) < 12)) {
+            seen.push([mx, my, w]); ctx.textAlign = "center"; ctx.lineWidth = 3; ctx.strokeStyle = C.surface; ctx.strokeText(s, mx, my);
+            ctx.fillStyle = C.text; ctx.fillText(s, mx, my); ctx.lineWidth = 1; ctx.strokeStyle = C.flight;
+          }
+        }
+      }
+      ctx.restore();
+      if (crowded) { ctx.textAlign = "center"; ctx.fillStyle = C.text2; ctx.fillText(`${inView.toLocaleString("en-US")} frames in flight in this view: zoom in to see each one`, LW + (W - LW - RP) / 2, H - 6); }
+      // labels
+      ctx.textAlign = "left";
+      ctx.fillStyle = C.text2; ctx.fillText("requests", 8, TOP + 11);
+      rows.forEach(row => {
+        const d = DV[row.di];
+        ctx.fillStyle = C.text; ctx.font = "600 12px -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"; ctx.fillText(d.name, 8, row.y0 + 11);
+        ctx.font = "11px -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"; ctx.fillStyle = C.text2;
+        ctx.fillText(d.host + (d.aligned === false ? ", clock not aligned" : ""), 8, row.y0 + 24);
+        ctx.textAlign = "right";
+        row.lanes.forEach((L, k) => {
+          const first = k === 0 || row.lanes[k - 1].kind !== L.kind, many = d.ranks.length > 1 && L.kind !== "state";
+          const s = L.kind === "state" ? "state" : (many ? R[L.r] + " " : "") + (first || !many ? (L.kind === "compute" ? "compute" : many ? "comm." : "communication") : (L.kind === "compute" ? "compute" : "comm."));
+          ctx.fillText(s, LW - 6, L.y + L.h - (L.h > 16 ? 6 : 3));
+        });
+        ctx.textAlign = "left";
+      });
+    }
+    function ends(f) {           // the two ends of a flight line on the canvas
+      const a = sub[f[2]], b = sub[f[3]];
+      let ya, yb2;
+      if (mode === "one") {
+        const ra = rows.find(r => DV[r.di].ranks.includes(R[f[2]])), rb = rows.find(r => DV[r.di].ranks.includes(R[f[3]]));
+        if (!ra || !rb || ra === rb) return null;
+        ya = ra.y0 < rb.y0 ? ra.y1 : ra.y0; yb2 = ra.y0 < rb.y0 ? rb.y0 : rb.y1;
+      } else {
+        if (!a || !b) return null;
+        ya = a.m + Math.floor(a.h / 4); yb2 = b.m + Math.floor(b.h / 2) + Math.floor(b.h / 4);
+      }
+      return [X(f[0]), ya, Math.max(X(f[1]), X(f[0])), yb2];
+    }
+
+    // ---- hover ----
+    function hit(px, py) {
+      const t = Tm(px), tol = (view[1] - view[0]) / (W - LW - RP) * 2;
+      const pick = (list) => { let best = null; for (let i = lower(list, t - tol - list.maxDur); i < list.length; i++) { const it = list[i]; if (it[0] > t + tol) break;
+        if (it[1] + tol >= t && (!best || it[1] - it[0] < best[1] - best[0])) best = it; } return best; };
+      for (let i = lower(fl, view[0] - fl.maxDur); i < fl.length && !crowded; i++) {
+        const f = fl[i]; if (f[0] > view[1]) break; if (f[1] < view[0]) continue;
+        const p = ends(f); if (!p) continue;
+        const dx = p[2] - p[0], dy = p[3] - p[1], u = Math.max(0, Math.min(1, ((px - p[0]) * dx + (py - p[1]) * dy) / (dx * dx + dy * dy || 1)));
+        const ex = p[0] + u * dx - px, ey = p[1] + u * dy - py;
+        if (ex * ex + ey * ey <= 9 && !(mode === "two" && u < .04) && !(mode === "two" && u > .96)) return { kind: "flight", it: f };
+      }
+      for (const row of rows) for (const L of row.lanes) {
+        if (py < L.y || py > L.y + L.h) continue;
+        if (L.kind === "state") { for (const list of st[row.di]) { const it = pick(list); if (it) return { kind: "state", it, di: row.di }; } return null; }
+        if (L.kind === "compute") { const it = pick(comp[L.r]); return it && { kind: "compute", it, r: L.r }; }
+        const upper = py < L.y + Math.floor(L.h / 2), order = upper ? [1, 0] : [2, 3, 4, 5, 0];
+        for (const k of order) { const it = pick(comm[L.r][k]); if (it) return { kind: KIND[k], it, r: L.r }; }
+        return null;
+      }
+      return null;
+    }
+    function words(h) {
+      const it = h.it, at = `<br>at ${it[0].toFixed(3)} ms, for ${ms(it[1] - it[0])}`;
+      const rq = q => q == null || q < 0 ? "" : ` · request ${q}`;
+      if (h.kind === "flight") return `<b>frame in flight</b>${rq(it[5])}<br>${esc(R[it[2]])} to ${esc(R[it[3]])}, frame ${it[6] == null ? "?" : it[6]} of its socket<br>` +
+        `bytes sent ${nb(it[4])}, bytes received ${nb(it[7])}<br>from the end of the send call to ${D.has_read ? "the start of the read" : "the end of the receiver's wait and read"}: ${ms(it[1] - it[0])}`;
+      if (h.kind === "state") return `<b>${esc(DV[h.di].name)}</b><br>${esc(stateName[it[2]])}${at}`;
+      const who = `<b>${esc(R[h.r])}</b>`;
+      if (h.kind === "compute") return `${who}${rq(it[2])}${it[3] >= 0 ? " · step " + it[3] : ""}<br>compute${it[4] ? " (the wait for the device before an all-reduce)" : ""}${at}`;
+      const peer = it[3] >= 0 ? esc(R[it[3]]) : "the coordinator";
+      const fr = it[6] == null ? "" : `<br>frame ${it[6]} of its socket`;
+      if (h.kind === "send") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>send call to ${peer}${fr}<br>bytes sent ${nb(it[4])}, bytes received at the other end ${nb(it[5])}${at}`;
+      if (h.kind === "read") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>receive from ${peer}: the read${fr}<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}${at}`;
+      if (h.kind === "copy") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>${WORDS.copy}${at}`;
+      return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>${WORDS[h.kind]}, for a frame from ${peer}${fr}` +
+        `${it[4] == null ? "" : `<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}`}${at}`;
+    }
+    let drag = null;
+    cv.addEventListener("mousemove", ev => {
+      const bb = cv.getBoundingClientRect(), px = ev.clientX - bb.left, py = ev.clientY - bb.top;
+      if (drag) { const dt = (drag.x - px) / (W - LW - RP) * (drag.v[1] - drag.v[0]); setView(drag.v[0] + dt, drag.v[1] + dt); return; }
+      const h = px >= LW ? hit(px, py) : null;
+      if (!h) { tip.style.display = "none"; return; }
+      tip.innerHTML = words(h); tip.style.display = "block";
+      tip.style.left = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8) + "px";
+    });
+    cv.addEventListener("mouseleave", () => { tip.style.display = "none"; drag = null; });
+    cv.addEventListener("mousedown", ev => { const bb = cv.getBoundingClientRect(); drag = { x: ev.clientX - bb.left, v: view.slice() }; cv.style.cursor = "grabbing"; });
+    window.addEventListener("mouseup", () => { drag = null; cv.style.cursor = "grab"; });
+    cv.addEventListener("dblclick", ev => { const bb = cv.getBoundingClientRect(); zoom(.25, Tm(ev.clientX - bb.left)); });
+    cv.addEventListener("wheel", ev => { if (!ev.ctrlKey && !ev.metaKey) return; ev.preventDefault(); const bb = cv.getBoundingClientRect(); zoom(ev.deltaY > 0 ? 1.25 : .8, Tm(ev.clientX - bb.left)); }, { passive: false });
+
+    function setView(a, b) {
+      const full = D.domain[1] - D.domain[0], w = Math.min(Math.max(b - a, full * 1e-7), full);
+      a = Math.min(Math.max(a, D.domain[0]), D.domain[1] - w);
+      view = [a, a + w]; draw(); mark();
+    }
+    function zoom(k, at) { if (at == null) at = (view[0] + view[1]) / 2; setView(at - (at - view[0]) * k, at + (view[1] - at) * k); }
+
+    // ---- controls ----
+    const presets = [["whole window", D.domain[0], D.domain[1]]].concat(D.presets || []);
+    function controls() {
+      const b = (label, on, pressed) => { const x = document.createElement("button"); x.textContent = label; if (pressed != null) x.setAttribute("aria-pressed", pressed); x.onclick = on; return x; };
+      const sep = () => { const s = document.createElement("span"); s.className = "sep"; return s; };
+      bar.innerHTML = "";
+      bar.append(b("two lanes per device", () => setMode("two"), mode === "two"), b("one lane per device, the view before session 14", () => setMode("one"), mode === "one"), sep());
+      presets.forEach((p, k) => { const x = b(p[0], () => setView(p[1], p[2]), false); x.dataset.p = k; bar.append(x); });
+      bar.append(sep(), b("zoom in", () => zoom(.5)), b("zoom out", () => zoom(2)), b("earlier", () => setView(view[0] - (view[1] - view[0]) / 2, view[1] - (view[1] - view[0]) / 2)),
+                 b("later", () => setView(view[0] + (view[1] - view[0]) / 2, view[1] + (view[1] - view[0]) / 2)));
+      const hint = document.createElement("span"); hint.className = "hint"; hint.textContent = "Drag to move. Double click, or Ctrl and the wheel, to zoom."; bar.append(hint);
+    }
+    function mark() { bar.querySelectorAll("button[data-p]").forEach(x => { const p = presets[x.dataset.p]; x.setAttribute("aria-pressed", Math.abs(p[1] - view[0]) < 1e-6 && Math.abs(p[2] - view[1]) < 1e-6); }); }
+    function setMode(m) { mode = m; controls(); legend(); draw(); mark(); }
+
+    // ---- legend ----
+    function legend() {
+      leg.innerHTML = "";
+      const sw = (label, paint) => { const s = document.createElement("span"), c = document.createElement("canvas"); c.width = 22 * dpr; c.height = 14 * dpr; c.style.width = "22px"; c.style.height = "14px";
+        const g = c.getContext("2d"); g.scale(dpr, dpr); g.fillStyle = C.surface; g.fillRect(0, 0, 22, 14); paint(g); s.append(c, document.createTextNode(label)); leg.append(s); };
+      const fill = (f, y, h) => g => { g.fillStyle = f; g.fillRect(0, y, 22, h); };
+      if (mode === "one") {
+        const used = new Set(); st.forEach(a => a.forEach((list, k) => { if (list.length) used.add(k); }));
+        stateFill.forEach((f, k) => { if (used.has(k)) sw(stateName[k], fill(f, 0, 14)); });
+      } else {
+        const has = k => comm.some(M => M[k].length);
+        sw("compute", fill(F.compute, 0, 14));
+        if (has(0)) sw(WORDS.copy, g => { g.fillStyle = C.state.transfer; g.fillRect(0, 0, 22, 14); g.fillStyle = C.surface; g.fillRect(1, 1, 20, 12); });
+        sw("send call (upper half)", fill(F.transfer, 0, 7));
+        if (has(2)) sw("receive: the read (lower half)", fill(F.transfer, 7, 7));
+        if (has(4)) sw(WORDS.net_wait, fill(F.net_wait, 7, 7));
+        if (has(5)) sw(WORDS.peer_wait, fill(F.peer_wait, 7, 7));
+        if (has(3)) sw(WORDS.wait, fill(F.wait, 7, 7));
+      }
+      sw("frame in flight", g => { g.strokeStyle = C.flight; g.globalAlpha = .55; g.beginPath(); g.moveTo(1, 3); g.lineTo(21, 11); g.stroke(); });
+      if (mode === "two") sw("request: a strip in its color and its number", g => { g.fillStyle = F.compute; g.fillRect(0, 0, 22, 14); g.fillStyle = C.request[1]; g.fillRect(0, 0, 22, 3);
+        g.fillStyle = C.surface; g.font = "10px sans-serif"; g.fillText("1", 3, 12); });
+      def.textContent = mode === "one"
+        ? "One lane per device: every instant has one state, and idle is a block. This is the view of the run card and of the pages before session 14."
+        : "Compute is the upper lane, communication the lower one. Idle is empty space. A send block is the send call only. It is narrow: the call hands the bytes " +
+          "to the kernel and returns. A receive block is the read only. The hatched block before it is the wait: the receiver was ready and the frame had not arrived, " +
+          "so the receive side is wider than the send side. The thin line between two rows is the frame in flight, from the end of the send call to the start of the " +
+          "read, with its duration. Time in the buffer of a busy receiver counts as in flight. The bytes are the same at both ends: the sender records what it sent, " +
+          "the receiver what it read, and a tooltip shows both with the frame number." + (D.notes && D.notes.length ? " " + D.notes.join(" ") : "");
+    }
+
+    controls(); legend();
+    if (window.ResizeObserver) new ResizeObserver(() => { if ((wrap.clientWidth || 0) !== W) draw(); }).observe(wrap);
+    draw(); mark();
+    return { setView, setMode, view: () => view.slice(), mode: () => mode, hit, redraw: draw };
+  }
+
+  function table(el, T) {
+    style();
+    if (!T) { el.innerHTML = ""; return; }
+    const tab = (rows, total) => "<table class='lanes-table'>" + rows.map((r, i) => `<tr${total && i === rows.length - 1 ? " class='total'" : ""}>` +
+      r.map(c => i ? `<td>${esc(c)}</td>` : `<th>${esc(c)}</th>`).join("") + "</tr>").join("") + "</table>";
+    el.innerHTML = (T.lines || []).map(l => `<p class='lanes-def'>${esc(l)}</p>`).join("") + tab(T.rows, true) + (T.links && T.links.length > 1 ? tab(T.links, false) : "");
+  }
+  return { mount, table };
+})();
+
+const D = {"info":{"run_id":"B4_7b_single_tl_r3","model":"qwen2.5-7b-bf16","placement":"experiments/session14_trust/placements/B4_7b_single.yaml","date":"2026-12-09T19:05:10+0200"},"ranks":[{"name":"s0/0","host":"m5","device":"mps","aligned":true}],"window":{"first_step":49,"last_step":51,"ms":371.172084,"req":10,"step_starts_ms":[0.0,124.085542,247.774334],"scope":"request 10"},"lanes":{"domain":[0,12078.5359],"origin":"time since the start of request 10","ranks":["s0/0"],"devices":[{"name":"m5 mps","host":"m5","ranks":["s0/0"],"split":true,"aligned":true}],"kinds":["copy","send","read","wait","net_wait","peer_wait"],"compute":[[0,0.0024,221.0822,10,40,0],[0,221.3911,344.4339,10,41,0],[0,344.4399,467.3945,10,42,0],[0,467.3992,591.9029,10,43,0],[0,591.9108,715.3282,10,44,0],[0,715.3318,839.0447,10,45,0],[0,839.0496,962.7502,10,46,0],[0,962.7537,1085.6888,10,47,0],[0,1085.6923,1209.079,10,48,0],[0,1209.0824,1333.1645,10,49,0],[0,1333.1685,1456.8533,10,50,0],[0,1456.8574,1580.2511,10,51,0],[0,1580.2555,1703.9662,10,52,0],[0,1703.9695,1826.4603,10,53,0],[0,1826.4636,1950.2022,10,54,0],[0,1950.2057,2073.3893,10,55,0],[0,2073.3925,2197.8309,10,56,0],[0,2197.8339,2321.5779,10,57,0],[0,2321.5828,2445.2711,10,58,0],[0,2445.2769,2571.9666,10,59,0],[0,2571.989,2695.8862,10,60,0],[0,2695.8903,2819.119,10,61,0],[0,2819.1223,2943.4062,10,62,0],[0,2943.4196,3067.1167,10,63,0],[0,3067.122,3190.6306,10,64,0],[0,3190.6357,3314.9985,10,65,0],[0,3315.0021,3439.8409,10,66,0],[0,3439.845,3564.3027,10,67,0],[0,3564.3061,3688.4787,10,68,0],[0,3688.4817,3812.1742,10,69,0],[0,3812.1787,3935.8005,10,70,0],[0,3935.8041,4059.9565,10,71,0],[0,4059.9601,4184.199,10,72,0],[0,4184.2053,4308.7807,10,73,0],[0,4308.7863,4432.6355,10,74,0],[0,4432.6393,4556.8451,10,75,0],[0,4556.8488,4680.8946,10,76,0],[0,4680.898,4805.0806,10,77,0],[0,4805.0839,4928.5612,10,78,0],[0,4928.5643,5052.3262,10,79,0],[0,5052.3294,5176.7685,10,80,0],[0,5176.7722,5301.3755,10,81,0],[0,5301.38,5427.2527,10,82,0],[0,5427.2611,5552.2459,10,83,0],[0,5552.2505,5677.9875,10,84,0],[0,5677.9931,5801.8064,10,85,0],[0,5801.811,5926.4829,10,86,0],[0,5926.4865,6052.21,10,87,0],[0,6052.2203,6177.2625,10,88,0],[0,6177.2668,6304.0208,10,89,0],[0,6304.0335,6428.6244,10,90,0],[0,6428.6292,6553.1767,10,91,0],[0,6553.1815,6677.8455,10,92,0],[0,6677.8492,6802.3674,10,93,0],[0,6802.371,6927.2656,10,94,0],[0,6927.2688,7051.9913,10,95,0],[0,7051.9952,7176.5122,10,96,0],[0,7176.516,7301.2795,10,97,0],[0,7301.2827,7428.0373,10,98,0],[0,7428.041,7552.9445,10,99,0],[0,7552.9477,7678.5353,10,100,0],[0,7678.5435,7803.2697,10,101,0],[0,7803.2748,7927.9946,10,102,0],[0,7927.9986,8053.2333,10,103,0],[0,8053.237,8177.7155,10,104,0],[0,8177.7197,8302.4636,10,105,0],[0,8302.4669,8427.3059,10,106,0],[0,8427.3096,8552.9652,10,107,0],[0,8552.9687,8677.835,10,108,0],[0,8677.8384,8802.6228,10,109,0],[0,8802.6262,8927.5045,10,110,0],[0,8927.5077,9053.2629,10,111,0],[0,9053.2739,9177.8994,10,112,0],[0,9177.9048,9303.2673,10,113,0],[0,9303.2728,9427.8437,10,114,0],[0,9427.8475,9561.3264,10,115,0],[0,9561.3298,9687.9398,10,116,0],[0,9687.9437,9814.2532,10,117,0],[0,9814.2631,9939.4326,10,118,0],[0,9939.4378,10065.75,10,119,0],[0,10065.7539,10191.4401,10,120,0],[0,10191.4439,10318.4596,10,121,0],[0,10318.4634,10443.7038,10,122,0],[0,10443.7073,10569.1364,10,123,0],[0,10569.1395,10695.2223,10,124,0],[0,10695.2256,10821.2618,10,125,0],[0,10821.2648,10946.5555,10,126,0],[0,10946.5586,11071.6894,10,127,0],[0,11071.6924,11196.938,10,128,0],[0,11196.941,11321.9438,10,129,0],[0,11321.9473,11446.7393,10,130,0],[0,11446.743,11572.2573,10,131,0],[0,11572.2605,11698.3025,10,132,0],[0,11698.3067,11824.4905,10,133,0],[0,11824.4936,11951.3436,10,134,0],[0,11951.3479,12078.5267,10,135,0]],"comm":[],"flights":[],"states":[[0,0,0.0024,221.0822],[0,0,221.3911,344.4339],[0,0,344.4399,467.3945],[0,0,467.3992,591.9029],[0,0,591.9108,715.3282],[0,0,715.3318,839.0447],[0,0,839.0496,962.7502],[0,0,962.7537,1085.6888],[0,0,1085.6923,1209.079],[0,0,1209.0824,1333.1645],[0,0,1333.1685,1456.8533],[0,0,1456.8574,1580.2511],[0,0,1580.2555,1703.9662],[0,0,1703.9695,1826.4603],[0,0,1826.4636,1950.2022],[0,0,1950.2057,2073.3893],[0,0,2073.3925,2197.8309],[0,0,2197.8339,2321.5779],[0,0,2321.5828,2445.2711],[0,0,2445.2769,2571.9666],[0,0,2571.989,2695.8862],[0,0,2695.8903,2819.119],[0,0,2819.1223,2943.4062],[0,0,2943.4196,3067.1167],[0,0,3067.122,3190.6306],[0,0,3190.6357,3314.9985],[0,0,3315.0021,3439.8409],[0,0,3439.845,3564.3027],[0,0,3564.3061,3688.4787],[0,0,3688.4817,3812.1742],[0,0,3812.1787,3935.8005],[0,0,3935.8041,4059.9565],[0,0,4059.9601,4184.199],[0,0,4184.2053,4308.7807],[0,0,4308.7863,4432.6355],[0,0,4432.6393,4556.8451],[0,0,4556.8488,4680.8946],[0,0,4680.898,4805.0806],[0,0,4805.0839,4928.5612],[0,0,4928.5643,5052.3262],[0,0,5052.3294,5176.7685],[0,0,5176.7722,5301.3755],[0,0,5301.38,5427.2527],[0,0,5427.2611,5552.2459],[0,0,5552.2505,5677.9875],[0,0,5677.9931,5801.8064],[0,0,5801.811,5926.4829],[0,0,5926.4865,6052.21],[0,0,6052.2203,6177.2625],[0,0,6177.2668,6304.0208],[0,0,6304.0335,6428.6244],[0,0,6428.6292,6553.1767],[0,0,6553.1815,6677.8455],[0,0,6677.8492,6802.3674],[0,0,6802.371,6927.2656],[0,0,6927.2688,7051.9913],[0,0,7051.9952,7176.5122],[0,0,7176.516,7301.2795],[0,0,7301.2827,7428.0373],[0,0,7428.041,7552.9445],[0,0,7552.9477,7678.5353],[0,0,7678.5435,7803.2697],[0,0,7803.2748,7927.9946],[0,0,7927.9986,8053.2333],[0,0,8053.237,8177.7155],[0,0,8177.7197,8302.4636],[0,0,8302.4669,8427.3059],[0,0,8427.3096,8552.9652],[0,0,8552.9687,8677.835],[0,0,8677.8384,8802.6228],[0,0,8802.6262,8927.5045],[0,0,8927.5077,9053.2629],[0,0,9053.2739,9177.8994],[0,0,9177.9048,9303.2673],[0,0,9303.2728,9427.8437],[0,0,9427.8475,9561.3264],[0,0,9561.3298,9687.9398],[0,0,9687.9437,9814.2532],[0,0,9814.2631,9939.4326],[0,0,9939.4378,10065.75],[0,0,10065.7539,10191.4401],[0,0,10191.4439,10318.4596],[0,0,10318.4634,10443.7038],[0,0,10443.7073,10569.1364],[0,0,10569.1395,10695.2223],[0,0,10695.2256,10821.2618],[0,0,10821.2648,10946.5555],[0,0,10946.5586,11071.6894],[0,0,11071.6924,11196.938],[0,0,11196.941,11321.9438],[0,0,11321.9473,11446.7393],[0,0,11446.743,11572.2573],[0,0,11572.2605,11698.3025],[0,0,11698.3067,11824.4905],[0,0,11824.4936,11951.3436],[0,0,11951.3479,12078.5267],[0,4,0.0,0.0024],[0,4,221.0822,221.3911],[0,4,344.4339,344.4399],[0,4,467.3945,467.3992],[0,4,591.9029,591.9108],[0,4,715.3282,715.3318],[0,4,839.0447,839.0496],[0,4,962.7502,962.7537],[0,4,1085.6888,1085.6923],[0,4,1209.079,1209.0824],[0,4,1333.1645,1333.1685],[0,4,1456.8533,1456.8574],[0,4,1580.2511,1580.2555],[0,4,1703.9662,1703.9695],[0,4,1826.4603,1826.4636],[0,4,1950.2022,1950.2057],[0,4,2073.3893,2073.3925],[0,4,2197.8309,2197.8339],[0,4,2321.5779,2321.5828],[0,4,2445.2711,2445.2769],[0,4,2571.9666,2571.989],[0,4,2695.8862,2695.8903],[0,4,2819.119,2819.1223],[0,4,2943.4062,2943.4196],[0,4,3067.1167,3067.122],[0,4,3190.6306,3190.6357],[0,4,3314.9985,3315.0021],[0,4,3439.8409,3439.845],[0,4,3564.3027,3564.3061],[0,4,3688.4787,3688.4817],[0,4,3812.1742,3812.1787],[0,4,3935.8005,3935.8041],[0,4,4059.9565,4059.9601],[0,4,4184.199,4184.2053],[0,4,4308.7807,4308.7863],[0,4,4432.6355,4432.6393],[0,4,4556.8451,4556.8488],[0,4,4680.8946,4680.898],[0,4,4805.0806,4805.0839],[0,4,4928.5612,4928.5643],[0,4,5052.3262,5052.3294],[0,4,5176.7685,5176.7722],[0,4,5301.3755,5301.38],[0,4,5427.2527,5427.2611],[0,4,5552.2459,5552.2505],[0,4,5677.9875,5677.9931],[0,4,5801.8064,5801.811],[0,4,5926.4829,5926.4865],[0,4,6052.21,6052.2203],[0,4,6177.2625,6177.2668],[0,4,6304.0208,6304.0335],[0,4,6428.6244,6428.6292],[0,4,6553.1767,6553.1815],[0,4,6677.8455,6677.8492],[0,4,6802.3674,6802.371],[0,4,6927.2656,6927.2688],[0,4,7051.9913,7051.9952],[0,4,7176.5122,7176.516],[0,4,7301.2795,7301.2827],[0,4,7428.0373,7428.041],[0,4,7552.9445,7552.9477],[0,4,7678.5353,7678.5435],[0,4,7803.2697,7803.2748],[0,4,7927.9946,7927.9986],[0,4,8053.2333,8053.237],[0,4,8177.7155,8177.7197],[0,4,8302.4636,8302.4669],[0,4,8427.3059,8427.3096],[0,4,8552.9652,8552.9687],[0,4,8677.835,8677.8384],[0,4,8802.6228,8802.6262],[0,4,8927.5045,8927.5077],[0,4,9053.2629,9053.2739],[0,4,9177.8994,9177.9048],[0,4,9303.2673,9303.2728],[0,4,9427.8437,9427.8475],[0,4,9561.3264,9561.3298],[0,4,9687.9398,9687.9437],[0,4,9814.2532,9814.2631],[0,4,9939.4326,9939.4378],[0,4,10065.75,10065.7539],[0,4,10191.4401,10191.4439],[0,4,10318.4596,10318.4634],[0,4,10443.7038,10443.7073],[0,4,10569.1364,10569.1395],[0,4,10695.2223,10695.2256],[0,4,10821.2618,10821.2648],[0,4,10946.5555,10946.5586],[0,4,11071.6894,11071.6924],[0,4,11196.938,11196.941],[0,4,11321.9438,11321.9473],[0,4,11446.7393,11446.743],[0,4,11572.2573,11572.2605],[0,4,11698.3025,11698.3067],[0,4,11824.4905,11824.4936],[0,4,11951.3436,11951.3479],[0,4,12078.5267,12078.5359]],"requests":[[10,0.0,12078.5359,0,0]],"presets":[["steps 49 to 51",1209.079,1580.2511],["step 49",1209.079,1333.1645],["step 50",1333.1645,1456.8533],["step 51",1456.8533,1580.2511]],"notes":[],"has_read":false,"blocks":96,"colors":{"state":{"compute":"#257de0","transfer":"#f47230","net_wait":"#fbb98c","peer_wait":"#7b8794","idle":"#c9ced6"},"hatched":["net_wait","peer_wait"],"wait":"#9a8c98","label":{"compute":"compute","transfer":"transfer (copy, send)","net_wait":"wait, data in flight","peer_wait":"wait, peer has not started to send","idle":"idle"},"wait_label":"wait (network or peer, not separable at this clock bound)","order":["compute","transfer","net_wait","peer_wait","idle"],"request":["#0072b2","#e69f00","#009e73","#f0e442","#cc79a7","#000000","#d55e00","#56b4e9"],"flight":"#191919","surface":"#ffffff","text":"#191919","text2":"#666666","grid":"#e4e6ea"}},"table":{"rows":[["device","compute","transfer","wait, data in flight","wait, peer has not started to send","idle","window","on the critical path"],["m5 mps","40.98 s (100.0%)","0.0000 s (0.0%)","0.0000 s (0.0%)","0.0000 s (0.0%)","0.0089 s (0.0%)","40.99 s","40.98 s"],["all 1 device (sum)","40.98 s (100.0%)","0.0000 s (0.0%)","0.0000 s (0.0%)","0.0000 s (0.0%)","0.0089 s (0.0%)","40.99 s of device time","40.98 s (100.0%) of the window"]],"links":[["link, sender to receiver","frames checked","differ","one end only","bytes sent","bytes received"]],"lines":["Compute on the critical path: 40.98 s (100.0%) of the window, beside 40.98 s of compute summed over the devices; 125.53 ms per decode token.","Frames checked at both ends: 0, differ: 0. Bytes sent 0, bytes received 0."]},"overlap":{"window_ms":40984.219335,"per_rank":{"s0/0":{"busy_share":0.9998741728869386,"overlap_share":0.0,"overlap_out_share":0.0,"overlap_in_share":0.0,"in_flight_share":0.0,"compute_ms":40979.062409,"host":"m5","device":"mps"}},"per_device":{"m5 mps":{"busy_share":0.9998741728869386,"overlap_share":0.0,"overlap_out_share":0.0,"overlap_in_share":0.0,"in_flight_share":0.0,"compute_ms":40979.062409,"ranks":["s0/0"]}},"links":{},"unmatched_links":[],"async_send":false},"per_step":[{"compute":125.5301400776699,"host_copy":0.0,"other":0.0166155857605178,"send":{},"wait":{}}],"links":[],"decode_steps":309,"decode_bytes_per_step":0.0,"decode_bytes_total":0,"all_bytes":{},"clock":{"s0/0":{"start":{"offset_mono_ns":0,"offset_wall_ns":0,"rtt_ns":0,"rtt_median_ns":0,"rounds":0,"at_mono_ns":0,"at_wall_ns":0},"end":{"offset_mono_ns":0,"offset_wall_ns":0,"rtt_ns":0,"rtt_median_ns":0,"rounds":0,"at_mono_ns":0,"at_wall_ns":0},"drift":null,"host":"m5","os":{"os_predicted_ns":0,"gap_ns":0,"disagree":false,"same_host":true}}},"hosts":{"m5":{"ranks":{"s0/0":{"process_cpu_cores":0.1287183418387914,"samples":3044,"interval_ms_mean":20.041313465330266}},"notes":[],"host_cpu_busy_fraction":0.15244553112530834,"net":{"lo0":{"rx_bytes":1024,"tx_bytes":1024}}}}};
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const f = (x, d = 2) => x == null ? "n/a" : Number(x).toFixed(d);
+const bytes = b => b == null ? "n/a" : b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(1) + " kB" : Math.round(b) + " B";
+const tip = $("tip");
+function showTip(ev, html) { tip.innerHTML = html; tip.style.display = "block"; const w = tip.offsetWidth; tip.style.left = Math.min(ev.clientX + 14, innerWidth - w - 8) + "px"; tip.style.top = (ev.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+const R = D.ranks, names = R.map(r => r.name);
+const i = D.info || {};
+$("title").textContent = "Run timeline" + (i.run_id ? ": " + i.run_id : "");
+$("sub").textContent = [i.model && "model " + i.model, i.placement && "placement " + i.placement, i.date, R.length + " ranks", D.decode_steps + " decode steps recorded"].filter(Boolean).join(" · ");
+
+const FILL = { compute: "var(--state-compute)", copy: "var(--state-transfer)", send: "url(#pat-send)", wait: "url(#pat-state-wait)", other: "var(--state-idle)" };
+const sw = (fill, label) => `<span><svg viewBox="0 0 16 12"><rect width="16" height="12" fill="${fill}"/></svg>${label}</span>`;
+
+// ---- stacked bars: mean ms per decode step ----
+(function () {
+  const segs = D.per_step.map((p, k) => {
+    const a = [["compute", FILL.compute, p.compute, null], ["copy between device and host", FILL.copy, p.host_copy, null]];
+    names.forEach(n => { if (p.send[n]) a.push(["send to " + n, FILL.send, p.send[n], n]); });
+    names.forEach(n => { if (p.wait[n]) a.push(["wait for " + n, FILL.wait, p.wait[n], n]); });
+    if (p.other > 0) a.push(["other", FILL.other, p.other, null]);
+    return a;
+  });
+  const tot = segs.map(a => a.reduce((s, x) => s + x[2], 0)), max = Math.max(...tot, 1e-9);
+  const W = 1100, L = 190, Rm = 80, rowH = 26, gap = 12, H = R.length * (rowH + gap) + 34, pw = W - L - Rm;
+  const ticks = niceTicks(0, max, 6);
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mean time per decode step by rank">`;
+  ticks.forEach(t => { const x = L + t / max * pw; s += `<line x1="${x}" x2="${x}" y1="0" y2="${H - 30}" stroke="var(--chart-grid)"/><text x="${x}" y="${H - 16}" text-anchor="middle">${f(t, t < 10 ? 1 : 0)}</text>`; });
+  s += `<text x="${L + pw / 2}" y="${H - 2}" text-anchor="middle">mean time per decode step (ms)</text>`;
+  R.forEach((r, k) => {
+    const y = k * (rowH + gap) + 2; let x = L;
+    s += `<text class="lab" x="8" y="${y + 12}">${esc(r.name)}</text><text x="8" y="${y + 25}">${esc(r.host)} · ${esc(r.device)}</text>`;
+    segs[k].forEach((g, j) => { const w = g[2] / max * pw; if (w > 0) s += `<rect data-b="${k},${j}" x="${x + 1}" y="${y}" width="${Math.max(w - 2, .5)}" height="${rowH}" rx="2" fill="${g[1]}"/>`; x += w; });
+    s += `<text class="lab" x="${x + 6}" y="${y + 17}">${f(tot[k])} ms</text>`;
+  });
+  $("bars").innerHTML = s + "</svg>";
+  $("bars").addEventListener("mousemove", ev => { const b = ev.target.getAttribute && ev.target.getAttribute("data-b"); if (!b) return hideTip(); const [k, j] = b.split(",").map(Number), g = segs[k][j]; showTip(ev, `<b>${esc(R[k].name)}</b><br>${esc(g[0])}<br>${f(g[2], 3)} ms per step (${f(100 * g[2] / tot[k], 1)}%)`); });
+  $("bars").addEventListener("mouseleave", hideTip);
+  $("bars-note").textContent = `Mean over ${D.decode_steps} decode steps. A step of a rank starts when the frame that triggers it arrives, so the wait before it is part of the step.`;
+  let t = "<tr><th>rank</th><th>total ms</th><th>compute</th><th>copy</th><th>send</th><th>wait</th><th>other</th><th>compute share</th></tr>";
+  D.per_step.forEach((p, k) => { const sd = Object.values(p.send).reduce((a, b) => a + b, 0), wt = Object.values(p.wait).reduce((a, b) => a + b, 0); t += `<tr><td>${esc(R[k].name)} (${esc(R[k].host)})</td><td>${f(tot[k])}</td><td>${f(p.compute)}</td><td>${f(p.host_copy)}</td><td>${f(sd)}</td><td>${f(wt)}</td><td>${f(p.other)}</td><td>${f(100 * p.compute / (tot[k] || 1), 1)}%</td></tr>`; });
+  $("bars-table").innerHTML = t;
+  $("legend1").innerHTML = sw(FILL.compute, "compute") + sw(FILL.copy, "copy between device and host") + sw(FILL.send, "send (one segment per peer)") +
+    sw(FILL.wait, "wait for a frame (one segment per peer)") + sw(FILL.other, "other");
+})();
+
+function niceTicks(a, b, n) { const span = b - a || 1, raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = [1, 2, 5, 10].find(m => m * p >= raw) * p, out = []; for (let t = Math.ceil(a / m) * m; t <= b + 1e-9; t += m) out.push(Math.round(t / m) * m); return out; }
+
+// ---- busy and overlap share ----
+(function () {
+  const o = D.overlap;
+  if (!o) { $("ov").innerHTML = "<p class='note'>No request interval was recorded.</p>"; return; }
+  const pc = x => x == null ? "n/a" : f(100 * x, 1) + "%";
+  const known = !(o.unmatched_links && o.unmatched_links.length);
+  $("legend3").innerHTML = sw("var(--chart-text)", "computing while a frame of this rank is in flight") + sw(FILL.compute, "computing, nothing in flight") + sw(FILL.other, "not computing");
+  const W = 1100, L = 190, Rm = 190, rowH = 22, gap = 12, H = R.length * (rowH + gap) + 34, pw = W - L - Rm;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Busy share and overlap share by rank">`;
+  [0, 25, 50, 75, 100].forEach(t => { const x = L + t / 100 * pw; s += `<line x1="${x}" x2="${x}" y1="0" y2="${H - 30}" stroke="var(--chart-grid)"/><text x="${x}" y="${H - 16}" text-anchor="middle">${t}%</text>`; });
+  s += `<text x="${L + pw / 2}" y="${H - 2}" text-anchor="middle">share of the time in which a request was in work</text>`;
+  R.forEach((r, k) => {
+    const v = o.per_rank[r.name] || { busy_share: 0, overlap_share: 0 }, y = k * (rowH + gap) + 2;
+    const a = (v.overlap_share || 0) * pw, b = (v.busy_share - (v.overlap_share || 0)) * pw;
+    s += `<text class="lab" x="8" y="${y + 10}">${esc(r.name)}</text><text x="8" y="${y + 23}">${esc(r.host)} · ${esc(r.device)}</text>`;
+    s += `<rect x="${L}" y="${y}" width="${pw}" height="${rowH}" rx="2" fill="${FILL.other}"/>`;
+    if (a > 0) s += `<rect data-o="${k},0" x="${L}" y="${y}" width="${Math.max(a - 1, .5)}" height="${rowH}" rx="2" fill="var(--chart-text)"/>`;
+    if (b > 0) s += `<rect data-o="${k},1" x="${L + a + 1}" y="${y}" width="${Math.max(b - 1, .5)}" height="${rowH}" rx="2" fill="${FILL.compute}"/>`;
+    s += `<text class="lab" x="${L + pw + 8}" y="${y + 15}">busy ${pc(v.busy_share)} · overlap ${pc(v.overlap_share)}</text>`;
+  });
+  $("ov").innerHTML = s + "</svg>";
+  $("ov").addEventListener("mousemove", ev => { const d = ev.target.getAttribute && ev.target.getAttribute("data-o"); if (!d) return hideTip(); const [k, j] = d.split(",").map(Number), v = o.per_rank[R[k].name];
+    showTip(ev, `<b>${esc(R[k].name)}</b><br>${!known ? "computing: " + pc(v.busy_share) : j ? "computing, nothing in flight: " + pc(v.busy_share - v.overlap_share) : "computing with a frame in flight: " + pc(v.overlap_share)}<br>compute ${f(v.compute_ms, 1)} ms of ${f(o.window_ms, 1)} ms`); });
+  $("ov").addEventListener("mouseleave", hideTip);
+  let t = "<tr><th>rank or device</th><th>busy share</th><th>overlap share</th><th>with a frame it sent</th><th>with a frame addressed to it</th><th>a frame in flight</th><th>compute ms</th></tr>";
+  const row = (n, v) => `<tr><td>${esc(n)}</td><td>${pc(v.busy_share)}</td><td>${pc(v.overlap_share)}</td><td>${pc(v.overlap_out_share)}</td><td>${pc(v.overlap_in_share)}</td><td>${pc(v.in_flight_share)}</td><td>${f(v.compute_ms, 1)}</td></tr>`;
+  R.forEach(r => { if (o.per_rank[r.name]) t += row(r.name + " (" + r.host + ")", o.per_rank[r.name]); });
+  Object.entries(o.per_device || {}).forEach(([n, v]) => { t += row("device " + n + ": " + v.ranks.join(", "), v); });
+  $("ov-table").innerHTML = t;
+  $("ov-note").textContent = `Over the ${f(o.window_ms, 1)} ms in which at least one request was in work. Busy: the rank computes. Overlap: it computes while a frame it sent, or one addressed to it, is in flight. A frame is in flight from the start of its send until the receiver has read it (so a frame that waits in the buffer of a busy receiver counts), on aligned clocks (error at most half a round trip).`
+    + (o.async_send ? " This run sent off the compute thread: a compute span is the time of the compute thread, not of the device." : "")
+    + (known ? "" : " Sends and receives do not match on: " + o.unmatched_links.join(", ") + ". The frames in flight of this run are therefore not known, and it has no overlap share: the bars show the busy share only.");
+})();
+
+// ---- timeline: two lanes per device (lanes.js) ----
+(function () {
+  const w = D.window;
+  if (!w || !D.lanes) { $("tl").innerHTML = "<p class='note'>No decode steps were recorded.</p>"; return; }
+  $("tl-title").textContent = `Timeline of ${w.scope}`;
+  $("tl-note").textContent = `Every device has a compute lane and a communication lane; a device with several ranks has one row per rank in each. ` +
+    `The view opens on decode steps ${w.first_step} to ${w.last_step}. All times are on the coordinator clock.` +
+    (D.overlap && D.overlap.async_send ? " This run sent off the compute thread: a compute block is the time of the compute thread, which no longer waits for the device." : "");
+  const p = (D.lanes.presets || [])[0];
+  window.TL = Lanes.mount($("tl"), D.lanes, p && p[0].startsWith("steps") ? { view: [p[1], p[2]] } : {});
+  Lanes.table($("tl-table"), D.table);
+})();
+
+// ---- tables ----
+(function () {
+  let t = "<tr><th>link (sender to receiver)</th><th>bytes per decode step</th><th>decode total</th><th>whole run</th></tr>", all = 0;
+  const seen = new Set();
+  D.links.forEach(l => { const k = l.from + " -> " + l.to; seen.add(k); const a = D.all_bytes[k] || 0; t += `<tr><td>${esc(l.from)} to ${esc(l.to)}</td><td>${bytes(l.bytes_per_step)}</td><td>${bytes(l.bytes)}</td><td>${bytes(a)}</td></tr>`; });
+  Object.entries(D.all_bytes).forEach(([k, a]) => { all += a; if (!seen.has(k)) t += `<tr><td>${esc(k.replace(" -> ", " to "))}</td><td>0 B</td><td>0 B</td><td>${bytes(a)}</td></tr>`; });
+  t += `<tr class="total"><td>this configuration, all links</td><td>${bytes(D.decode_bytes_per_step)}</td><td>${bytes(D.decode_bytes_total)}</td><td>${bytes(all)}</td></tr>`;
+  $("links").innerHTML = t;
+  let c = "<tr><th>rank</th><th class='l'>host</th><th>offset at start (ms)</th><th>round trip (ms)</th><th>offset at end (ms)</th><th>drift during the run (µs)</th><th>drift (ppm)</th><th>gap to the OS time sync (ms)</th><th>bound of the OS sync (ms)</th></tr>";
+  Object.entries(D.clock || {}).forEach(([n, v]) => { const s = v.start || {}, e = v.end, d = v.drift, o = v.os || {};
+    c += `<tr><td>${esc(n)}</td><td class="l">${esc(v.host || "")}</td><td>${f(s.offset_wall_ns / 1e6, 3)}</td><td>${f(s.rtt_ns / 1e6, 3)}</td><td>${e ? f(e.offset_wall_ns / 1e6, 3) : "n/a"}</td><td>${d ? f(d.drift_ns / 1e3, 1) : "n/a"}</td><td>${d && d.ppm != null ? f(d.ppm, 2) : "n/a"}</td><td>${o.gap_ns != null ? f(o.gap_ns / 1e6, 2) + (o.disagree ? " (over 2 ms)" : "") : "n/a"}</td><td>${o.os_bound_ns != null ? f(o.os_bound_ns / 1e6, 1) : (o.same_host ? "same host" : "n/a")}</td></tr>`; });
+  $("clock").innerHTML = c;
+  let h = "<tr><th>host</th><th>host CPU busy</th><th class='l'>process CPU (cores) per rank</th><th class='l'>network bytes in / out</th><th>GPU util mean</th><th class='l'>notes</th></tr>";
+  Object.entries(D.hosts || {}).forEach(([n, v]) => {
+    const pr = Object.entries(v.ranks || {}).map(([r, x]) => `${esc(r)} ${f(x.process_cpu_cores)}`).join(", ");
+    const net = Object.entries(v.net || {}).map(([k, x]) => `${esc(k)} ${bytes(x.rx_bytes)} / ${bytes(x.tx_bytes)}`).join(", ");
+    h += `<tr><td>${esc(n)}</td><td>${v.host_cpu_busy_fraction != null ? f(100 * v.host_cpu_busy_fraction, 1) + "%" : "n/a"}</td><td class="l">${pr}</td><td class="l">${net || "n/a"}</td><td>${v.gpu_util_mean_percent != null ? f(v.gpu_util_mean_percent, 1) + "%" : "n/a"}</td><td class="l">${esc((v.notes || []).join("; "))}</td></tr>`; });
+  $("hosts").innerHTML = h;
+})();
+</script>
+</body>
+</html>

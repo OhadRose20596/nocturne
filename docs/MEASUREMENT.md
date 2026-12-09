@@ -92,7 +92,7 @@ What a reader must know:
 - `send` is the time to hand the bytes to the kernel. It is not the time on the wire.
 - A wait is the time blocked. It contains the peer's own compute and the network in both directions. The recorder does not split these two. They can be separated later by subtracting the peer's busy time in the same window, which needs the aligned clocks of section 2.
 - An all-reduce frame leaves on a helper thread when it is large (prefill of a long prompt in a group), or when the frame before it on that link is still leaving. The hand over on the compute thread is a `host_copy` span. The helper thread records its own `tx_send` span, from just before its `Link.send` to its return, with the destination and the bytes. A helper waits for the helper of the frame before it on that link, so the transport of a queued frame starts later than its hand over. Until 2026-12-02 the hand over itself was recorded as `send`, so a queued frame was marked before its transport began. Codex showed it with a test link whose first send took 100 ms: the second frame of a pair was marked 105 ms early (finding 4). No saved run was measured for it. Timeline files recorded before that date keep the old marking. "Large" was "over 1 MiB" until session 10 part 3. Since then it is "more than fits half the send buffer the kernel granted": still 1 MiB on the Macs, 212992 bytes on Linux with default settings, which is every 7B prefill of 30 tokens or more. So on gtx and pc the `send` and `allreduce_wait` spans of a TP prefill are not comparable with recordings made before part 3. The bytes on the wire are the same.
-- The device sync at the end of `compute` exists only with the recorder. Without it the same wait happens inside the copy that follows. So the recorder moves time from `host_copy` to `compute`; it does not add work.
+- The device sync at the end of `compute` exists only with the recorder. Without it the same wait happens inside the copy that follows. So the recorder moves time from `host_copy` to `compute`; it does not add work. It is not free all the same: session 14 measured about 0.18 ms per all-reduce on MPS for the sync, the clock readings and the records together (section 20).
 
 Overhead and identity, measured: section 6.
 
@@ -546,7 +546,25 @@ What the check can and cannot find. Both numbers come from the same header forma
 
 ## 20. The cost of the recorder (session 14)
 
-The recorder takes a clock reading per span and, on a GPU rank, waits for the device at the end of a compute span. Session 11 measured its cost between machines. Session 14 measures it on the M5 loopback, where there is no network to hide it: the standard workload, three runs with `--timeline` and three without, for one rank, a TP group of two and a pipeline of two, on the 1.5B and the 7B model. The numbers and the reading are in `experiments/RESULTS.md` and in `experiments/session14_trust/VERIFY.md`.
+The recorder takes a clock reading per span and, on a GPU rank, waits for the device at the end of a compute span. Session 10 measured its cost once: 9.3 ms per step on 1.5B with three TP ranks on the M5 (section 6). Session 14 measures it on the M5 loopback, where there is no network to hide it: the standard workload, three runs with `--timeline` and three without, in turns, for one rank, a TP group of two and a pipeline of two, on the 1.5B and the 7B model in bf16.
+
+| model | placement | tokens per second without | with `--timeline` | difference | ms per decode token |
+|---|---|---|---|---|---|
+| 1.5B | one rank | 29.03 | 29.22 | +0.7% | -0.23 |
+| 1.5B | TP 2 | 16.65 | 14.12 | -15.2% | +10.91 |
+| 1.5B | PP 2 | 28.90 | 28.49 | -1.4% | +0.37 |
+| 7B | one rank | 7.80 | 7.81 | +0.1% | -0.25 |
+| 7B | TP 2 | 6.40 | 6.02 | -5.9% | +9.93 |
+| 7B | PP 2 | 7.69 | 7.69 | 0.0% | -0.01 |
+
+Medians of three runs. The spread between the runs of one cell is 0.3 to 1.4 percent, so a difference under about 1 percent is not shown.
+
+- One rank and a pipeline: no cost that three runs can show, except about 1 percent on the 1.5B pipeline.
+- A TP group pays about 10 ms per decode token on both models, which is 0.17 to 0.19 ms per all-reduce (57 per token). The cost is fixed per all-reduce. Its share is 15 and 6 percent here because an all-reduce on loopback takes only 1.1 and 1.75 ms.
+- So the note of section 3 needs a second half. The sync at the end of `compute` moves time from `host_copy` to `compute`, and with the clock readings and the records of about six spans it also costs about 0.18 ms per all-reduce on MPS.
+- Tokens per second of a TP run with `--timeline` are therefore lower than the same run without. Compare runs with the recorder in the same state. Between hosts, where an all-reduce took 10 to 19 ms over Wi-Fi, the same cost would be 1 to 2 percent; that half is measured in part 2 of session 14.
+
+The 7B runs swapped (24 GB, applications open). The record with every run is `experiments/session14_trust/VERIFY.md` section 12; the note is in `experiments/RESULTS.md`.
 
 ## 21. Where the time of one all-reduce goes (session 14)
 

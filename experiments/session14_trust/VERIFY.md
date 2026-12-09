@@ -228,3 +228,432 @@ The first round caught 31 of 32. The survivor was the report of a request with m
 4. The gate of the estimate is per family, because one gate over all shapes hid the failure on bf16 (section 3).
 5. `--profiles` and `--links` still win over the registry. `--fresh` is the old behavior. A LAN run without the new options calls the planner exactly as before.
 6. The link probe of an agent host uses `--paths lan,relay` until Ohad answers the open question about mapping ports 50077 and 50078 on the two home routers.
+
+## 9. B1: compute on the critical path
+
+The definition was written first, in `docs/MEASUREMENT.md` section 17, with a worked example of two ranks and two segments. The code is `timeline.critical_compute`. The run card, the report, the timeline page, the dashboard run page and the explorer show it beside the sum.
+
+Tests with a known answer (`tests/bench/test_session14_measure.py`): two ranks in one group, a group of three, a pipeline of three, prefill and decode apart, three requests in flight, requests one after another and in two waves, ranks whose segments do not match, a warm-up request, and a request with more compute on its path than its own time.
+
+Every recorded run of session 11 that has a timeline, read with the new code (117 run folders; 114 completed):
+
+| kind of run | runs | critical over the sum of all devices (min, median, max) | critical over the window (min, median, max) |
+|---|---|---|---|
+| pipeline (PP3, PP6) | 56 | 0.34, 1.00, 1.00 | 0.37, 0.89, 1.00 |
+| TP group of three | 41 | 0.29, 0.39, 0.70 | 0.04, 0.91, 0.92 |
+| hybrid (a stage and a TP group of two) | 7 | 0.23, 0.42, 0.70 | 0.13, 0.18, 0.44 |
+| other (one rank, cold and warm starts) | 10 | 1.00, 1.00, 1.00 | 0.67, 0.81, 1.00 |
+
+- In all 114 completed runs the critical value is no larger than the window and no larger than the sum. No request had more compute on its path than its own time, and no step had ranks whose segments did not match.
+- The three runs that did not complete (`PS_h2_7b_r1`, `TM_p3_7b_r1`, `X32_cold_r1`) are read too. The bounds are not claimed for them. `PS_h2_7b_r1` breaks one, and the result names it (`uneven_requests`, `over_request`).
+- A pipeline with one request in flight gives a ratio of 1.00: the sum is the path. The pipelines below 1.00 are the runs with several requests in flight (for example `P6_all_r1`: 15.4 s on the path of a request, 45.3 s over all devices, a window of 38.3 s).
+- In a TP group of three the sum counts the same instant three times. The median ratio is 0.39.
+
+One run in full, `A5_t3_15b_wifi_r1` (1.5B, TP3 over Wi-Fi, m5, gtx, air):
+
+| | seconds |
+|---|---|
+| compute, m5 | 38.37 |
+| compute, gtx | 58.21 |
+| compute, air | 37.74 |
+| the sum of the three | 134.3 |
+| compute on the critical path | 59.28 (17.3% of the window) |
+| the window | 341.7 |
+
+The card of session 11 would have read "134 s of compute in a window of 342 s". The job waited 59 s for compute.
+
+## 10. B2: seconds beside every share
+
+Every place that showed a share now shows seconds first and the share in brackets (`timeline.s_share`): the run card (`card.py`), the report across runs (`report.py`), `timeline.html`, the dashboard run page and the explorer export. Per device: compute, transfer, wait with data in flight, wait for a peer that has not started to send, idle, and the window. Then the totals of the run and the critical compute beside the sum. `docs/MEASUREMENT.md` section 18.
+
+Tests: `test_seconds_come_first_and_the_share_in_brackets`, `test_the_table_has_seconds_per_state_the_sums_and_the_critical_compute_beside_the_sum`, and the page tests of part C (section 17). Checked on scratch copies of `A5_t3_15b_wifi_r1` (card and timeline page) and on a report over six runs of session 11.
+
+## 11. B3: bytes at both ends of every frame
+
+`timeline.frame_check` pairs every send with the read of the same frame at the other end (the order on the link, section 3.1 of MEASUREMENT) and compares the bytes. The card prints the frames checked and the frames that differ. A run with any difference, or with a send that has no read, is marked. `docs/MEASUREMENT.md` section 19.
+
+All completed runs of session 11 with frames between ranks (111 runs):
+
+| | |
+|---|---|
+| frames checked | 3,091,703 |
+| frames whose two ends differ | 0 |
+| sends with no read | 0 |
+| bytes handed to the kernel by senders | 46,960,563,880 |
+| bytes read by receivers | 46,960,563,880 |
+
+Every wait span that ends a read carries bytes; a span without bytes would show as an unpaired send, and there is none. The tooltip of a send block and of its receive block shows the frame number and the bytes of both ends (checked in the browser, section 17.2).
+
+Tests: `test_every_frame_is_checked_at_both_ends`, `test_a_frame_whose_two_ends_differ_is_counted_and_named`, `test_a_send_with_no_receive_is_unpaired_and_its_bytes_stay_in_the_sent_total`, `test_frame_numbers_tie_a_send_block_to_its_receive_block`, `test_every_recorded_tp_run_of_session_11_that_completed_has_no_frame_that_differs`.
+
+## 12. B4: the cost of the recorder
+
+**What ran.** M5 alone, loopback, mps, torch 2.14.1, 2026-12-09 from 18:40 to 19:11, commit `ad69f78`, engine hash `93d6600e7a37`. The standard workload (`experiments/session11_measure/workload_w1.json`: 11 prompts, 320 tokens generated, one warm-up prompt). Per model three placements: one rank, a TP group of two, a pipeline of two (14 and 14 layers). Per placement three runs without `--timeline` and three with it, in turns (off, on, next placement), three rounds. 36 runs, `experiments/session14_trust/runs/B4_*`, started by `b4_series.sh`. The table is made by `b4_table.py` from the records.
+
+All 36 runs completed. Within a placement the tokens are the same with the recorder on and off. Every run meets the identity criterion against its R0 reference (8 of 8).
+
+Tokens per second, all prompts, prefill included (the number of the run card):
+
+| model | placement | without `--timeline`, r1 r2 r3 | median | with `--timeline`, r1 r2 r3 | median | difference of the medians | spread of the runs without |
+|---|---|---|---|---|---|---|---|
+| 1.5B bf16 | one rank | 27.89 29.03 29.44 | 29.03 | 29.05 29.22 29.41 | 29.22 | +0.7% | 5.4% |
+| 1.5B bf16 | TP 2 | 16.65 16.70 16.63 | 16.65 | 14.12 14.02 14.12 | 14.12 | -15.2% | 0.4% |
+| 1.5B bf16 | PP 2 | 28.77 28.90 28.91 | 28.90 | 28.49 28.14 28.63 | 28.49 | -1.4% | 0.5% |
+| 7B bf16 | one rank | 7.79 7.84 7.80 | 7.80 | 7.76 7.82 7.81 | 7.81 | +0.1% | 0.6% |
+| 7B bf16 | TP 2 | 6.40 6.36 6.41 | 6.40 | 5.98 6.02 6.03 | 6.02 | -5.9% | 0.8% |
+| 7B bf16 | PP 2 | 7.66 7.76 7.69 | 7.69 | 7.74 7.69 7.67 | 7.69 | +0.0% | 1.3% |
+
+Tokens per second of decode alone:
+
+| model | placement | without `--timeline`, r1 r2 r3 | median | with `--timeline`, r1 r2 r3 | median | difference of the medians | spread of the runs without |
+|---|---|---|---|---|---|---|---|
+| 1.5B bf16 | one rank | 28.49 29.68 30.09 | 29.68 | 29.72 29.89 30.09 | 29.89 | +0.7% | 5.4% |
+| 1.5B bf16 | TP 2 | 17.10 17.15 17.11 | 17.11 | 14.42 14.32 14.42 | 14.42 | -15.7% | 0.3% |
+| 1.5B bf16 | PP 2 | 29.55 29.70 29.69 | 29.69 | 29.36 28.92 29.40 | 29.36 | -1.1% | 0.5% |
+| 7B bf16 | one rank | 7.95 7.99 7.95 | 7.95 | 7.91 7.98 7.97 | 7.97 | +0.2% | 0.6% |
+| 7B bf16 | TP 2 | 6.58 6.54 6.60 | 6.58 | 6.13 6.18 6.19 | 6.18 | -6.1% | 1.0% |
+| 7B bf16 | PP 2 | 7.83 7.93 7.85 | 7.85 | 7.90 7.86 7.84 | 7.86 | +0.0% | 1.4% |
+
+The cost in time per decode token (medians):
+
+| model | placement | without, ms per token | with, ms per token | difference | every run with is slower than every run without |
+|---|---|---|---|---|---|
+| 1.5B bf16 | one rank | 33.69 | 33.46 | -0.23 ms | no |
+| 1.5B bf16 | TP 2 | 58.46 | 69.37 | +10.91 ms | yes |
+| 1.5B bf16 | PP 2 | 33.68 | 34.05 | +0.37 ms | yes |
+| 7B bf16 | one rank | 125.79 | 125.54 | -0.25 ms | no |
+| 7B bf16 | TP 2 | 151.94 | 161.87 | +9.93 ms | yes |
+| 7B bf16 | PP 2 | 127.31 | 127.30 | -0.01 ms | no |
+
+What it says:
+
+- **One rank and a pipeline: no cost that three runs can show**, except about 1 percent on the 1.5B pipeline (0.37 ms per token, and all three runs with the recorder are below all three without). On one rank the two sets overlap. The first run of the series (`B4_15b_single_off_r1`, 27.89) is the low one of its cell; that is the spread of 5.4 percent in the table.
+- **A TP group pays.** 15 percent on 1.5B and 6 percent on 7B. In time it is the same on both models: 10.9 and 9.9 ms per decode token, which is 0.17 to 0.19 ms per all-reduce (57 per token). The cost is fixed per all-reduce. Its share is large here because an all-reduce on loopback takes only 1.1 ms on 1.5B and 1.75 ms on 7B (section 13.2).
+- This agrees with the one earlier number: 9.3 ms per step on 1.5B with three TP ranks on the M5 (session 10, `docs/MEASUREMENT.md` section 6).
+- What the recorder adds per all-reduce: a wait for the device at the end of the compute span, so that compute and copy can be told apart, and a clock reading and a record for each of about six spans. `docs/MEASUREMENT.md` section 3 said the sync "moves time, it does not add work". The runs say it also costs about 0.18 ms per all-reduce on MPS. Section 20 of MEASUREMENT now says so.
+- **What it means for the numbers of a TP run.** Tokens per second of a run with `--timeline` are lower than the same run without. On loopback the gap is 6 to 15 percent. Between hosts an all-reduce took 10 to 19 ms over Wi-Fi (section 13.1); if the cost per all-reduce is the same there, the gap is 1 to 2 percent. That is an expectation, not a measurement. The between-host half of B4 is part 2.
+
+Limits and one repeated run:
+
+- Three runs per cell. The spread between runs of one cell is 0.3 to 1.4 percent (5.4 percent in the one cell with the first run of the series). A difference below about 1 percent is not shown by this series.
+- Both ranks of TP 2 and PP 2 share one GPU. A TP rank on its own GPU waits for the device for less time.
+- **The 7B runs swapped.** The M5 has 24 GB and Ohad's applications were open. Swap in use went from 2.7 GB before the first 7B run to between 6.0 and 9.9 GB during the series (the script prints it before every run: `b4_series_7b.out`; the highest reading, 9.9 GB, was taken by hand during the second run). The rates were steady all the same: the three runs of a cell are within 1.4 percent.
+- `B4_15b_single_tl_r1` was made twice. I started the series first with a time limit that was too short, stopped it ten seconds into this run, and started it again detached. The half-written folder (no outcome, no token) was moved out of the session folder, and the run was made at the end of the 1.5B series instead of second. `B4_15b_single_off_r1` is from the first start and completed whole.
+
+Critical compute and the frame check of the 18 runs with a timeline:
+
+| runs | compute on the critical path | sum over the ranks | window | frames checked | differ |
+|---|---|---|---|---|---|
+| 1.5B one rank | 10.87 to 11.01 s | the same | 10.88 to 11.02 s | 0 | 0 |
+| 1.5B PP 2 | 10.93 to 11.12 s | the same | 11.18 to 11.37 s | 656 | 0 |
+| 1.5B TP 2 | 12.56 to 12.77 s | 23.78 to 24.35 s | 22.66 to 22.82 s | 38,048 | 0 |
+| 7B one rank | 40.93 to 41.25 s | the same | 40.93 to 41.26 s | 0 | 0 |
+| 7B PP 2 | 41.05 to 41.42 s | the same | 41.34 to 41.70 s | 656 | 0 |
+| 7B TP 2 | 41.76 to 42.74 s | 81.43 to 83.51 s | 53.05 to 53.47 s | 38,048 | 0 |
+
+The TP rows show why B1 was needed: the sum over the two ranks (24 s, 83 s) is longer than the window (23 s, 53 s). The compute on the path is 55 percent of the window on 1.5B and 79 percent on 7B.
+
+## 13. B5: where the time of one all-reduce goes
+
+`python -m nocturne.engines.torch_tp.tpcost RUN_DIR [--out DIR]` reads a recorded run. Per TP group, per rank and per phase it gives the parts of one all-reduce as the rank's recorder saw them: compute, device sync, copy to the host, send, wait with data in flight, wait for a peer that has not started to send, the sum and the copy back. Median and 90th percentile. It writes a table (`tpcost.md`), the numbers (`tpcost.json`) and a page with a stacked bar per rank (`tpcost.html`). It never writes into the run folder unless `--out` points there. `docs/MEASUREMENT.md` section 21.
+
+### 13.1 Runs of session 11
+
+Run on seven runs of session 11: `A5_t3_15b_loop_r1`, `A5_t3_15b_wifi_r1`, `T3_pair_r1`, `T3_pair_async_r1`, `PS_t3_7b_r1`, `H2_best_r1`, `H2_off_r1`. Output went to a scratch folder. Four decode tables are below. The prefill tables are in the tool's output.
+
+Three things to know when reading them:
+
+- These runs were recorded before session 14. They have no sync span, so the device sync is inside compute.
+- Where one wait column is filled, the two kinds of wait cannot be told apart at the clock bound of the run (section 10 of MEASUREMENT).
+- The median of a whole all-reduce is not the sum of the medians of its parts.
+
+`A5_t3_15b_loop_r1` (1.5B bf16, TP3, three ranks on the M5, loopback, 14.06 tokens per second), group s0, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 17613 | 0.521 (0.749) | 0.139 (0.215) | 0.036 (0.063) | 0.265 (0.362) | 0.148 (0.182) | 1.129 (1.386) |
+| s0/1 | m5 mps | 17613 | 0.525 (0.885) | 0.147 (0.232) | 0.034 (0.045) | 0.095 (0.408) | 0.158 (0.209) | 1.147 (1.436) |
+| s0/2 | m5 mps | 17613 | 0.530 (0.891) | 0.144 (0.222) | 0.034 (0.043) | 0.118 (0.411) | 0.158 (0.210) | 1.143 (1.414) |
+
+`A5_t3_15b_wifi_r1` (1.5B bf16, TP3 over Wi-Fi, m5, gtx, air, 0.94 tokens per second), group s0, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 17613 | 1.963 (2.377) | 0.745 (0.854) | 0.157 (0.213) | 7.176 (23.531) | 0.768 (1.065) | 10.587 (27.447) |
+| s0/1 | gtx cuda | 17613 | 2.509 (2.980) | 0.193 (0.277) | 0.081 (0.126) | 6.771 (22.898) | 0.557 (0.761) | 10.188 (26.385) |
+| s0/2 | air mps | 17613 | 1.840 (2.219) | 0.740 (0.948) | 0.243 (0.375) | 6.334 (23.465) | 0.971 (1.377) | 10.117 (27.664) |
+
+`T3_pair_r1` (7B bf16, TP3 over Wi-Fi, m5, gtx, air, 0.64 tokens per second), group s0, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | copy to the host | send | wait, data in flight | wait, peer has not started to send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 17613 | 3.304 (3.890) | 0.676 (0.864) | 0.183 (0.243) |  |  | 13.752 (32.281) | 0.843 (1.192) | 19.345 (38.221) |
+| s0/1 | gtx cuda | 17613 | 3.704 (9.838) | 0.203 (0.331) | 0.086 (0.127) | 10.985 (30.548) | 0.000 (5.607) |  | 0.536 (0.767) | 18.683 (41.243) |
+| s0/2 | air mps | 17613 | 2.541 (2.969) | 0.702 (0.804) | 0.204 (0.286) |  |  | 14.159 (37.179) | 0.969 (1.225) | 18.553 (41.930) |
+
+`H2_best_r1` (7B bf16, hybrid: m5 as a stage, then a TP group of air and gtx, 2.70 tokens per second), group s1, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|
+| s1/0 | air mps | 11124 | 3.228 (3.545) | 0.445 (0.695) | 0.108 (0.141) | 3.723 (10.527) | 0.808 (0.961) | 8.026 (14.049) |
+| s1/1 | gtx cuda | 11124 | 2.290 (4.213) | 0.153 (0.208) | 0.060 (0.078) | 5.118 (11.214) | 0.383 (0.541) | 8.667 (13.939) |
+
+What the tables say:
+
+- On loopback (1.5B, three ranks on one M5) one all-reduce takes 1.13 ms. Compute is 0.52 ms of it. The rank's own work around the all-reduce (two copies and the send) is 0.33 ms. The wait is 0.10 to 0.27 ms.
+- Over Wi-Fi the same placement takes 10.1 to 10.6 ms per all-reduce, and 6.3 to 7.2 ms of it is the wait. The 90th percentile of the wait is 23 ms: the tail of the Wi-Fi link, 57 times per token.
+- On 7B over Wi-Fi the wait is 11 to 14 ms of 19 ms.
+- Compute per all-reduce on the Macs is 1.8 to 2.0 ms over Wi-Fi against 0.52 ms on loopback for the same slice of 1.5B. A rank that waits long between two short pieces of compute does not keep its device warm. This is the idle gap of session 12 (`docs/PLANNER.md` section 9), seen here per all-reduce.
+- `PS_t3_7b_r1` shows 0.000 for the copy and the send: it was recorded at a detail level without those spans. The tool prints the zero; it does not guess.
+
+The B4 runs of TP2 on loopback, recorded with the sync span, are in section 13.2.
+
+### 13.2 The B4 runs of TP 2 on loopback
+
+Run on the six B4 runs of TP 2 with a timeline. These are the first runs with the sync span, so the device sync has its own column. The second run of each model is below; the other two agree within a few percent (the outputs are reproducible with the command of section 13).
+
+`B4_15b_tp2_tl_r2`, group s0, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | device sync | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 17613 | 0.129 (0.154) | 0.362 (0.867) | 0.196 (0.239) | 0.023 (0.026) | 0.097 (0.421) | 0.164 (0.257) | 1.120 (1.479) |
+| s0/1 | m5 mps | 17613 | 0.126 (0.150) | 0.371 (0.865) | 0.198 (0.240) | 0.023 (0.026) | 0.094 (0.392) | 0.167 (0.260) | 1.098 (1.478) |
+
+`B4_15b_tp2_tl_r2`, group s0, prefill steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | device sync | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 627 | 0.163 (0.208) | 0.557 (1.110) | 0.201 (0.227) | 0.100 (0.159) | 0.503 (1.060) | 0.236 (0.326) | 1.795 (2.436) |
+| s0/1 | m5 mps | 627 | 0.154 (0.202) | 0.544 (1.031) | 0.198 (0.248) | 0.100 (0.189) | 0.527 (1.149) | 0.229 (0.274) | 1.812 (2.831) |
+
+`B4_7b_tp2_tl_r2`, group s0, decode steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | device sync | copy to the host | send | wait (network or peer) | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 17613 | 0.132 (0.154) | 0.882 (3.464) | 0.202 (0.266) | 0.023 (0.026) | 0.160 (0.415) | 0.170 (0.268) | 1.748 (4.205) |
+| s0/1 | m5 mps | 17613 | 0.132 (0.153) | 0.887 (3.493) | 0.200 (0.262) | 0.024 (0.027) | 0.109 (0.399) | 0.174 (0.268) | 1.771 (4.177) |
+
+`B4_7b_tp2_tl_r2`, group s0, prefill steps: ms per all-reduce, median (90th percentile)
+
+| rank | host | all-reduces | compute | device sync | copy to the host | send | wait, data in flight | wait, peer has not started to send | sum and copy back | one all-reduce |
+|---|---|---|---|---|---|---|---|---|---|---|
+| s0/0 | m5 mps | 627 | 0.187 (0.232) | 1.275 (4.258) | 0.219 (0.503) | 0.215 (0.395) | 0.585 (1.600) | 0.000 (1.854) | 0.298 (0.867) | 4.744 (7.994) |
+| s0/1 | m5 mps | 627 | 0.185 (0.232) | 1.317 (4.479) | 0.219 (0.494) | 0.222 (0.319) | 0.593 (1.690) | 0.000 (1.728) | 0.291 (0.958) | 4.996 (7.171) |
+
+What the tables say:
+
+- The compute column is now thread time only: 0.13 ms to queue the work of a slice. The work itself shows as the device sync: 0.36 ms on 1.5B and 0.88 ms on 7B per all-reduce, with two ranks on one GPU.
+- The rank's own work around an all-reduce does not depend on the model: copy to the host 0.20 ms, send 0.02 ms, the sum and the copy back 0.17 ms. Together about 0.4 ms per all-reduce, 22 ms per token. On 1.5B that is more than the device work.
+- The wait is 0.09 to 0.16 ms. On loopback the network is not the cost of TP. The copies are.
+- The device sync on 7B has a median of 0.88 ms, a mean of 1.95 ms and a 90th percentile of 3.5 ms, the same in all three runs. A layer has two all-reduces, a small one after attention and a large one after the MLP, and the tool does not tell them apart. I read the two sizes as these two; that is a reading, not a measurement. For the time of a token the mean is the number to multiply, not the median.
+- The compute column is the mean of the thread time in the same way: 0.10 ms.
+- This matches B6 (section 14) from another side: the work of a rank around its all-reduce is about 1.1 ms per layer, two all-reduces per layer, and does not shrink with the share.
+
+## 14. B6: is a slice of a layer cheaper by its share
+
+`python -m nocturne.engines.torch_tp.profile bench --share 1,0.5,0.33`. One layer of the shape with the heads and the MLP rows of one TP rank at that share, cut by `shard.py` as for a rank. The decode step does the rank's own all-reduce work with no peer: sync the device, copy the partial to the host, add, copy back. `factor = decode_ms(share) / (weights_share * decode_ms(1))`. The definition and the reading are in `docs/PLANNER.md` section 14.
+
+M5, mps, torch 2.14.1, 2026-12-09, 20 repeats, a KV length of 256. Milliseconds per layer per decode step.
+
+1.5B bf16 (hidden 1536, 12 heads):
+
+| share | heads | KV heads | MLP rows | share of the weights | with the all-reduce work | factor | matrix products only | factor |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 12 | 2 | 8960 | 1.000 | 2.102 | 1.00 | 0.975 | 1.00 |
+| 0.5 | 6 | 1 | 4480 | 0.500 | 1.618 | 1.54 | 0.527 | 1.08 |
+| 0.33 | 4 | 1 | 2944 | 0.332 | 1.501 | 2.15 | 0.423 | 1.31 |
+
+7B bf16 (hidden 3584, 28 heads):
+
+| share | heads | KV heads | MLP rows | share of the weights | with the all-reduce work | factor | matrix products only | factor |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 28 | 4 | 18944 | 1.000 | 5.146 | 1.00 | 4.046 | 1.00 |
+| 0.5 | 14 | 2 | 9472 | 0.500 | 3.158 | 1.23 | 2.077 | 1.03 |
+| 0.33 | 9 | 2 | 6272 | 0.333 | 2.580 | 1.51 | 1.495 | 1.11 |
+
+7B Q4_K_M (its layers come in four kinds by the stored types; the two kinds below hold 24 of the 28 layers):
+
+| kind | share | heads | MLP rows | with the all-reduce work | factor | matrix products only | factor |
+|---|---|---|---|---|---|---|---|
+| first, 12 layers | 1 | 28 | 18944 | 143.615 | 1.00 | 142.745 | 1.00 |
+| first, 12 layers | 0.5 | 14 | 9472 | 72.325 | 1.01 | 71.858 | 1.01 |
+| first, 12 layers | 0.33 | 10 | 6144 | 48.623 | 1.02 | 47.657 | 1.01 |
+| second, 12 layers | 1 | 28 | 18944 | 127.675 | 1.00 | 126.862 | 1.00 |
+| second, 12 layers | 0.5 | 14 | 9472 | 64.562 | 1.01 | 63.850 | 1.01 |
+| second, 12 layers | 0.33 | 10 | 6144 | 43.362 | 1.03 | 42.285 | 1.01 |
+
+The two kinds of two layers each give the same factors (1.01 to 1.03).
+
+What it says:
+
+- Half a quantized layer costs half. The time is the dequantization, and it follows the bytes.
+- The matrix products of half a bf16 layer cost about half (1.03 to 1.08). At a third, 1.11 to 1.31.
+- With the rank's own all-reduce work, half a bf16 layer costs 1.23 times its share on 7B and 1.54 times on 1.5B. The work around an all-reduce (the device sync and two copies) is about 1.1 ms per layer on MPS and does not shrink with the share. This is a real part of the TP compute.
+- The device summary of the M5 in the registry carries the factor per stored type at shares 0.5 and 0.33 (`estimate.share_factor`). The cost model is not changed in this session.
+- Only the M5 is measured. The Air and gtx are part 2.
+
+## 15. B7: the floor of the network, and gloo as a reference
+
+`python -m nocturne.engines.torch_tp.arfloor --peer 127.0.0.1 --hidden 3584 --count 56 --repeats 50`, M5, loopback, 2026-12-09, torch 2.14.1, with nothing else running. The result file is `experiments/session14_trust/arfloor_m5_loopback.json`. One round is 56 exchanges of one hidden state of 3584 values in bf16 (7192 bytes per frame), both directions. That is the all-reduces of one token of 7B in a group of two, with no compute. `docs/MEASUREMENT.md` section 22.
+
+| transport | median of a round, ms | 10th percentile | 90th percentile | min | per exchange, µs |
+|---|---|---|---|---|---|
+| our transport, this side | 2.907 | 2.863 | 2.930 | 2.772 | 51.9 |
+| our transport, far side | 2.883 | 2.846 | 2.907 | 2.753 | 51.5 |
+| `torch.distributed`, gloo | 27.927 | 27.683 | 28.200 | 27.307 | 498.7 |
+
+- The installed torch has gloo, and its all-reduce accepts bf16 tensors. Nothing was installed.
+- Our transport: 2.9 ms per token for the 56 exchanges, 52 µs each. Both ends agree within 1 percent.
+- gloo is 9.6 times slower on this link. I do not read this as "our transport is better". On loopback there is no wire, so both numbers are the cost of system calls, copies and wake-ups. The gloo half also does an all-reduce (an add on the CPU and its own algorithm), not two bare frames. What it does show: our exchange has no overhead that a library all-reduce avoids.
+- The use of the number is in part 2, between hosts: if the TP token time is close to compute plus this floor measured on the real link, the TP is network bound.
+- Ports: 50077 (our transport) and 50078 (the gloo rendezvous), both bound to 127.0.0.1. gloo opens further ports of its own choice on loopback. Security is deferred by ADR-009.
+
+## 16. B8: the NVLink reference, written and not run
+
+`experiments/session14_trust/nvlink_reference/`: `README.md`, `run.sh` and `vllm_client.py`. On a machine with two NVIDIA GPUs joined by NVLink the script runs our engine as one rank, TP2 and PP2 on 7B bf16 with the standard workload, and then the same model under vLLM with `--tensor-parallel-size 2` if vLLM installs there. Nothing was run and nothing was rented. `bash -n` passes. Ohad and Lior decide.
+
+## 17. Part C: the timeline with two lanes per device
+
+### 17.1 What was built (C1, C2, C4)
+
+One renderer, `nocturne/engines/torch_tp/lanes.js`, draws the timeline in three places: `timeline.html` of a run, the run page of the dashboard, and the explorer export (`python -m nocturne.engines.torch_tp.explorer RUN_DIR [RUN_DIR ...] --out FILE.html`). The data comes from one function, `timeline.lanes_data`. The definitions are in `docs/MEASUREMENT.md` section 23.
+
+- Every device has a compute lane above a communication lane. A device with several ranks has one row per rank inside each lane. Idle is empty space.
+- A send block is the send call. A receive block is the read. A thin line joins the end of the send call to the start of the read, with the label "in flight" and its duration when the line is 64 px or longer.
+- The wait before a read is a hatched block in the lane of the receiver. It is split into "data in flight" and "peer has not started to send" where the split is reliable (section 10 of MEASUREMENT). Else it is one wait block.
+- A run recorded before the read start existed (sessions 10 to 13) has one block for the wait and the read, and the page says so.
+- The legend under the chart says why a send block is narrow, why the receive side is wider, and that the bytes are the same at both ends.
+- The tooltip of a send block and of its receive block shows the frame number and the bytes at both ends.
+- The button "one lane per device, the view before session 14" draws one lane with the five states of the run card.
+- Under every timeline: the table of seconds per device (share in brackets), the sums, the critical compute beside the sum, the frames checked and the frames that differ, and the bytes sent and received per link. The dashboard run page shows the same table.
+
+### 17.2 Pages checked in the browser
+
+All checks ran on a dark page in the browser preview, on scratch copies of recorded runs. No run folder was edited. No console error on any page.
+
+| page | run | what it draws | size |
+|---|---|---|---|
+| `timeline.html` | `LI_pp3_all_r1` (session 11) | the whole of request 10, 1538 blocks | 165 KB |
+| `timeline.html` | `A5_t3_15b_wifi_r1` (session 11, TP3) | decode steps 49 to 51, 3626 blocks (the whole request is over the limit) | 330 KB |
+| explorer export | the two runs above and `H2_off_r1` | 387,000 blocks. Mount 105 ms, one draw 4 ms | 43.1 MB |
+| dashboard run page | `session11_measure/H2_off_r1` | the request select, the lanes, the two tables | data by request |
+
+Checked by hand on these pages: the tooltips of a compute block, a copy, a send (frame 2877, 3,096 bytes sent, 3,096 received), a flight line and a wait; the one lane view; zoom, pan and the presets.
+
+Limits, so a page stays small and fast:
+
+| where | limit | what happens above it |
+|---|---|---|
+| `timeline.html` | 12,000 blocks (`timeline.LANES_MAX`) | the page shows the window of steps and says so |
+| dashboard run page | 150,000 blocks (`runs.LANES_LIMIT`) | one request at a time |
+| explorer export | 400,000 blocks (`explorer.EXPLORER_MAX`) | the export asks for `--req N` |
+| flight lines in view | 400 | no line is drawn and a hint asks to zoom in |
+
+### 17.3 Colors (C3)
+
+The tool is `python -m nocturne.engines.torch_tp.palette_check` (pure). It was written in `docs/LEARNING_RESOURCES.md` first: the matrices of Machado, Oliveira and Fernandes (2009) at severity 1.0, and the distance in OKLab times 100. The bar of `palette.py`: 14 or more under each of the three deficiencies, 16 or more for full color vision. A pair under the bar passes only when `palette.py` names a second encoding for it.
+
+Smallest difference between neighbours:
+
+| palette | full color | protanopia | deuteranopia | tritanopia | under the bar, and what else tells the pair apart |
+|---|---|---|---|---|---|
+| device states (stack order) | 16.2 | 18.8 | 14.1 | 17.8 | none |
+| device states, the two waits as one | 17.7 | 13.2 | 15.5 | 19.0 | transfer and wait: a cross hatch on the wait |
+| groups | 21.4 | 13.5 | 18.5 | 24.0 | communication and idle: table columns with a head, never stacked |
+| phases of a run | 17.2 | 9.6 | 4.4 | 15.7 | warm-up and prefill: a hatch on the warm-up request |
+| requests (Okabe and Ito, cyclic) | 20.4 | 11.4 | 19.7 | 18.9 | orange and bluish green: the request number on every block |
+| parts of an all-reduce | 0.0 | 0.0 | 0.0 | 0.0 | pairs share a color on purpose: dots, upright lines, a slanted hatch, a cross hatch |
+| dashboard series, light | 33.6 | 24.7 | 31.7 | 30.8 | none |
+| dashboard series, dark | 25.2 | 25.3 | 23.9 | 20.0 | none |
+| status, light and dark | 13.6 | 11.3 | 11.3 | 9.6 | a text label beside every status color |
+
+What this says, plainly:
+
+- The device states pass the bar with no second encoding. This is the palette of session 11, unchanged.
+- The request colors are the eight of Okabe and Ito. As a cycle they do not pass on color alone: orange next to bluish green is 11.4 under protanopia. Every request block carries its number, so a request can be followed in grayscale. That is the second encoding C3 asked for.
+- The status colors (good, warn, serious, critical) do not pass on color alone under any view. They never appear without a text label.
+
+A second tool was run as a cross-check: the palette validator of the chart skill used in this session (`validate_palette.js`). It agrees on the numbers: 14.1 (deuteranopia) and 16.2 (full) for the states, 11.4 (protanopia) for the requests. It also applies rules that are not in our bar, and both palettes fail them: a lightness band and a chroma floor (our pale grays and light orange are pale on purpose; yellow and black are part of the Okabe and Ito set), and a contrast warning below 3 to 1 against the surface, which it says must be answered by labels or a table. Labels and the table are there. I did not change the colors to pass a bar that is not ours.
+
+### 17.4 One place for every color
+
+- `palette.py` holds every color: the chart colors (`js_colors()` for the canvas), the page colors for light and dark (`page_css()`), and the SVG patterns (`svg_patterns()`).
+- The pages that take them: `timeline.html`, the run card, the report, the tpcost page, the explorer export, the dashboard (`/palette.css`), the tracker page, and the two matplotlib scripts `derive_hybrid.py` and `nocturne/bench/plot_edge.py`.
+- `test_no_color_is_defined_outside_palette_py` greps every `.html`, `.css`, `.js` and `.py` under `nocturne/` and `scripts/` for a hex color, `rgb(` or `hsl(`. Two files are exempt and named in the test: `nocturne/bench/live/page.html` and `nocturne/bench/live/hybrid_page.html`, the live pages of sessions 5 and 6. `hybrid_page.html` has uncommitted changes of Ohad, so I did not touch either.
+- Charts are drawn on the white chart surface also in a dark page, so the checked colors are the ones a reader sees.
+
+### 17.5 Tests of part C
+
+`tests/bench/test_session14_pages.py` (14 tests) and one new test in `tests/dashboard/test_dashboard.py`. They cover: a send block is the send call and a receive block is the read; the split of the wait; a flight with the bytes of both ends; a run with no read start; a device whose split cannot be read; the one lane view; a window; the scope of a page; the table; a filled page; every palette against the bar; a red and green pair that must fail; the Okabe and Ito requests with a number; no color outside `palette.py`.
+
+## 18. The old gate at the end of part 1
+
+A LAN run with none of the new options must send what it sent before. The gate placement is `placements/I0_pp2_15b_bf16_loop.yaml` (PP2 on loopback), with `--subset 4 --tokens 16 --long 1 --fixed 64`. `experiments/session14_trust/gate_compare.py OLD NEW` compares two run folders.
+
+| old run | new run | tokens | the frames block | link counters | record, args and file names |
+|---|---|---|---|---|---|
+| `G0_gate_580f79d_r1` (the code before part 0) | `G1_gate_endcode_r1` (commit `ad69f78`, parts A, B and C) | 79 of 79 equal | 0 of 30 values differ | 2 of 60 differ, by 2 bytes | equal |
+| `G0_gate_newcode_r1` (the code of part 0) | `G1_gate_endcode_r1` | 79 of 79 equal | 0 of 30 values differ | 0 of 60 differ | equal |
+| `G0_gate_review_r1` (part 0 after the Codex review, the state of `0441b30`) | `G1_gate_endcode_r1` | 79 of 79 equal | 0 of 30 values differ | 2 of 60 differ, by 1 byte | equal |
+| `G0_gate_newcode_r1` | `G1_gate_bcode00_r1` (parts A and B, before part C) | 79 of 79 equal | 0 of 30 values differ | 2 of 60 differ, by 4 bytes | equal |
+
+- 74 decode steps, 2.0 frames and 3112 bytes per decode step, in every run.
+- The link counters that differ are on the control link only. From the rank to the coordinator: 2 to 4 bytes in 1.5 MB. The READY and METRICS_REPLY frames carry measured values as text, so their length moves by a digit between two runs of the same code. From the coordinator to the rank: 1 byte against `G0_gate_review_r1`, whose run id is one character shorter; the run id travels in the PLAN frame. No data frame differs.
+- The net mode tests on loopback pass (they are part of the engine suite, section 20).
+
+## 19. Decisions I took in parts B and C, for Ohad to read
+
+1. **Critical compute with several requests in flight.** The value is defined per request. The run reports the mean per request, and a value for the window that is the sum over the requests divided by the mean number of requests in flight. Without the division a run of three requests in flight could show a share of 250 percent. The reason is in `docs/MEASUREMENT.md` section 17.
+2. **Ranks whose segments do not match** (a run that failed part way) fall back to the compute of the slowest rank in that step, which is a lower bound, and the step is counted and named on the card.
+3. **New spans.** The recorder now records the start of a read and the device sync as its own span. Both exist only with `--timeline`. Old runs have neither; their pages and their `tpcost` tables say so. B4 measured the recorder as it is now, with the new spans.
+4. **The gloo half of `arfloor`** calls `torch.distributed.all_reduce`, not a bare send and receive. It is the library operation a reader would use, so it is the fair outside reference, and it also holds an add that our half does not. Section 15 says what the comparison shows and what it does not.
+5. **The share factor** is measured with the rank's own all-reduce work and also without it, so the two causes can be told apart. It is stored in the device summary and not used by the cost model.
+6. **The timeline page.** The rows per rank of the old `timeline.html` are now rank rows inside the lanes of their device. The "one lane" button gives one lane per device with the five states of the run card. That is the view of the card and of the explorer prototype, not the old rows per rank. An old screenshot of the rows per rank is matched by the rank rows of the two lane view.
+7. **The explorer** is a new export (`explorer.py`, `explorer_page.html`). The prototype in `experiments/session11_measure/explorer_proto/` is Ohad's and was not touched.
+8. **Colors that changed.** The third series color of the dashboard went from green to violet, so that green stays a status color. The tracker page takes the page colors of the dashboard. Charts are drawn on the white chart surface also in a dark page.
+9. **Two files are exempt from the color test**: the live bench pages of sessions 5 and 6 (`nocturne/bench/live/page.html`, `hybrid_page.html`). `hybrid_page.html` holds uncommitted work of Ohad.
+10. **The extra rules of the second palette tool** (a lightness band, a chroma floor) were not adopted. Section 17.3 reports that both palettes fail them.
+11. **Page limits.** A `timeline.html` holds at most 12,000 blocks and falls back to a window of steps; the dashboard serves one request at a time above 150,000 blocks. The numbers are in section 17.2.
+12. **Order of work.** The loopback series (B4, B7, the last gate) ran after the code of parts A, B and C was committed, with the engine frozen at `ad69f78`. So the commit of part B holds the code, and the numbers are in the closing commit.
+
+## 20. Tests, hashes, and what is not done
+
+**Tests** (2026-12-09, M5, on the code of commit `ad69f78`):
+
+| suite | command | result |
+|---|---|---|
+| repository Python (`.venv`) | `.venv/bin/python -m pytest tests -q -p no:cacheprovider` | 496 passed, 16 skipped, 1 warning |
+| engine Python (torch 2.14.1) | `~/dev/nocturne-torch/bin/python -m pytest tests -q -p no:cacheprovider -o faulthandler_timeout=200 --ignore=tests/tracker/test_join.py --ignore=tests/tracker/test_tracker.py --ignore=tests/dashboard` | 913 passed, 11 skipped |
+
+The engine suite holds the net mode tests on loopback (`tests/bench/test_session14_net.py`, `tests/net/`). They pass.
+
+New tests of part 1, by item:
+
+| item | tests |
+|---|---|
+| A2 (the store, the import) | `tests/tracker/test_registry.py`, `tests/bench/test_session14_registry.py` |
+| A4 (the estimate and its gate) | `tests/placement/test_registry_rules.py` |
+| A5 (the checks at request time, fake hosts) | `tests/placement/test_registry_rules.py`, `tests/bench/test_session14_registry.py` |
+| A6 (the identity gate, both kinds of host) | `tests/bench/test_session14_registry.py` |
+| B1, B2, B3, B5, B7 | `tests/bench/test_session14_measure.py` |
+| C1 to C4 | `tests/bench/test_session14_pages.py`, `tests/dashboard/test_dashboard.py` |
+
+Mutation check: section 7 (32 of 32 caught).
+
+**Hashes** at the end of part 1:
+
+| | |
+|---|---|
+| engine hash (`nocturne/engines/torch_tp/*.py`) | `93d6600e7a377df9564b0da71a8034b458284dcbf5bb24b479e995bbaa8fa536` |
+| compute code hash (the seven files of section 8, item 1) | `6e604b4b28c41ceb3a6b3f4fd40187032301461c1e49b00d6370f5b9fbb47851` |
+| networking code hash (`nocturne/net/`) | `7486e4aed9ed175452b209dee616c758746eb905af9ec896bbe8acd71b17ca9c` |
+
+The compute code hash did not change through parts B and C, so the profiles of section 2 are still fresh. The engine hash changed: every host needs `git pull` before part 2, and every agent must join again.
+
+**Not done in part 1, on purpose:**
+
+- No second machine. The between-host halves of B4, B5, B6 and B7 are in `02_VALIDATE.md`.
+- No router was asked. Section 3 of `03_INTERNET.md` is on hold.
+- The NVLink reference was not run and nothing was rented.
+- Nothing was installed. torch was not touched.
+- The cost model of the planner was not changed.

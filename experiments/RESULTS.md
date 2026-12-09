@@ -1043,3 +1043,22 @@ Function checks after the fixes for the Codex review of `a17024d` (2026-12-09, M
 |---|---|---|---|
 | G0_gate_review_r1 | no tracker, `--subset 4 --tokens 16 --long 1 --fixed 64` | The old gate against `G0_gate_new_r1` | completed; tokens equal (79), 2.0 frames and 3112 bytes per decode step, 36 of 40 link counters equal; the four that differ are the control link (the run id is 3 characters longer; READY and METRICS_REPLY text differ by 2 bytes) |
 | I0_review_guest_r1 | `--tracker 127.0.0.1:50181 --paths lan,relay --cold-cache --timeline --subset 2 --tokens 16 --fixed 256` | The second rank on a host known only to the tracker, with the worker key and the code hash check | completed; 264 tokens, identical to the R0 reference; both links on the relay, final 5.68 s before the first request; 1.777 GB shipped through the relay; a poll for the guest's orders without its key got 403 |
+
+## 2026-12-09: session 14 part 1, the cost of the recorder on the M5 loopback (a note, not result rows)
+
+Asked by `experiments/session14_trust/01_BUILD.md` item B4, because the question will come: what does `--timeline` cost. Host: the M5 alone (MMF4FWRG4R, mps, 24 GB), loopback, torch 2.14.1, our torch engine, commit `ad69f78`, engine hash `93d6600e7a37`. Models: qwen2.5-1.5b-bf16 and qwen2.5-7b-bf16. Placements `experiments/session14_trust/placements/B4_*.yaml`: one rank; TP 2 (both ranks on mps); PP 2 (14 and 14 layers, both on mps). Workload `experiments/session11_measure/workload_w1.json` (11 prompts, 320 tokens), one warm-up prompt. Three runs without `--timeline` and three with it per cell, in turns. Runs `experiments/session14_trust/runs/B4_*` (36, all completed, tokens equal with the recorder on and off). Medians of three, tokens per second over all prompts with prefill.
+
+| model | placement | without `--timeline` | with `--timeline` | difference | ms per decode token |
+|---|---|---|---|---|---|
+| 1.5B bf16 | one rank | 29.03 | 29.22 | +0.7% | -0.23 |
+| 1.5B bf16 | TP 2 | 16.65 | 14.12 | -15.2% | +10.91 |
+| 1.5B bf16 | PP 2 | 28.90 | 28.49 | -1.4% | +0.37 |
+| 7B bf16 | one rank | 7.80 | 7.81 | +0.1% | -0.25 |
+| 7B bf16 | TP 2 | 6.40 | 6.02 | -5.9% | +9.93 |
+| 7B bf16 | PP 2 | 7.69 | 7.69 | 0.0% | -0.01 |
+
+Reading. One rank and a pipeline: no cost that three runs can show (the spread inside a cell is 0.3 to 1.4 percent), except about 1 percent on the 1.5B pipeline. A TP group pays about 10 ms per decode token on both models, 0.17 to 0.19 ms per all-reduce: the wait for the device at the end of every compute span, the clock readings and the records. On loopback an all-reduce takes 1.1 to 1.75 ms, so the share is 6 to 15 percent. Between hosts it should be 1 to 2 percent; that half is not measured yet.
+
+Not result rows: both ranks share one GPU, and the 7B runs swapped (swap in use 6.0 to 9.9 GB, applications open). The rates were steady all the same. One run (`B4_15b_single_tl_r1`) was stopped by the operator after ten seconds and made again. Details and every run: `experiments/session14_trust/VERIFY.md` section 12.
+
+Also on loopback, the same day (`VERIFY.md` sections 15 and 18): the floor of the all-reduces of one token of 7B with no model, `arfloor --hidden 3584 --count 56 --repeats 50`: 2.91 ms over our transport (52 µs per exchange), 27.93 ms over `torch.distributed` with gloo. The old gate: `G1_gate_endcode_r1` against `G0_gate_580f79d_r1`, tokens equal (79), 2.0 frames and 3112 bytes per decode step, 58 of 60 link counters equal (2 bytes of text on the control link).
