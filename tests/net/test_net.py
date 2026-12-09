@@ -396,3 +396,25 @@ def test_no_tracker_fails_with_a_clear_message():
     with pytest.raises(LinkFailed) as e:
         ep.open("c1", True, timeout_s=1.5)
     assert "tracker" in str(e.value)
+
+
+def test_the_record_holds_the_moment_of_the_move_and_the_relay_carries_nothing_after_it(rt):
+    pa, pb = free_port(), free_port()
+    w0 = time.time_ns()
+    (sa, ra), (sb, rb) = pair(rt, cand("m", [], pa, "127.0.0.1"), cand("m", [], pb, "127.0.0.1"))
+    for r in (ra, rb):
+        assert r["path"] == "lan" and w0 <= r["relay_wall_ns"] <= r["final_wall_ns"] <= time.time_ns()
+        assert 0 < r["relay_mono_ns"] <= r["final_mono_ns"]
+    time.sleep(0.2)
+    before = rt.call(rt.relay.stats, JOB)["links"]["d0.1"]
+    assert before["state"] == "closed"                      # the relayed connection is gone before the caller sends a byte
+    talk(sa, sb)
+    time.sleep(0.2)
+    after = rt.call(rt.relay.stats, JOB)["links"]["d0.1"]
+    assert (after["bytes_ab"], after["bytes_ba"]) == (before["bytes_ab"], before["bytes_ba"])
+
+
+def test_a_relayed_link_has_its_moment_too(rt):
+    (sa, ra), (sb, rb) = pair(rt, cand("m", [], free_port(), "127.0.0.1"), cand("m", [], free_port(), "127.0.0.1"), steps=["relay"])
+    assert ra["path"] == rb["path"] == "relay" and ra["relay_mono_ns"] <= ra["final_mono_ns"] and rb["final_wall_ns"] >= rb["relay_wall_ns"]
+    talk(sa, sb)

@@ -118,6 +118,20 @@ def test_a_net_run_gives_the_tokens_and_data_frames_of_a_lan_run_on_every_path(t
     else:
         assert through < 4 * 8192                                      # only the path frames of the four links
     assert all(rc == 0 for rc in rcs.values())
+    assert max(r["final_mono_ns"] for r in recs) < min(q["t0_mono_ns"] for q in co.requests)       # every link was final before the first request
+    assert all(r["relay_mono_ns"] <= r["final_mono_ns"] for r in recs)
+
+
+def test_no_request_runs_when_a_rank_did_not_report_the_path_of_its_links(tiny, rt, monkeypatch):
+    from nocturne.engines.torch_tp import hybrid
+    real = hybrid.net_open
+
+    def forgetful(ep, wanted, phase, paths, *a, **k):      # the rank's end of its control link leaves no record
+        return real(ep, wanted, phase, [] if wanted[0][0] == "ctl" else paths, *a, **k)
+
+    monkeypatch.setattr(hybrid, "net_open", forgetful)
+    with pytest.raises(hybrid.RankFailed, match="no path record from"):
+        net_run(tiny, tp_pp(free_ports(3)), rt, "lan")
 
 
 def test_a_rank_with_the_wrong_token_gets_no_link(tiny, rt):
@@ -196,6 +210,84 @@ def test_a_cut_shipment_sends_only_the_missing_slices_again(tiny, tmp_path, monk
     assert r2["stats"]["cache_bytes"] == kept and seen2[0] == (0, uniq - kept, False) and seen2[-1] == (uniq - kept, uniq - kept, True)
     r3, seen3 = ship()
     assert r3["sent"]["shipped_bytes"] == 0 and seen3 == [(0, 0, False), (0, 0, True)]
+
+
+class FakeTracker:
+    """An agent host's answers to the operator's orders, with a router table that follows map_ports and stop_run."""
+
+    def __init__(self):
+        self.calls, self.table = [], [{"outer": 6881, "proto": "UDP", "lan": "192.168.1.30", "inner": 6881, "desc": "console", "lease_s": 0}]
+
+    def run(self, host, op, args, timeout):
+        self.calls.append((host, op))
+        if op == "list_ports":
+            return {"backend": "upnp", "list": list(self.table), "ours": [e for e in self.table if e["desc"] == "nocturne"], "held": [], "why": None}
+        if op == "map_ports":
+            self.table += [{"outer": p, "proto": "TCP", "lan": "192.168.1.9", "inner": p, "desc": "nocturne", "lease_s": 7200} for p in args["ports"]]
+            return {"backend": "upnp", "nat": "home", "router_external": "84.228.10.20",
+                    "ports": {str(p): {"port": p, "public": ["84.228.10.20", p], "why": None} for p in args["ports"]}}
+        if op == "unmap_ports":
+            self.table = [e for e in self.table if not (e["desc"] == "nocturne" and e["outer"] in args["ports"])]
+            return {"removed": args["ports"]}
+        raise AssertionError(op)
+
+
+def test_the_operator_records_the_routers_table_before_and_after_the_run():
+    from nocturne.net import netrun
+    from nocturne.net.pathrec import paths_text
+    tr = FakeTracker()
+    th = {"addrs": {"lan": ["192.168.1.9"]}, "observed": "84.228.10.20"}
+    cand, note, mapper = netrun.host_candidate("guest", [50071, 50072], {}, th, {"observed": "84.228.10.20"}, [], True, False, True, tr, "run1")
+    assert tr.calls == [("guest", "list_ports"), ("guest", "map_ports")] and mapper is None            # the table is read before anything is asked
+    assert cand["mapped"] == {"50071": ["84.228.10.20", 50071], "50072": ["84.228.10.20", 50072]} and note["run_ports"] == [50071, 50072]
+    assert [e["outer"] for e in note["router_before"]["list"]] == [6881]
+    mapping = {"guest": note, "air": {"note": "by hand"}}
+    netrun.routers_after(mapping, {}, tr)                              # the run ended, but the agent did not remove its mappings
+    assert mapping["guest"]["cleanup"]["clean"] is False and mapping["guest"]["cleanup"]["left"] == [50071, 50072] and "cleanup" not in mapping["air"]
+    assert any(x.startswith("warning: host guest still has a port mapping of this run") for x in paths_text({"paths": [], "mapping": mapping}))
+    netrun.unmap_agents(mapping, {"guest"}, tr, "run1")              # what finish() does on every way out, also after a failed setup
+    assert tr.calls[-1] == ("guest", "unmap_ports")
+    netrun.routers_after(mapping, {}, tr)
+    c = mapping["guest"]["cleanup"]
+    assert c["clean"] is True and (c["entries_before"], c["entries_after"]) == (1, 1) and mapping["guest"]["router_after"]["list"] == note["router_before"]["list"]
+
+
+def test_what_a_killed_operator_left_is_removed_before_the_next_run_maps(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from nocturne.net import netrun
+
+    class Router:
+        name = "upnp"
+
+        def __init__(self):
+            self.removed = []
+
+        def remove(self, port, outer=None):
+            self.removed.append((port, outer))
+
+    done = subprocess.Popen([sys.executable, "-c", "pass"])
+    done.wait()
+    state = lambda port: json.dumps({"mappings": [{"port": port, "outer": port, "backend": "upnp", "job": "old", "t": 1.0}]})      # noqa: E731
+    (tmp_path / f"mappings_operator_old.{done.pid}.json").write_text(state(50071))             # its operator is gone
+    (tmp_path / f"mappings_operator_live.{os.getpid()}.json").write_text(state(50072))         # its operator is this process
+    (tmp_path / "mappings_operator_older.json").write_text(state(50073))                       # a file of before the pid was in the name
+    (tmp_path / "mappings.json").write_text(state(50074))                                      # the agent's own file is not the operator's
+    router, logs = Router(), []
+    out = netrun.operator_leftovers(logs.append, str(tmp_path), [router])
+    assert sorted(router.removed) == [(50071, 50071), (50073, 50073)] and [o["removed"] for o in out] == [True, True]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mappings.json", f"mappings_operator_live.{os.getpid()}.json"]
+    assert netrun.operator_leftovers(logs.append, str(tmp_path), [router]) == []
+
+
+def test_without_the_mapped_and_reverse_steps_no_router_is_asked_or_listed():
+    from nocturne.net import netrun
+    tr = FakeTracker()
+    th = {"addrs": {"lan": ["192.168.1.9"]}, "observed": "84.228.10.20"}
+    cand, note, mapper = netrun.host_candidate("guest", [50071], {}, th, {"observed": "84.228.10.20"}, [], True, False, False, tr, "run1")
+    assert tr.calls == [] and note is None and mapper is None and cand["mapped"] == {}
 
 
 def test_progress_lines_are_what_the_pages_parse():

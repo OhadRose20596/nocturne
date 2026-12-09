@@ -652,7 +652,8 @@ def main(argv=None) -> int:
         if not a.tracker:
             return
         try:
-            rec["network"] = op.finish((crec or {}).get("paths"), rec.get("planned"), rec.get("link_counters"))
+            rec["network"] = op.finish((crec or {}).get("paths"), rec.get("planned"), rec.get("link_counters"), (crec or {}).get("clock"),
+                                       (crec or {}).get("requests"))
             from ...net.netrun import paths_text
             for line in paths_text(rec["network"]):
                 log(f"[net] {line}")

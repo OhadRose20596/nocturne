@@ -6,7 +6,7 @@ Scope: sections 0 to 2 of `experiments/session14_trust/03_INTERNET.md`. The runs
 ## What to read first
 
 1. `docs/INTERNET.md`: the design, corrected to what was built. Section 11 lists what is open to the network. Section 12 lists what is built and tested.
-2. `docs/DECISIONS.md`: ADR-005 (superseded), ADR-009 (accepted with an amendment: no VPN, security deferred), ADR-010 (proposed).
+2. `docs/DECISIONS.md`: ADR-005 (superseded), ADR-009 (accepted with an amendment: no VPN, security deferred), ADR-010 (accepted by Ohad on 2026-12-09; the tracker host is the M5, the operator of a net mode run sits on it).
 3. `experiments/session14_trust/VERIFY_INTERNET.md`: the verification record with every number.
 
 ## The code
@@ -38,10 +38,25 @@ Security is deferred by ADR-009. The review is still asked to find where the cod
 9. **The old gate.** A run without `--tracker` must send the frames and bytes of commit 580f79d. `VERIFY_INTERNET.md` section 3 has the measurement. Is there a code path where a new default changes a LAN run, its record, its job file or its plan table?
 10. **The numbers.** Section 5 of `VERIFY_INTERNET.md` gives the relay overhead on loopback. Are the claims there no stronger than two runs per configuration allow?
 
+## Added after the request was written (2026-12-09, Ohad's answers before section 3)
+
+Please review these too. `VERIFY_INTERNET.md` section 8 has the record.
+
+| piece | files | what to check |
+|---|---|---|
+| The moment a link takes its final path, and the check against the first request | `nocturne/net/connector.py` (`open`, `now_ns`), `nocturne/net/pathrec.py` (`pair_paths`, `finality`, `final_text`), `nocturne/engines/torch_tp/hybrid.py` (the guard after READY), `card.py` (`paths_html`, `final_ok`) | Is there any way a frame of the engine travels on the relayed channel of a link that ends direct? Is there any way a link changes its socket after `open` returns? Is the clock conversion of a rank's moment right? |
+| The join script pins torch | `nocturne/tracker/join.sh`, `pages.py` (`torch_pin`, `join_script`), `__main__.py` (`coordinator_torch`) | Can a string from `--torch` or from the engine Python reach the script as shell text? Does the script stop on every way to end with another version? |
+| The router's table before and after a run | `nocturne/net/portmap.py` (`Upnp.list`, `PortMapper.router_list`, `main`), `orders.py` and `agent.py` (`list_ports`), `netrun.py` (`router_list`, `routers_after`, `host_candidate`), `pathrec.py` (`cleanup_check`, `router_md`) | Does listing ever add or remove a mapping? Is `cleanup.clean` true only when no port of the run is left? Does `--no-map` keep the agent away from the router for the list too? |
+| Run ports only, and no mapping outlives its run | `nocturne/worker_agent/agent.py` (`do_map_ports`, `port_range`, `sweep_mappings`), `netrun.py` (`unmap_agents`, `operator_leftovers`), `netlinks.py` (`PORTS`) | Can an order make an agent map a port outside its run port range? Is there a way out of `hybrid_run` that leaves a mapping on an agent host or on the operator's router? Can the sweep remove the mapping of a run that is still starting? Can `operator_leftovers` remove the mappings of a run that is alive? |
+
+Ohad allowed real port mappings for section 3 only: his and Lior's home routers, run ports only, the lease as built, with the router's table recorded before and after every run. A finding that says a run can map a port that is not a run port, or can leave a mapping behind without a warning, is high.
+
 ## Known limits, not findings
 
 - TCP hole punching and PCP are not built.
 - No real router was asked for a mapping. No run crossed a home router. Not run on Linux or WSL2.
+- The router's table can be listed through UPnP only. NAT-PMP has no such call.
+- The torch pin was tested with a fake installer. No real install was repeated with it.
 - The operator must sit on the tracker's machine. The coordinator must be on a shell host.
 - Join and leave were run in a scratch home folder of the same user, not as another macOS user.
 - The token and the order channel are clear text (ADR-009).

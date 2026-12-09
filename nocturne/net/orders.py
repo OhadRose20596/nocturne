@@ -7,7 +7,7 @@ import re
 
 from .ladder import STEPS, address_kind, valid_link
 
-OPS = ("fixed_test", "probe_link", "preflight", "host_probe", "map_ports", "unmap_ports", "start_rank", "status", "stop_run",
+OPS = ("fixed_test", "probe_link", "preflight", "host_probe", "map_ports", "unmap_ports", "list_ports", "start_rank", "status", "stop_run",
        "collect", "remove_cache")
 TAG = re.compile(r"[A-Za-z0-9._-]{1,96}")
 NAME = re.compile(r"[A-Za-z0-9._/:-]{1,64}")
@@ -114,6 +114,8 @@ def check(op: str, args) -> dict:
                 _need(isinstance(a["threads"], int) and 0 < a["threads"] <= 1024, "host_probe: threads")
                 out["threads"] = a["threads"]
         return out
+    if op == "list_ports":
+        return {}
     if op in ("map_ports", "unmap_ports"):
         ports = a.get("ports") or []
         _need(isinstance(ports, list) and 0 < len(ports) <= 16, f"{op}: 1 to 16 ports")

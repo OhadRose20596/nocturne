@@ -82,7 +82,7 @@ bash scripts/04_run_two_machines.sh <worker-ip> 0,1   # on the requester machine
 bash scripts/05_bench.sh
 bash -n scripts/*.sh                          # syntax check
 .venv/bin/python -m nocturne.dashboard        # operator console on http://127.0.0.1:8095 (docs/DASHBOARD.md)
-.venv/bin/python -m nocturne.tracker --bind 127.0.0.1   # tracker on port 50080 (docs/INTERNET.md); security deferred by ADR-009
+.venv/bin/python -m nocturne.tracker --bind 127.0.0.1 --engine-python ~/dev/nocturne-torch/bin/python   # tracker on port 50080 (docs/INTERNET.md); guests install that Python's torch version; security deferred by ADR-009
 ```
 
 ## What to do next (in order)

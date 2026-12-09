@@ -1029,3 +1029,10 @@ Link probe on loopback, 64 MiB each way, three probes each: direct (`linkprofile
 | I0_joined_r1 | The same with an agent installed by the one line join in a scratch home folder (torch 2.15.0 there, 2.14.1 on the coordinator). Join took 19 s. Shipping 3.65 s | completed, tokens equal to I0_guest_cold_r1. `--leave` then removed everything |
 
 The old gate (a run without the new options on the engine of commit 580f79d and on the working tree): runs `G0_gate_580f79d_r1`, `G0_gate_newcode_r1`, `G0_gate_new_r1`, `--subset 4 --tokens 16 --long 1 --fixed 64`. Tokens equal, 2.0 frames and 3112 bytes per decode step in all three, 38 of 40 link counters equal. The two that differ (2 bytes) are JSON text of measured values in READY and METRICS_REPLY. Details: `experiments/session14_trust/VERIFY_INTERNET.md` section 3.
+
+Function checks after Ohad's answers before section 3 (2026-12-09, M5, loopback, torch engine, working tree on commit `fecc502`, engine hash `e839b2e4d382`; qwen2.5-1.5b-bf16, PP 2, both ranks on mps; `--subset 4 --tokens 32 --long 1 --fixed 128 --timeline`). Not result rows: the test suite ran on the machine at the same time, so the times per step are not measurements. What they check is the moment each link took its final path and the line of the run card (`experiments/session14_trust/VERIFY_INTERNET.md` section 8.1).
+
+| run | options | link paths | s on the relay before the move (c1, d0.1) | last link final before the first request, s | bytes through the relay (c1, d0.1) | tokens equal to the reference | frames, bytes per decode step |
+|---|---|---|---|---|---|---|---|
+| I0_final_r1 | `--tracker --paths lan,relay` | lan, lan | 0.0014, 0.0012 | 5.23 | 472, 471 | yes, 4 of 4 | 2.0, 3112 |
+| I0_final_relay_r1 | `--tracker --paths relay` | relay, relay | stayed, stayed | 3.59 | 1,582,988, 1,226,742 | yes, 4 of 4 | 2.0, 3112 |

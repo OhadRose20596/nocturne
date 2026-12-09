@@ -7,7 +7,8 @@ ROOT="$HOME/.nocturne"
 AGENT="$ROOT/agent"
 MARK="$AGENT/joined.env"
 PY="$ROOT/venv/bin/python"
-PACKAGES="${NOCTURNE_JOIN_PACKAGES:-torch numpy safetensors psutil httpx pyyaml miniupnpc}"
+TORCH="__TORCH__"
+PACKAGES="torch==$TORCH numpy safetensors psutil httpx pyyaml miniupnpc"
 MODE=join
 NAME=""
 NOMAP=""
@@ -75,6 +76,11 @@ done
 mkdir -p "$HOME"
 FREE_KB="$(df -Pk "$HOME" | awk 'NR==2 {print $4}')"
 if [ "${FREE_KB:-0}" -lt 4000000 ]; then say "less than 4 GB free in $HOME: the install and the weights need more"; exit 1; fi
+if [ -z "$TORCH" ]; then
+  say "this tracker does not know the coordinator's torch version, so nothing is installed."
+  say "its operator starts it with --torch VERSION or --engine-python PATH"
+  exit 1
+fi
 say "tracker: http://$TRACKER   install folder: $ROOT   no sudo, no Remote Login, no ssh key"
 if ! curl -fsS --max-time 15 "http://$TRACKER/healthz" >/dev/null; then say "the tracker at $TRACKER does not answer"; exit 1; fi
 had_root=0; had_cache=0; had_runs=0
@@ -100,9 +106,12 @@ if [ ! -x "$PY" ]; then
   say "creating the Python environment $ROOT/venv (Python 3.12)"
   "$UV" venv --quiet --python 3.12 "$ROOT/venv"
 fi
-say "installing: $PACKAGES (torch is the large one; this can take a few minutes)"
+say "installing: $PACKAGES (torch $TORCH is the coordinator's version and the large one; this can take a few minutes)"
 # shellcheck disable=SC2086
 "$UV" pip install --quiet --python "$PY" $PACKAGES
+HAVE="$("$PY" -c 'import torch; print(torch.__version__.split("+")[0])' 2>/dev/null || true)"
+if [ "$HAVE" != "$TORCH" ]; then say "torch ${HAVE:-none} is installed, the coordinator runs $TORCH: not joining"; exit 1; fi
+say "torch $HAVE: the same version as the coordinator"
 say "fetching the engine and the agent from the tracker"
 rm -rf "$ROOT/src/nocturne"
 curl -fsS --max-time 120 "http://$TRACKER/dist/nocturne.tar.gz" | tar -xzf - -C "$ROOT/src"

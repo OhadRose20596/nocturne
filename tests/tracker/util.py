@@ -15,7 +15,7 @@ class TrackerThread:
     def __init__(self, tmp, port=None, poll_s=2.0, gone_s=1.5, **kw):
         self.port = port or free_port()
         self.a = argparse.Namespace(bind="127.0.0.1", port=self.port, public=None, poll_s=poll_s, gone_s=gone_s, relay_cap_gib=1.0, pair_s=5.0,
-                                    registry=str(tmp / "registry.sqlite"), blob_dir=str(tmp / "blobs"), catalog=None)
+                                    registry=str(tmp / "registry.sqlite"), blob_dir=str(tmp / "blobs"), catalog=None, torch="2.14.1", engine_python=None)
         for k, v in kw.items():
             setattr(self.a, k, v)
         self.loop = asyncio.new_event_loop()

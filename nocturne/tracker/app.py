@@ -24,13 +24,15 @@ TRACKER_VERSION = 1
 
 class State:
     def __init__(self, reg: Registry, relay, front=None, poll_s: float = POLL_S, gone_s: float = GONE_S, blob_dir: str = "~/.nocturne/tracker/blobs",
-                 catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print):
+                 catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print,
+                 torch: str | None = None):
         self.reg, self.relay, self.front, self.log = reg, relay, front, log
         self.poll_s, self.gone_s = float(poll_s), float(gone_s)
         self.blob_dir = Path(os.path.expanduser(blob_dir))
         self.catalog = list(catalog or [])          # fixed test items every host is asked for: [{"shape_key", "mode", "shape"}]
         self.own_addrs = set(own_addrs)
         self.public = public                        # HOST:PORT guests reach the tracker at, for the join line
+        self.torch = torch                          # the coordinator's torch version; the join script installs exactly it
         self.runs_dirs = [Path(os.path.expanduser(str(d))) for d in runs_dirs]
         self.live: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}

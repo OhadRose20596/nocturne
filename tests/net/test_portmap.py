@@ -251,7 +251,89 @@ class FakeIgd:
 
     def deleteportmapping(self, *a):
         self.calls.append(("del",) + a)
+        self.table = [e for e in self.table if not (e[0] == a[0] and e[1] == a[1])]
         return True
+
+    table: list = []
+    end = "none"
+
+    def getgenericportmapping(self, i):
+        if i < len(self.table):
+            return self.table[i]
+        if self.end == "raise":
+            raise Exception("SpecifiedArrayIndexInvalid")
+        return None
+
+
+class TableIgd(FakeIgd):
+    """A router that keeps its table: one mapping of another device, and what addportmapping puts in."""
+
+    def __init__(self, end="none"):
+        super().__init__()
+        self.table, self.end = [(6881, "UDP", ("192.168.1.30", 6881), "console", "1", "", 0)], end
+
+    def addportmapping(self, outer, proto, lan, inner, desc, rhost, lease):
+        self.table.append((outer, proto, (lan, inner), desc, "1", rhost, lease))
+        return True
+
+
+@pytest.mark.parametrize("end", ["none", "raise"])
+def test_the_routers_table_before_and_after_a_mapping(tmp_path, end):
+    igd = TableIgd(end)
+    m = mapper(tmp_path, [Upnp(client=igd)])
+    before = m.router_list()
+    assert before["backend"] == "upnp" and before["ours"] == [] and before["held"] == [] and before["why"] is None
+    assert before["list"] == [{"outer": 6881, "proto": "UDP", "lan": "192.168.1.30", "inner": 6881, "desc": "console", "lease_s": 0}]
+    m.add(50071, "job1")
+    during = m.router_list()
+    assert during["ours"] == [{"outer": 50071, "proto": "TCP", "lan": "192.168.1.9", "inner": 50071, "desc": "nocturne", "lease_s": 7200}]
+    assert during["held"] == [50071] and len(during["list"]) == 2
+    m.remove(50071)
+    after = m.router_list()
+    assert after["list"] == before["list"] and after["ours"] == [] and after["held"] == []
+    assert not [c for c in igd.calls if c[0] == "add" and c[1] != 50071]      # listing adds nothing
+
+
+def test_an_odd_table_entry_is_kept_as_text_and_the_list_is_bounded(tmp_path):
+    igd = TableIgd()
+    igd.table = [("x",)] + [(1000 + i, "TCP", ("192.168.1.2", 1000 + i), "other", "1", "", 0) for i in range(400)]
+    got = Upnp(client=igd).list()
+    assert got[0] == {"raw": "('x',)"} and len(got) == 256
+
+
+def test_natpmp_has_no_list_and_says_so(router, tmp_path):
+    m = mapper(tmp_path, [natpmp(router)])
+    m.add(50071, "job1")
+    got = m.router_list()
+    assert got["backend"] == "natpmp" and got["list"] is None and got["ours"] is None and got["held"] == [50071]
+    assert got["why"].startswith("NAT-PMP has no call that lists")
+
+
+def test_no_router_gives_no_list_with_the_reason(tmp_path):
+    class Dead:
+        name = "upnp"
+
+        def external(self):
+            raise MapError("UPnP: no router answered")
+
+    got = mapper(tmp_path, [Dead()]).router_list()
+    assert got["backend"] is None and got["list"] is None and got["why"] == "UPnP: no router answered"
+
+
+def test_the_portmap_command_prints_a_runs_before_and_after(tmp_path, capsys):
+    from nocturne.net import portmap
+    from nocturne.net.pathrec import cleanup_check
+    e = lambda port, desc: {"outer": port, "proto": "TCP", "lan": "192.168.1.9", "inner": port, "desc": desc, "lease_s": 7200}      # noqa: E731
+    note = {"backend": "upnp", "router_external": "84.228.10.20", "run_ports": [50071],
+            "router_before": {"list": [e(6881, "console")], "ours": [], "held": []},
+            "router_after": {"list": [e(6881, "console")], "ours": [], "held": []}}
+    note["cleanup"] = cleanup_check(note)
+    f = tmp_path / "record.json"
+    f.write_text(json.dumps({"run_id": "N1_r1", "network": {"mapping": {"m5": note, "air": {"note": "by hand"}}}}))
+    assert portmap.main(["md", str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "**N1_r1, host m5** (upnp; run ports 50071): cleanup clean." in out and "84.228.10.20" not in out and "air" not in out
+    assert "| before | 6881 | TCP | 192.168.1.9:6881 | console | 7200 |" in out and "| after | 6881 | TCP | 192.168.1.9:6881 | console | 7200 |" in out
 
 
 def test_upnp_add_and_remove_through_the_client(tmp_path):

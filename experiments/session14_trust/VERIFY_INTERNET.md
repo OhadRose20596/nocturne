@@ -53,7 +53,7 @@ Found on the way, and handled in this part because the port will face the intern
 
 ## 2. What was built (section 2 of the prompt)
 
-Design first: `docs/INTERNET.md`. Decisions: `docs/DECISIONS.md` (ADR-005 superseded, ADR-009 accepted with an amendment, ADR-010 proposed).
+Design first: `docs/INTERNET.md`. Decisions: `docs/DECISIONS.md` (ADR-005 superseded, ADR-009 accepted with an amendment, ADR-010 accepted by Ohad on 2026-12-09).
 Everything below was built and tested on the M5 alone, on loopback. Nothing crossed a home router.
 
 | step | where | how it was checked |
@@ -173,3 +173,86 @@ What this shows:
 6. **A tracker that did not stop.** uvicorn waited for the held polls at SIGTERM and kept the port. Fixed with a 1 s limit, and the front now drops its open connections when the tracker stops, so agents notice at once.
 7. **The peer list in a run folder.** An early build wrote the merged peer list (with ssh targets) into the run folder. It is now a private file under `~/.nocturne/net` that is removed at the end of the run. The copies in the first six I0 run folders are kept out of git by `.gitignore`.
 8. **Request bodies** of the tracker's open endpoints are now read with a size limit before they are held in memory.
+
+## 8. Ohad's answers before section 3, and what was built for them (2026-12-09)
+
+Section 3 has not started. It waits for the Codex review (`REVIEW_REQUEST_CODEX_INTERNET.md`); every high finding is fixed first.
+
+| answer | what it says | what was done |
+|---|---|---|
+| 1 | Section 3 may ask Ohad's and Lior's home routers for real port mappings: run ports only, the lease as built. The router's mapping list is recorded here before and after every run | The run now reads the router's table before it asks for a mapping and after it removed its own. Section 8.3. No real router was asked yet |
+| 2 | The supervisor joins the meeting with `--no-map` | The join line for the supervisor is `curl -fsSL http://TRACKER:PORT/join \| bash -s -- --no-map`. With it the agent never asks its router, not even for the table (test) |
+| 3 | ADR-010 is accepted by Ohad. The tracker host is the M5 for now. The operator of a net mode run must sit on the tracker's machine | `docs/DECISIONS.md` ADR-010: status, decision point 5, one more consequence. Lior has not signed |
+| 4 | A link moves from the relay to a direct path during setup, never during decode. Record the moment per link. Count tokens per second only after every link is final, and say so in the card | Section 8.1 |
+| 5 | The join script installs the coordinator's torch version, not the latest | Section 8.2 |
+| 6 | The guest rehearsal (3.4) hides `uv` from `PATH`, so the branch that downloads it runs | A rule for section 3.4. Not run yet |
+| 7 | Wait for the Codex review, fix every high finding, then start section 3 | Waiting. No `REVIEW_INTERNET.md` exists yet |
+
+### 8.1 A link moves once, during setup
+
+What the code does, read again for this answer:
+
+- `Endpoint.open` (`nocturne/net/connector.py`) walks the ladder and returns one socket. The relayed channel carries only the ladder's own messages. When a direct step passes, the relayed channel is closed before `open` returns.
+- The engine makes one `transport.Link` from that socket and keeps it. `hybrid.py` has no code that opens a link again. (The word "reconnect" appears only in `engine.py` and `server.py`, the two rank engine of before session 6, which net mode does not use.)
+- The order of a run: every control link, the plan, every data link, the link probe, weights, load, READY from every rank, the clock measurement, the first request. A rank cannot say READY before its links are open.
+
+What is new:
+
+- Each end of a link records when its relayed channel came up and when the final path was agreed (wall clock and the engine's raw monotonic clock).
+- `record.json`, `network.paths`, per link: `moved`, `on_relay_s`, `final_wall_ns`, `final_mono_ns` (on the coordinator's clock), `final_before_first_request_s`.
+- `record.json`, `network.final`: the last link's moment against the start of the first request, warm-up included. `before_first_request` is true, false, or null when a record has no moments.
+- The coordinator refuses to start a request when a rank did not report the path of its links.
+- The run card: the header line of the whole system rate ends with "counted only after every link was on its final path". The section "Paths" has the moment per link and one sentence with the gap. When the check fails both carry a warning that the rates are not valid.
+
+Two runs on the M5, loopback, 1.5B bf16 PP 2, `--subset 4 --tokens 32 --long 1 --fixed 128 --timeline`. They are function checks. The test suite was running on the machine at the same time, so their times per step are not measurements.
+
+| run | paths | link | final path at (UTC) | s on the relay before the move | s before the first request | bytes through the relay |
+|---|---|---|---|---|---|---|
+| I0_final_r1 | `lan,relay` | c1 | 09:14:53.045 | 0.0014 | 5.32 | 472 |
+| I0_final_r1 | `lan,relay` | d0.1 | 09:14:53.140 | 0.0012 | 5.23 | 471 |
+| I0_final_relay_r1 | `relay` | c1 | 09:15:22.823 | stayed | 3.65 | 1,582,988 |
+| I0_final_relay_r1 | `relay` | d0.1 | 09:15:22.888 | stayed | 3.59 | 1,226,742 |
+
+- In the first run each link passed 471 or 472 bytes through the relay: the handshake and the ladder's messages. Every frame of the run went on the direct socket (1.23 MB on d0.1).
+- Both runs: tokens identical to the reference on 4 of 4 prompts, 2.0 frames and 3112 bytes per decode step, `network.final.before_first_request` true.
+- The seconds before the first request are the load time. On a real run they are longer (weights are shipped in that window).
+
+Limits: on loopback the move takes about a millisecond. The move of a link between two homes has not been seen. The conversion of a rank's moment to the coordinator's clock uses the offset measured after READY, so its error is half that round trip plus the drift over the load time. The gap is seconds, the error is milliseconds.
+
+### 8.2 The join script pins torch
+
+- The tracker takes `--torch VERSION` or `--engine-python PATH`. With the second it asks that Python for `torch.__version__` once, at start. The build tag is dropped (`2.14.1+cu121` gives `2.14.1`). A string that is not a version is refused.
+- `join.sh` installs `torch==VERSION`, reads the version back from the new environment, and stops when it differs. The package list can no longer be replaced through the environment.
+- With no version the script installs nothing and says what the operator must do. `--leave` still works.
+- Checked on the M5: a tracker started with `--engine-python ~/dev/nocturne-torch/bin/python` logged "guests install torch 2.14.1, the coordinator's version", and `/join` carried `TORCH="2.14.1"`.
+- Tests run the join half of the script with a fake `uv`, a fake `curl` and a fake Python: the install line has `torch==2.14.1`, another installed version stops the join before the agent starts, an unknown version installs nothing.
+- Not done: a real install with the pin. The join of section 6 installed torch 2.15.0, before the pin existed. Section 3.4 is the first real one.
+
+### 8.3 The router's table before and after a run
+
+- `PortMapper.router_list()` reads the router's own table through UPnP (`GetGenericPortMappingEntry`). It adds and removes nothing. NAT-PMP has no call that lists; the answer is then "no list" with that reason, and the proof left is that the process holds no mapping.
+- An agent host answers the new order `list_ports`. The operator's own machine uses the same code directly.
+- A run with the step `mapped` or `reverse` on reads the table before it asks for a mapping, and again after it removed its own. Both are in `record.json` under `network.mapping[host]`: `router_before`, `router_after`, `cleanup`. `cleanup.clean` is true when no port of the run is left in the table and the process holds none. A mapping that is left is a warning in the log.
+- `python -m nocturne.net.portmap md RECORD.json` prints the two tables of a run as Markdown for this file. It leaves the router's outside address out.
+- Three gaps were found while this was built, and closed. All three could have left a mapping on a real router:
+  1. An order `map_ports` could name any port from 1024 up. An agent now maps only inside its run port range (50070 to 50078) and refuses the whole order otherwise. The link probe's two ports moved into that range (50077, 50078; they were 50066 and 50067).
+  2. A run that failed between the mapping request and the start of the ranks (tracker error, plan rejected, preflight failed) never told its agent hosts to remove the mappings, and an agent renews at half the lease for as long as it runs. Now the operator sends `unmap_ports` on every way out, and the agent removes a mapping by itself when every rank of its run has ended or when none started within 30 minutes.
+  3. An operator process that was killed left its own mappings to their lease. Its state file now carries its process id, and the next run that maps removes the mappings of operator processes that are gone before it asks for its own.
+- Tested against fake routers only: a table with another device's mapping stays as it was, a mapping of the run shows while it is held and is gone after, a mapping that is left fails the check, NAT-PMP says it has no list, `--no-map` asks nothing.
+- Unknown until a real router answers: whether Ohad's and Lior's routers allow the list call at all (some refuse it), and how many entries they return.
+
+- Not covered: a mapping that the router keeps although it answered the removal with success. The table after the run would show it, and the check would fail.
+
+The tables of section 3 go below, one block per run and host, as the `md` command prints them.
+
+### 8.4 Tests after these changes
+
+Totals on the final code of this section, 2026-12-09 (engine hash `e839b2e4d3824ce94a7bb5bb43832ea4eac6518e73c5fb05e697086d49108f26`; every host needs `git pull`):
+
+- `.venv/bin/python -m pytest tests/dashboard tests/placement tests/net tests/tracker tests/bench/test_session11_report.py`: 260 passed (239 before).
+- `~/dev/nocturne-torch/bin/python -m pytest tests/bench tests/placement tests/net`: 765 passed, 11 skipped (747 before; the skips are the same ones).
+- `bash -n nocturne/tracker/join.sh`: ok.
+
+No test asks a real router for anything, and none leaves the loopback interface. A run without `--tracker` is untouched: the new code in the engine runs only when the job carries `net`, and the tests of the old gate pass.
+
+Not tested by a test: the tracker option `--engine-python` (checked by hand on the M5, section 8.2). The guard in the coordinator is tested by taking the control link's record away from a rank.

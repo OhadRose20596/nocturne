@@ -26,6 +26,7 @@ ROOT = Path(os.path.expanduser("~/.nocturne"))
 BACKOFF_MAX_S = 60.0
 START_WAIT_S = 60.0
 PORT_RANGE = (50070, 50078)
+MAP_GRACE_S = 1800.0
 NAME_OK = re.compile(r"[^A-Za-z0-9._-]")
 
 
@@ -222,10 +223,41 @@ class Agent:
             return dict(self.mapper.info(), why="port mapping is off on this host",
                         ports={str(p): {"port": p, "public": man.get(p), "backend": "manual" if p in man else None,
                                         "why": None if p in man else "no mapping: port mapping is off on this host (--no-map)"} for p in a["ports"]})
+        lo, hi = self.port_range()
+        other = [p for p in a["ports"] if not lo <= p <= hi]
+        if other:               # run ports only: the router is never asked for another port of this host
+            raise RuntimeError(f"map_ports: {other} are not run ports of this host ({lo} to {hi}); nothing was mapped")
         with self.lock:
             self.mapper.observed = self.observed
             got = [self.mapper.add(p, a["job"]) for p in a["ports"]]
         return dict(self.mapper.info(), ports={str(g["port"]): g for g in got})
+
+    def port_range(self) -> tuple:
+        lo, hi = self.cfg.get("port_range") or PORT_RANGE
+        return int(lo), int(hi)
+
+    def sweep_mappings(self) -> list:
+        """A mapping lives only as long as its run on this host. It is removed when every rank of its job here has ended,
+        or when no rank of its job started within MAP_GRACE_S (the operator stopped before the ranks, or died)."""
+        gone = []
+        with self.lock:
+            for port, m in list(self.mapper.active.items()):
+                rs = self.ranks.get(m["job"]) or {}
+                if rs:
+                    over, why = all(r["proc"].poll() is not None for r in rs.values()), "every rank of its run here has ended"
+                else:
+                    over, why = self.mapper.clock() - m["t"] > MAP_GRACE_S, f"no rank of its run started within {MAP_GRACE_S:.0f} s"
+                if over:
+                    self.mapper.remove(port)
+                    gone.append(port)
+                    self.log(f"[map] port {port} of {m['job']}: {why}; the mapping is removed")
+        return gone
+
+    def do_list_ports(self, a: dict) -> dict:      # noqa: ARG002 - reads the router's table, changes nothing
+        if not self.map_ports:
+            return {"backend": None, "list": None, "ours": None, "held": [], "why": "port mapping is off on this host (--no-map): the router is not asked"}
+        with self.lock:
+            return self.mapper.router_list()
 
     def do_unmap_ports(self, a: dict) -> dict:
         with self.lock:
@@ -353,6 +385,7 @@ class Agent:
         backoff, announced = 1.0, False
         while not self.stopping.is_set():
             try:
+                self.sweep_mappings()
                 if not announced:
                     r = self.announce()
                     announced = True

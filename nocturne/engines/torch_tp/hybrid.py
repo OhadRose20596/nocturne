@@ -1253,6 +1253,11 @@ class Coordinator:
             rec.phase("wait_ready", m_ready, clock.now_ns(), ranks=len(self.ctl))
         if errors:
             raise RankFailed("; ".join(errors))
+        if self.net:                        # no request before every rank has said which path each of its links took
+            silent = [s.name for s in specs[1:] if not any(r.get("link") == f"c{s.gid}" for r in self.paths.get(s.name) or [])]
+            if silent:
+                raise RankFailed(f"net mode: no path record from {', '.join(silent)}; requests would run on links whose path is unknown")
+            log(f"[net] all {sum(len(v) for v in self.paths.values())} link ends are on their final path; no link moves after this")
         for gid, link in self.ctl.items():
             self.rank.links[f"ctl:{specs[gid].name}"] = link
         self.stage0_remote = [s for s in specs if s.stage == 0 and s.gid != 0]

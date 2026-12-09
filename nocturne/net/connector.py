@@ -3,6 +3,9 @@ Endpoint.open(link, dial) walks the ladder for one link and returns a connected 
 Every link starts on the relayed path through the tracker, which always works. On it the dialing side tries the direct
 steps in order (lan, mapped, reverse), each a new connection with its own handshake; the first that passes becomes the
 link and the relayed connection is closed. With none, the relayed connection is the link.
+The move is inside open(): the relayed connection carries only the negotiation, never a frame of the caller, and the
+socket open() returns is the link for the rest of the run. No link changes path later. The record holds the moment the
+relayed connection came up and the moment the final path was agreed, wall clock and the engine's raw monotonic clock.
 The caller cannot tell which side opened the socket it gets. Security: a peer needs the job token, nothing more (ADR-009)."""
 import ipaddress
 import socket
@@ -14,6 +17,12 @@ from .handshake import pack
 
 PATH_S = 180.0
 TAKE_S = 5.0
+_RAW = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+
+
+def now_ns() -> int:
+    """The engine's recorder clock (torch_tp/clock.py): raw monotonic ns."""
+    return time.clock_gettime_ns(_RAW) if _RAW is not None else time.monotonic_ns()
 
 
 class LinkFailed(ConnectionError):
@@ -150,6 +159,7 @@ class Endpoint:
         """(socket, record). `dial`: this side tries the direct steps; exactly one side of a link dials."""
         t0 = time.monotonic()
         boot, boot_s = self._bootstrap(link, timeout_s)
+        relay_at = (now_ns(), time.time_ns())
         steps: list = []
         try:
             self._say(boot, {"op": "offer", "cand": self.me, "steps": self.steps, "tracker_local": self.tracker_local})
@@ -165,12 +175,14 @@ class Endpoint:
             if isinstance(e, LinkFailed):
                 raise
             raise LinkFailed(f"link {link}: {type(e).__name__}: {e}") from e
+        final_at = (now_ns(), time.time_ns())      # both ends agreed: from here the link has one socket and keeps it
         if sock is not boot:
             boot.close()
         self._drop(link)
         sock.settimeout(None)
         rec = {"link": link, "path": path, "dialed": bool(dial), "host": self.me.get("host"), "peer": pc.get("host"),
                "bootstrap_s": boot_s, "total_s": time.monotonic() - t0, "steps": steps,
+               "relay_mono_ns": relay_at[0], "relay_wall_ns": relay_at[1], "final_mono_ns": final_at[0], "final_wall_ns": final_at[1],
                "relay_local": bool(self.tracker_local or peer.get("tracker_local")) if path == "relay" else None}
         self.log(f"[net] link {link} to {pc.get('host')}: {path}" + (" (the tracker is on one end's host)" if rec["relay_local"] else "")
                  + f", {rec['total_s']:.2f} s")

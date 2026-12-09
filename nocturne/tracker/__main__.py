@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 
@@ -13,10 +14,24 @@ import uvicorn
 from ..net.relay import Front, Relay
 from ..registry.store import DEFAULT_PATH, Registry
 from .app import GONE_S, POLL_S, State, build_app
+from .pages import torch_pin
 
 
 def is_wildcard(bind: str) -> bool:
     return str(bind).strip() in ("", "0.0.0.0", "::", "0", "*")
+
+
+def coordinator_torch(a) -> str:
+    """The torch version guests install: --torch, or what --engine-python imports. Empty: the join script installs nothing."""
+    if getattr(a, "torch", None):
+        return torch_pin(a.torch)
+    py = getattr(a, "engine_python", None)
+    if not py:
+        return ""
+    r = subprocess.run([os.path.expanduser(py), "-c", "import torch; print(torch.__version__)"], capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise ValueError(f"--engine-python {py}: torch does not import there: {(r.stderr or '').strip().splitlines()[-1:] or ''}")
+    return torch_pin(r.stdout.strip())
 
 
 async def serve(a, log=print) -> None:
@@ -25,7 +40,8 @@ async def serve(a, log=print) -> None:
     inner.bind(("127.0.0.1", 0))                    # the HTTP server itself listens on loopback only; the front passes HTTP to it
     front = Front(relay, inner.getsockname(), log=log)
     catalog = json.loads(open(os.path.expanduser(a.catalog)).read()) if a.catalog else []
-    st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log)
+    st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log,
+               torch=coordinator_torch(a))
     app = build_app(st)
     # an agent's order poll is a request held open: at SIGTERM the server waits 1 s for such requests, then ends them
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", timeout_graceful_shutdown=1))
@@ -35,6 +51,8 @@ async def serve(a, log=print) -> None:
     log(f"[tracker] listening on {', '.join(f'{b}:{a.port}' for b in binds)}: HTTP API, pages and the relay on one port. "
         f"No sign in; security is deferred by ADR-009. Registry {st.reg.path}; relay cap {a.relay_cap_gib:g} GiB per job; "
         f"agents poll every {a.poll_s:g} s, gone after {a.gone_s:g} s")
+    log(f"[tracker] guests install torch {st.torch}, the coordinator's version" if st.torch else
+        "[tracker] no --torch and no --engine-python: the join script refuses to install; a guest cannot join")
 
     async def sweeper():
         while True:
@@ -61,6 +79,9 @@ def main(argv=None) -> int:
     ap.add_argument("--pair-s", type=float, default=600.0, help="how long one half of a relayed link waits for the other")
     ap.add_argument("--registry", default=DEFAULT_PATH)
     ap.add_argument("--blob-dir", default="~/.nocturne/tracker/blobs", help="where collected run files wait for the operator")
+    ap.add_argument("--torch", default=None, help="the coordinator's torch version, for example 2.14.1; the join script installs exactly it")
+    ap.add_argument("--engine-python", default=None, help="the engine Python of this host; its torch version is what guests install "
+                    "(instead of --torch)")
     ap.add_argument("--catalog", default=None, help="a JSON list of fixed test items every agent is asked for at connect: "
                     '[{"shape_key", "mode", "shape"}] (part 1 of session 14 fills it)')
     a = ap.parse_args(argv)

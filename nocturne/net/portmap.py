@@ -3,7 +3,10 @@ client of our own, and mappings made by hand. A mapping has a lease, is renewed 
 ends or the agent stops, and is written to a state file so that the next start removes what a crash left behind.
 A router that does not answer or refuses gives "no mapping" with the reason; nothing fails.
 A mapping opens a port of this host to the internet: the listener behind it asks for the job token and nothing more
-(security is deferred by ADR-009)."""
+(security is deferred by ADR-009).
+router_list() reads the router's own table of mappings (UPnP only; NAT-PMP has no such call). A run records it before it
+asks for a mapping and after it removed its own, which is the proof of the cleanup on a real router.
+Usage: python -m nocturne.net.portmap list | md RECORD.json     (list reads the router's table; md prints a run's before and after)"""
 import json
 import os
 import socket
@@ -16,6 +19,7 @@ from .ladder import address_kind, nat_guess
 LEASE_S = 7200
 NATPMP_PORT = 5351
 DESC = "nocturne"
+LIST_MAX = 256
 
 
 class MapError(RuntimeError):
@@ -82,6 +86,9 @@ class NatPmp:
             raise MapError("NAT-PMP: the router gave no mapping")
         return outer
 
+    def list(self) -> list:
+        raise MapError("NAT-PMP has no call that lists the router's mappings (RFC 6886)")
+
     def remove(self, port: int, outer: int | None = None) -> None:               # noqa: ARG002 - RFC 6886: lifetime 0, outside port 0
         self._ask(struct.pack("!BBHHHI", 0, 2, 0, port, 0, 0), 16)
 
@@ -130,6 +137,24 @@ class Upnp:
         except Exception as e:      # noqa: BLE001
             raise MapError(f"UPnP: the router refused the mapping ({e})") from e
         return port
+
+    def list(self) -> list:
+        """Every mapping in the router's table: [{"outer", "proto", "lan", "inner", "desc", "lease_s"}]."""
+        u, out = self._igd(), []
+        for i in range(LIST_MAX):
+            try:
+                e = u.getgenericportmapping(i)
+            except Exception:      # noqa: BLE001 - miniupnpc raises at the end of the table on some routers
+                break
+            if not e:
+                break
+            try:
+                outer, proto, (lan, inner), desc = e[0], e[1], e[2], e[3]
+                out.append({"outer": int(outer), "proto": str(proto), "lan": str(lan), "inner": int(inner), "desc": str(desc),
+                            "lease_s": int(e[6]) if len(e) > 6 else None})
+            except (TypeError, ValueError, IndexError):
+                out.append({"raw": repr(e)[:200]})
+        return out
 
     def remove(self, port: int, outer: int | None = None) -> None:
         try:
@@ -199,6 +224,20 @@ class PortMapper:
             if self.backend is None:
                 self.why = "; ".join(errors) or "no backend"
         return self.info()
+
+    def router_list(self) -> dict:
+        """The router's own table, read only: {"backend", "list": [...] | None, "why", "ours": the entries named nocturne,
+        "held": the ports this process holds a mapping for}. `list` is None when the router has no call for it."""
+        self.discover()
+        out = {"backend": self.backend.name if self.backend else None, "list": None, "why": self.why, "ours": None,
+               "held": sorted(self.active), "t": self.clock()}
+        if self.backend is not None:
+            try:
+                out["list"] = self.backend.list()
+                out["ours"] = [e for e in out["list"] if e.get("desc") == DESC]
+            except MapError as e:
+                out["why"] = str(e)
+        return out
 
     def info(self) -> dict:
         return {"backend": self.backend.name if self.backend else None, "router_external": self.router_external,
@@ -271,3 +310,25 @@ class PortMapper:
 
     def remove_all(self) -> list:
         return [p for p in list(self.active) if self.remove(p) or True]
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="read the mapping table of this host's router; nothing is added or removed")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="the router's table now, as JSON")
+    md = sub.add_parser("md", help="Markdown for VERIFY_INTERNET.md from the record of a run: the table before and after, per host")
+    md.add_argument("record")
+    a = ap.parse_args(argv)
+    if a.cmd == "md":
+        from .pathrec import router_md
+        with open(a.record) as f:
+            rec = json.load(f)
+        print("\n".join(router_md(rec.get("network") or {}, rec.get("run_id") or "")))
+        return 0
+    print(json.dumps(PortMapper(log=lambda *_: None).router_list(), indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

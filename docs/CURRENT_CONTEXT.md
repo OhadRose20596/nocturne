@@ -7,11 +7,18 @@ Updated: 2026-12-09. This is a handoff note. It is not an ADR and not an experim
 1. The work prompt is `experiments/session14_trust/03_INTERNET.md`. Sections 0 to 2 are done: the design (`docs/INTERNET.md`), the code, the tests. **Section 3, the runs between two homes, has not started.** Nothing has crossed a home router yet.
 2. New: a tracker (`python -m nocturne.tracker`), a worker agent with outbound connections only (`python -m nocturne.worker_agent`), a connectivity ladder per link (lan, mapped, reverse, relay), a relay inside the tracker, port mapping (UPnP, NAT-PMP, by hand), `hybrid_run --tracker HOST:PORT [--paths ...] [--ship-only]`, a link profile per path type (`python -m nocturne.net.netlinks`), one command to join and to leave (`docs/GUEST_JOIN.md`), a read only page on the tracker's port.
 3. A run without `--tracker` sends the same frames and bytes as commit 580f79d (`VERIFY_INTERNET.md` section 3). The engine hash changed, so every host needs `git pull` before its next run.
-4. Decisions: ADR-005 is superseded and ADR-009 accepted with an amendment (no VPN, security deferred). **ADR-010 (tracker, agent, ladder) is proposed and waits for Ohad and Lior.**
+4. Decisions: ADR-005 is superseded and ADR-009 accepted with an amendment (no VPN, security deferred). **ADR-010 (tracker, agent, ladder) is accepted by Ohad (2026-12-09): the tracker host is the M5 for now, and the operator of a net mode run must sit on the tracker's machine. Lior has not signed yet.**
 5. Not built: TCP hole punching, PCP. Not run: any real router mapping, Linux, WSL2, a second home. The operator of a net mode run must sit on the tracker's machine.
 6. Found on the M5: its default route goes through a VPN tunnel while the work VPN is on; the macOS application firewall blocks incoming connections to an unsigned Python, so the `lan` step fails after 3 s and the link falls to the relay; `~/.nocturne/peers.yaml` gives m5 a bind address of an old hotspot.
-7. Before section 3: the Codex review (`REVIEW_REQUEST_CODEX_INTERNET.md`), a forwarded port for the tracker on Ohad's router, and Ohad's word on asking real routers for mappings.
-8. Records: `experiments/session14_trust/VERIFY_INTERNET.md`; `experiments/RESULTS.md`, the section of 2026-12-09 (function checks on loopback, not result rows).
+7. Before section 3: the Codex review (`REVIEW_REQUEST_CODEX_INTERNET.md`; every high finding is fixed first) and a forwarded port for the tracker on Ohad's router. **Section 3 does not start before the review is answered in `REVIEW_INTERNET.md`.**
+8. Ohad's answers of 2026-12-09, which are the rules of section 3:
+   - Real port mappings are allowed in section 3 only: Ohad's and Lior's home routers, run ports only, the lease as built (2 hours, renewed at half). The router's table is recorded before and after every run in `VERIFY_INTERNET.md`. The run does it by itself (`network.mapping[host].router_before`, `router_after`, `cleanup`); `python -m nocturne.net.portmap md RECORD.json` prints the Markdown.
+   - Closed on the way (they could have left a mapping on a real router): an agent maps only inside its run port range 50070 to 50078, and the link probe's ports moved into it (50077, 50078); the operator removes the mappings of its agent hosts on every way out; an agent removes a mapping when its run's ranks have ended or none started within 30 minutes; a killed operator's mappings are removed by the next run that maps.
+   - The supervisor's machine joins with `--no-map`. Its agent then never asks its router, not even for the table.
+   - A link moves from the relay to a direct path during setup, never during decode. The moment is recorded per link. Tokens per second count requests only, after every link is final; the card says so (`docs/INTERNET.md` section 7).
+   - The join script installs the coordinator's torch version, pinned. Start the tracker with `--engine-python ~/dev/nocturne-torch/bin/python` or `--torch 2.14.1`; without one of them no guest can join.
+   - The guest rehearsal (3.4) hides `uv` from `PATH`, so the branch that downloads it runs.
+9. Records: `experiments/session14_trust/VERIFY_INTERNET.md`; `experiments/RESULTS.md`, the section of 2026-12-09 (function checks on loopback, not result rows).
 
 ## State on 2026-12-07, 00:45 (session 13, part 2, not complete)
 

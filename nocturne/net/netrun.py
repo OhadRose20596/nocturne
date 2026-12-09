@@ -5,6 +5,8 @@ reaches over a shell. Weights are shipped: a host behind an agent holds no model
 The job token travels to every rank in clear text (an order over HTTP, a file over ssh): security is deferred by ADR-009."""
 import ipaddress
 import json
+import os
+import re
 import secrets
 import subprocess
 import time
@@ -16,10 +18,11 @@ from ..engines.torch_tp.launch import load_peers
 from ..engines.torch_tp.operate import COLD_ROOT, Operator, safe_extract, shell_path, valid_tag
 from .client import Tracker, TrackerError
 from .ladder import STEPS, address_kind
-from .pathrec import pair_paths, paths_text      # noqa: F401 - the names callers know
+from .pathrec import cleanup_check, finality, pair_paths, paths_text      # noqa: F401 - the names callers know
 from .portmap import PortMapper
 
 NET_DIR = "~/.nocturne/net"
+OPERATOR_STATE = "~/.nocturne/agent"
 DEFAULT_STEPS = ("lan", "mapped", "reverse", "relay")
 OS_OF = {"Darwin": "macos", "Linux": "linux"}
 
@@ -108,6 +111,52 @@ def net_peers_file(peers_path: str, hosts: list, tracker: tuple, out_path=None, 
     return str(out_path), sorted(h for h in hosts if merged["peers"][h].get("agent"))
 
 
+def router_list(tr, host: str) -> dict:
+    """The mapping table of an agent host's router (order list_ports), or the reason there is none."""
+    try:
+        return tr.run(host, "list_ports", {}, 60.0)
+    except TrackerError as e:
+        return {"backend": None, "list": None, "ours": None, "held": [], "why": str(e)}
+
+
+def operator_leftovers(log=print, folder: str = OPERATOR_STATE, backends: list | None = None) -> list:
+    """The mappings an operator process that was killed left at the router: the state files of operator processes that
+    are gone. Each mapping is removed at the router, then the file. Called before a run asks for mappings of its own."""
+    out = []
+    for f in sorted(Path(os.path.expanduser(folder)).glob("mappings_operator_*.json")):
+        m = re.search(r"\.(\d+)\.json$", f.name)
+        if m:
+            try:
+                os.kill(int(m.group(1)), 0)
+                continue                    # that operator is alive: the mappings are its own
+            except ProcessLookupError:
+                pass
+            except OSError:
+                continue
+        out += PortMapper(str(f), backends=backends, log=log).cleanup_stale()
+        f.unlink(missing_ok=True)
+    return out
+
+
+def unmap_agents(mapping: dict, agent_hosts, tr, tag: str, log=print) -> None:
+    """Every way out of a run removes the mappings its agent hosts made, also one that never reached stop(). Asked a
+    second time, an agent removes nothing."""
+    for h, note in sorted(mapping.items()):
+        if h in agent_hosts and note.get("run_ports"):
+            try:
+                tr.run(h, "unmap_ports", {"ports": note["run_ports"], "job": tag}, 60.0)
+            except TrackerError as e:
+                log(f"[net] removing the port mappings of {h} failed: {e}; its agent removes them when no rank of the run is left")
+
+
+def routers_after(mapping: dict, mappers: dict, tr) -> None:
+    """After a run removed its own mappings: every router's table again, next to the one from before, and the check."""
+    for h, note in mapping.items():
+        if "router_before" in note:
+            note["router_after"] = mappers[h].router_list() if h in mappers else router_list(tr, h)
+            note["cleanup"] = cleanup_check(note)
+
+
 def host_candidate(host: str, ports: list, peer: dict, th: dict | None, who: dict, own_lan: list, agent: bool, local: bool, want_map: bool,
                    tr, tag: str, log=print) -> tuple:
     """({"host", "lan", "observed", "mapped": {port: [address, port]}}, the mapping note or None, the PortMapper of a local host or None).
@@ -120,10 +169,12 @@ def host_candidate(host: str, ports: list, peer: dict, th: dict | None, who: dic
         mapped.update((th.get("addrs") or {}).get("mapped") or {})
         if want_map:
             try:
+                before = router_list(tr, host)
                 r = tr.run(host, "map_ports", {"ports": ports, "job": tag}, 90.0)
                 mapped.update({p: v["public"] for p, v in r["ports"].items() if v.get("public")})
                 note = {"backend": r.get("backend"), "nat": r.get("nat"), "router_external": r.get("router_external"),
-                        "ports": {p: (v["public"] or v.get("why")) for p, v in r["ports"].items()}}
+                        "ports": {p: (v["public"] or v.get("why")) for p, v in r["ports"].items()}, "run_ports": list(ports),
+                        "router_before": before}
             except TrackerError as e:
                 note = {"error": str(e)}
     else:
@@ -135,10 +186,12 @@ def host_candidate(host: str, ports: list, peer: dict, th: dict | None, who: dic
             lan = []
         observed = who["observed"] if local or any(same_subnet24(bind, a) for a in own_lan) else None
         if want_map and local and lan and not all(str(p) in mapped for p in ports):
-            mapper = PortMapper(f"~/.nocturne/agent/mappings_operator_{tag}.json", lan=lan[0], log=log)
+            mapper = PortMapper(f"{OPERATOR_STATE}/mappings_operator_{tag}.{os.getpid()}.json", lan=lan[0], log=log)
+            before = mapper.router_list()
             got = {str(p): mapper.add(p, tag) for p in ports if str(p) not in mapped}
             mapped.update({p: v["public"] for p, v in got.items() if v.get("public")})
-            note = dict({k: mapper.info()[k] for k in ("backend", "nat", "router_external")}, ports={p: (v["public"] or v.get("why")) for p, v in got.items()})
+            note = dict({k: mapper.info()[k] for k in ("backend", "nat", "router_external")}, ports={p: (v["public"] or v.get("why")) for p, v in got.items()},
+                        run_ports=list(ports), router_before=before)
         elif want_map and not local:
             note = {"note": "no agent on this host: only a mapping made by hand in peers.yaml (mapped: {port: [address, port]}) is used"}
     return {"host": host, "lan": lan, "observed": observed, "mapped": mapped}, note, mapper
@@ -192,6 +245,8 @@ class NetOperator(Operator):
         self.tr.add_job(self.tag, self.token, self.cap_bytes)
         self.job_open = True
         want_map = "mapped" in self.steps or "reverse" in self.steps
+        if want_map:
+            operator_leftovers(self.log)
         own_lan = [self.peer(h)["bind"] for h in self.shell_hosts() if self.is_local(h) and address_kind(self.peer(h)["bind"]) != "loopback"
                    and is_own_address(self.peer(h)["bind"])]
         for host in sorted({s.host for s in self.slots}):
@@ -335,7 +390,8 @@ class NetOperator(Operator):
                 self.log(f"[run] stopping the ranks on {h} through its agent failed: {e}")
 
     # ---- the end -----------------------------------------------------------------------------------------------------
-    def finish(self, paths: dict | None = None, planned: list | None = None, counters: dict | None = None) -> dict:
+    def finish(self, paths: dict | None = None, planned: list | None = None, counters: dict | None = None, clock: dict | None = None,
+               requests: list | None = None) -> dict:
         """Close the job, remove the token files and the operator's own mappings, and return record.json `network`."""
         relay = None
         if self.job_open:
@@ -351,10 +407,13 @@ class NetOperator(Operator):
                 pass
         for m in self.mappers.values():
             m.remove_all()
+        unmap_agents(self.mapping, self.agent_hosts, self.tr, self.tag, self.log)
+        routers_after(self.mapping, self.mappers, self.tr)
         Path(self.peers_file).unlink(missing_ok=True)
         net = {"tracker": f"{self.tracker_addr[0]}:{self.tracker_addr[1]}", "steps": self.steps, "agent_hosts": sorted(self.agent_hosts),
-               "candidates": self.cands, "mapping": self.mapping, "paths": pair_paths(paths, planned, counters, relay),
+               "candidates": self.cands, "mapping": self.mapping, "paths": pair_paths(paths, planned, counters, relay, clock),
                "relay": {k: relay[k] for k in ("bytes", "cap_bytes", "closed")} if relay else None}
+        net["final"] = finality(net["paths"], requests)
         relayed = [p for p in net["paths"] if p["path"] == "relay"]
         net["relayed_links"] = len(relayed)
         if relayed:

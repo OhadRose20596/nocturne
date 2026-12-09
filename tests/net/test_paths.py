@@ -139,3 +139,107 @@ def test_the_run_card_prints_the_paths_and_the_warning():
     assert "<h2>Paths</h2>" in html and "relay (tracker on one end&#x27;s host)" in html or "relay (tracker on one end's host)" in html
     assert "lan no 3.00 s, reverse no 5.00 s, relay ok 0.00 s" in html and "1,777,004,200" in html and "ADR-009" in html
     assert card.paths_html({}) == "" and card.paths_html({"network": {"error": "x"}}) == ""        # a run on one LAN: the card is the card of before
+
+
+# ---- the moment a link took its final path, against the first request ---------------------------------------------------
+def _timed(first_request_ns=20_000_000_000, c1_final=None):
+    from nocturne.net.pathrec import finality, pair_paths
+    walk = lambda link, path, dialed, relay_ns, final_ns: {"link": link, "path": path, "dialed": dialed, "host": "h", "peer": "p",      # noqa: E731
+                                                           "bootstrap_s": 0.01, "total_s": 1.0, "steps": [], "relay_mono_ns": relay_ns,
+                                                           "final_mono_ns": final_ns, "relay_wall_ns": 1_800_000_000_000_000_000,
+                                                           "final_wall_ns": 1_800_000_003_250_000_000}
+    paths = {"s0/0": [walk("c1", "relay", True, 9_000_000_000, c1_final or 12_000_000_000), walk("d0.1", "lan", False, 0, 0)],
+             "s1/0": [walk("c1", "relay", False, 0, 0), walk("d0.1", "lan", True, 505_000_000_000, 505_400_000_000)]}
+    planned = [{"gid": 0, "name": "s0/0", "host": "m5"}, {"gid": 1, "name": "s1/0", "host": "guest"}]
+    clock = {"s0/0": {"start": {"offset_mono_ns": 0}}, "s1/0": {"start": {"offset_mono_ns": 490_000_000_000}}}
+    net = {"steps": ["lan", "relay"], "paths": pair_paths(paths, planned, None, None, clock)}
+    net["final"] = finality(net["paths"], [{"t0_mono_ns": first_request_ns + 5}, {"t0_mono_ns": first_request_ns}])
+    return net
+
+
+def test_the_moment_of_every_link_is_on_the_coordinators_clock():
+    net = _timed()
+    c1, d = net["paths"]
+    assert (c1["moved"], c1["stamped_by"], c1["final_mono_ns"], c1["on_relay_s"]) == (False, "s0/0", 12_000_000_000, 3.0)
+    assert (d["moved"], d["stamped_by"], d["final_mono_ns"]) == (True, "s1/0", 15_400_000_000) and abs(d["on_relay_s"] - 0.4) < 1e-9
+    assert c1["final_wall_ns"] == 1_800_000_003_250_000_000
+    f = net["final"]
+    assert f["before_first_request"] is True and f["last_link"] == "d0.1" and abs(f["gap_s"] - 4.6) < 1e-9
+    assert abs(c1["final_before_first_request_s"] - 8.0) < 1e-9 and f["links_without_moment"] == []
+
+
+def test_a_link_that_is_final_after_the_first_request_fails_the_check():
+    from nocturne.net.pathrec import paths_text, warnings
+    net = _timed(c1_final=21_000_000_000)
+    assert net["final"]["before_first_request"] is False and net["final"]["last_link"] == "c1"
+    assert any(w.startswith("link c1 took its final path 1.00 s after the first request started") and "not valid" in w for w in warnings(net))
+    assert any(x.startswith("warning: link c1") for x in paths_text(net))
+
+
+def test_without_requests_or_without_moments_the_check_says_unknown():
+    from nocturne.net.pathrec import final_text, finality, paths_text
+    net = _timed()
+    assert finality(net["paths"], [])["before_first_request"] is None and finality(net["paths"], None)["gap_s"] is None
+    old = _network()                                        # a record made before the moments existed
+    old["final"] = finality(old["paths"], [{"t0_mono_ns": 5}])
+    assert old["final"]["before_first_request"] is None and old["final"]["links_without_moment"] == ["c1", "d0.1"]
+    assert final_text(old) is None and not any("final path" in x for x in paths_text(old))
+    net["paths"][1].pop("final_mono_ns")                    # a rank whose clock offset is unknown: the check cannot pass
+    f = finality(net["paths"], [{"t0_mono_ns": 20_000_000_000}])
+    assert f["before_first_request"] is False and f["links_without_moment"] == ["d0.1"]
+
+
+def test_the_text_and_the_card_say_when_each_link_was_final():
+    from nocturne.engines.torch_tp import card
+    from nocturne.net.pathrec import paths_text
+    net = _timed()
+    lines = paths_text(net)
+    assert "relay at 08:00:03.250 UTC, stayed on the relay" in lines[0].replace("(tracker on one end's host) ", "")
+    assert "lan at 08:00:03.250 UTC, 0.40 s after its relayed connection came up" in lines[1]
+    assert lines[2].startswith("every link was on its final path 4.60 s before the first request (the last one: d0.1); tokens per second count requests only")
+    html = card.paths_html({"network": net})
+    assert "final path at" in html and "08:00:03.250 UTC" in html and "Every link was on its final path 4.60 s before the first request" in html
+    assert "never reopens it" in html and card.final_ok({"network": net}) and not card.final_ok({"network": _network()}) and not card.final_ok({})
+    bad = card.paths_html({"network": _timed(c1_final=21_000_000_000)})
+    assert '<p class="warn">Link c1 took its final path 1.00 s after the first request started' in bad
+
+
+# ---- the router's table before and after a run ---------------------------------------------------------------------------
+def _entry(port, desc="nocturne"):
+    return {"outer": port, "proto": "TCP", "lan": "192.168.1.9", "inner": port, "desc": desc, "lease_s": 7200}
+
+
+def _note(after, held=(), before=None, why=None):
+    return {"backend": "upnp", "run_ports": [50071, 50072],
+            "router_before": {"list": before if before is not None else [_entry(6881, "console")], "ours": [], "held": []},
+            "router_after": {"list": after, "ours": None if after is None else [e for e in after if e["desc"] == "nocturne"], "held": list(held), "why": why}}
+
+
+def test_cleanup_check_passes_only_when_no_port_of_the_run_is_left():
+    from nocturne.net.pathrec import cleanup_check
+    ok = cleanup_check(_note([_entry(6881, "console")]))
+    assert ok["clean"] is True and ok["left"] == [] and (ok["entries_before"], ok["entries_after"], ok["ours_after"]) == (1, 1, 0)
+    left = cleanup_check(_note([_entry(6881, "console"), _entry(50072)]))
+    assert left["clean"] is False and left["left"] == [50072]
+    assert cleanup_check(_note([_entry(6881, "console")], held=[50071]))["clean"] is False          # the process still holds one
+    other = cleanup_check(_note([_entry(50099)]))                # a mapping of another job on this router is not this run's
+    assert other["clean"] is True and other["ours_after"] == 1
+    nolist = cleanup_check(_note(None, why="NAT-PMP has no call that lists the router's mappings (RFC 6886)"))
+    assert nolist["clean"] is None and nolist["left"] is None and nolist["why"].startswith("NAT-PMP")
+
+
+def test_the_log_and_the_markdown_show_the_cleanup():
+    from nocturne.net.pathrec import cleanup_check, paths_text, router_md, warnings
+    good, bad, unknown = _note([_entry(6881, "console")]), _note([_entry(50071)]), _note(None, why="NAT-PMP has no list")
+    for n in (good, bad, unknown):
+        n["cleanup"] = cleanup_check(n)
+    net = {"paths": [], "mapping": {"a": good, "b": bad, "c": unknown, "d": {"note": "by hand"}}}
+    lines = paths_text(net)
+    assert "router of a: 1 mappings before the run, 1 after, none of this run left" in lines
+    assert any(x.startswith("warning: host b still has a port mapping of this run on its router (ports [50071])") for x in lines)
+    assert "router of c: its table cannot be listed (NAT-PMP has no list); this process holds no mapping" in lines
+    assert len(warnings(net)) == 1
+    md = "\n".join(router_md(net, "N1"))
+    assert "**N1, host a** (upnp; run ports 50071, 50072): cleanup clean." in md and "**N1, host b**" in md and "cleanup NOT clean, still mapped: [50071]." in md
+    assert "cleanup unknown (NAT-PMP has no list)." in md and "| after | no list: NAT-PMP has no list | | | | |" in md and "host d" not in md
+    assert "| before | 6881 | TCP | 192.168.1.9:6881 | console | 7200 |" in md

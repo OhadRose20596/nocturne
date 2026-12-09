@@ -20,6 +20,7 @@ curl -fsSL http://TRACKER:PORT/join | bash
 
 The script prints every step. When it ends it prints what it changed and the address of the live page.
 It took 19 seconds on a Mac with a fast connection. Most of the time is the download of torch, so a slow connection needs a few minutes.
+The script installs the torch version that the coordinator of the session runs, not the newest one. It reads the version back after the install and stops when it is another one.
 
 Two options, added after `bash -s --`:
 

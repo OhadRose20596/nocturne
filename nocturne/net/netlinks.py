@@ -15,7 +15,7 @@ import time
 
 from .ladder import STEPS
 
-PORTS = (50066, 50067)
+PORTS = (50077, 50078)      # inside the run port range of an agent (worker_agent.PORT_RANGE): an agent maps no other port
 MARK = "LINK_JSON "
 
 

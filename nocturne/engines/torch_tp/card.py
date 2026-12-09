@@ -552,7 +552,8 @@ def header_html(data: dict) -> str:
            + (f", {c['warmup']} warm-up request{'s' if c['warmup'] != 1 else ''}" if c.get("warmup") else "")),
           ("slice cache", esc(c.get("cache") or NR)), ("network (operator's label)", esc(c.get("network") or NR)), ("link probe", esc(probe)),
           ("clock bound per rank", esc(bound)),
-          ("whole system", f"{num(tp.get('tokens_per_s'), 2)} tokens per second over {num(tp.get('wall_s'), 1)} s (all counted requests, prefill included)" if tp else NR),
+          ("whole system", f"{num(tp.get('tokens_per_s'), 2)} tokens per second over {num(tp.get('wall_s'), 1)} s (all counted requests, prefill included"
+                           + (", counted only after every link was on its final path" if final_ok(data) else "") + ")" if tp else NR),
           ("git", esc((c.get("git") or NR)[:12])), ("run", f"{esc(data['run_id'])}, {esc(data['date'])}, outcome {esc(data['outcome'])}")]
     return '<dl class="kv">' + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in kv) + "</dl>"
 
@@ -638,8 +639,14 @@ def links_html(data: dict) -> str:
         'MB/s while in flight is far below the probe when frames are small: a small frame spends its time waiting to be read, not on the wire.</p>'
 
 
+def final_ok(data: dict) -> bool:
+    """Net mode: every link was on its final path before the first request (record.json network.final)."""
+    return ((data.get("network") or {}).get("final") or {}).get("before_first_request") is True
+
+
 def paths_html(data: dict) -> str:
     """The path every link of a net mode run took (docs/INTERNET.md section 9); nothing for a run on one LAN."""
+    from ...net.pathrec import final_text, wall_text
     net = data.get("network") or {}
     if not net.get("paths"):
         return ""
@@ -649,11 +656,21 @@ def paths_html(data: dict) -> str:
                           if s.get("why") not in ("off", "not built"))
         b = p.get("bytes") or {}
         rows.append([esc(p["link"]), esc(p["kind"]), esc(f"{p['hosts'][0]} - {p['hosts'][1]}"),
-                     esc(p["path"] + (" (tracker on one end's host)" if p.get("relay_local") else "")), num(p.get("total_s"), 2), esc(tried),
+                     esc(p["path"] + (" (tracker on one end's host)" if p.get("relay_local") else "")),
+                     esc(wall_text(p["final_wall_ns"])) if p.get("final_wall_ns") else NR,
+                     (num(p.get("on_relay_s"), 2) if p.get("moved") else "stayed") if p.get("final_wall_ns") else NR,
+                     num(p.get("final_before_first_request_s"), 2), num(p.get("total_s"), 2), esc(tried),
                      f"{b['sent']:,}" if b.get("sent") is not None else NR, f"{b['received']:,}" if b.get("received") is not None else NR,
                      f"{p['relay_bytes']:,}" if p.get("relay_bytes") is not None else NR])
     steps = ", ".join(net.get("steps") or [])
-    return "<h2>Paths</h2>" + table(["link", "kind", "hosts", "path", "ladder s", "steps tried", "bytes sent", "bytes received", "bytes through the relay"], rows) + \
+    ft = final_text(net)
+    final = f'<p class="{"note" if final_ok(data) else "warn"}">{esc(ft[0].upper() + ft[1:])}.</p>' if ft else \
+        '<p class="note">The moment every link took its final path against the first request: not recorded.</p>'
+    return "<h2>Paths</h2>" + table(["link", "kind", "hosts", "path", "final path at", "s on the relay before the move", "s before the first request",
+                                     "ladder s", "steps tried", "bytes sent", "bytes received", "bytes through the relay"], rows) + final + \
+        '<p class="note">A link starts on the relay and takes its final path inside the connect phase, before the plan, the weights and any ' \
+        "request. It keeps that path to the end of the run: the engine holds one socket per link and never reopens it. The moment is the wall " \
+        "clock of the host that dialed; the seconds before the first request are on the coordinator's clock.</p>" \
         f'<p class="note">Net mode: every link walked the connectivity ladder (steps on: {esc(steps)}). Bytes sent and received are counted at the ' \
         "first host of the pair. A relayed link carries every byte through the tracker host. Links accept any peer with the job token; " \
         "security is deferred by ADR-009.</p>"

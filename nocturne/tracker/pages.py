@@ -45,10 +45,22 @@ def dist() -> bytes:
     return _dist["data"]
 
 
-def join_script(tracker: str) -> str:
+TORCH_VERSION = re.compile(r"\d+\.\d+(\.\d+)?((a|b|rc|\.post|\.dev)\d+)?")
+
+
+def torch_pin(version) -> str:
+    """The torch version join.sh installs: the coordinator's, without the build tag (2.14.1+cu121 gives 2.14.1). Empty when unknown."""
+    v = str(version or "").strip().split("+", 1)[0]
+    if v and TORCH_VERSION.fullmatch(v) is None:
+        raise ValueError(f"not a torch version: {version!r}")
+    return v
+
+
+def join_script(tracker: str, torch=None) -> str:
+    """join.sh for this tracker. Without a torch version the script still leaves, and refuses to install."""
     if HOSTPORT.fullmatch(tracker) is None:
         raise ValueError("the tracker address must be HOST:PORT")
-    return (HERE / "join.sh").read_text().replace("__TRACKER__", tracker)
+    return (HERE / "join.sh").read_text().replace("__TRACKER__", tracker).replace("__TORCH__", torch_pin(torch))
 
 
 def _runs():
@@ -82,7 +94,7 @@ def add_routes(app, st) -> None:
     async def join(request: Request):
         tracker = st.public or request.headers.get("host") or ""
         try:
-            return join_script(tracker)
+            return join_script(tracker, st.torch)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 

@@ -17,6 +17,7 @@ import pytest
 from nocturne.net import handshake
 from nocturne.net.client import Tracker, TrackerError
 from nocturne.net.handshake import pack
+from nocturne.tracker import __main__ as tracker_main
 from nocturne.tracker import pages
 from nocturne.tracker.app import State
 from nocturne.worker_agent.agent import Agent
@@ -251,6 +252,7 @@ def test_join_script_dist_and_page(tt):
     with httpx.Client(trust_env=False) as c:
         js = c.get(tt.url + "/join")
         assert js.status_code == 200 and f'TRACKER="127.0.0.1:{tt.port}"' in js.text and "__TRACKER__" not in js.text
+        assert 'TORCH="2.14.1"' in js.text and 'PACKAGES="torch==$TORCH ' in js.text and "__TORCH__" not in js.text
         assert c.get(tt.url + "/join", headers={"host": "evil.example;rm -rf ~:80"}).status_code == 400
         assert c.get(tt.url + "/join", headers={"host": "$(id):80"}).status_code == 400
         d = c.get(tt.url + "/dist/nocturne.tar.gz")
@@ -283,6 +285,19 @@ def test_join_script_is_bash_32_safe_text():
     assert "declare -A" not in text and "mapfile" not in text and "${NAME,,}" not in text and "sudo" not in text.replace("no sudo", "")
     with pytest.raises(ValueError):
         pages.join_script("no port")
+
+
+def test_the_join_script_pins_the_coordinators_torch_version():
+    assert pages.torch_pin("2.14.1+cu121") == "2.14.1" and pages.torch_pin(" 2.15.0rc1 ") == "2.15.0rc1" and pages.torch_pin(None) == ""
+    for bad in ("latest", "2.14.1; rm -rf ~", "$(id)", "2", ">=2.14"):
+        with pytest.raises(ValueError):
+            pages.torch_pin(bad)
+    assert 'TORCH="2.14.1"' in pages.join_script("t.example:1", "2.14.1+cpu") and 'TORCH=""' in pages.join_script("t.example:1")
+    ns = SimpleNamespace
+    assert tracker_main.coordinator_torch(ns(torch="2.14.1", engine_python=None)) == "2.14.1"
+    assert tracker_main.coordinator_torch(ns(torch=None, engine_python=None)) == ""
+    with pytest.raises(ValueError):
+        tracker_main.coordinator_torch(ns(torch="newest", engine_python=None))
 
 
 def test_the_public_run_row_has_a_fixed_list_of_fields():
@@ -354,6 +369,8 @@ def test_agent_runs_orders_start_status_collect_stop_remove(tt, tr, agent, tmp_p
         tr.run("w1", "start_rank", {"tag": "run2", "name": "s1/0", "port": 50072, "device": "cpu", "listen": ["192.168.77.77"], "net": net_block(50072)}, 30)
     r = tr.run("w1", "map_ports", {"ports": [50071], "job": "run1"}, 10)
     assert r["ports"]["50071"]["public"] is None and "off on this host" in r["ports"]["50071"]["why"]
+    got = tr.run("w1", "list_ports", {}, 10)                    # --no-map: not even the router's table is read
+    assert got["list"] is None and "the router is not asked" in got["why"] and agent.mapper.backend is None and agent.mapper.why is None
 
 
 def test_agent_reconnects_after_the_tracker_restarts(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 # Runs over the internet: tracker, worker agent, the connectivity ladder
 
 Status: design written on 2026-12-09, before the code (session 14, part 0, `experiments/session14_trust/03_INTERNET.md`). The page was corrected the same day to what was built.
-Section 12 says what is built and what is tested. Nothing here has run between two homes yet. Decisions: ADR-009 (accepted 2026-12-09, no VPN) and ADR-010 (proposed).
+Section 12 says what is built and what is tested. Nothing here has run between two homes yet. Decisions: ADR-009 (accepted 2026-12-09, no VPN) and ADR-010 (accepted by Ohad 2026-12-09: the tracker host is the M5, the operator of a net mode run sits on it).
 A run on one LAN does not use anything on this page. It sends the frames and bytes it sent before.
 
 Security is deferred by ADR-009, not forgotten. Every port named here accepts any peer that knows a job token. Nothing is encrypted. Nobody is authenticated. Section 11 lists what that means.
@@ -72,11 +72,16 @@ Settings, all on the command line:
 | `--port` | 50080 | the one port |
 | `--public` | none | `HOST:PORT` under which the outside reaches the tracker. The join script and the page print it. Without it they print the address of the request |
 | `--blob-dir` | `~/.nocturne/tracker_blobs` | where the run files of remote hosts wait for the operator |
+| `--torch` | none | the torch version of the coordinator, for example `2.14.1`. The join script installs exactly it |
+| `--engine-python` | none | instead of `--torch`: the engine Python of this host. The tracker asks it for its torch version once, at start |
 | `--catalog` | none | a JSON list of `{shape_key, mode, shape}`: the shapes of the fixed test. An agent is asked for every one the registry lacks or holds stale |
+
+With neither `--torch` nor `--engine-python` the join script installs nothing and says why. Leaving still works.
 
 When `--bind` is not a loopback address the tracker also listens on `127.0.0.1`, so the operator on the same machine always reaches it.
 
 **Where it runs now.** On the M5 at Ohad's home, with one port forwarded on the home router by hand, or by UPnP. That is the only port of the system that must face the internet. Later it moves to a public host. The address is a setting everywhere.
+The operator of a net mode run sits on the same machine (ADR-010, accepted 2026-12-09): `hybrid_run --tracker` and `nocturne.net.netlinks` run on the M5.
 
 ## 4. The worker agent
 
@@ -94,6 +99,7 @@ When `--bind` is not a loopback address the tracker also listens on `127.0.0.1`,
 | `host_probe` | RAM, power and frequency of the host (the probe of session 13) |
 | `map_ports` | ask the router for the ports of a run, answer with the public address of each or the reason there is none |
 | `unmap_ports` | remove such mappings |
+| `list_ports` | read the router's own table of mappings and answer with it. Changes nothing. With `--no-map` the router is not asked |
 | `start_rank` | start one rank process with the engine Python, answer with its pid and its first log lines |
 | `status` | which processes of a run are alive, the last lines of their logs |
 | `stop_run` | end every process of a run, remove its port mappings |
@@ -159,6 +165,14 @@ The steps are tried in this order. The first that works is used and recorded, wi
 
 This is the idea of ICE (a path that always works first, then a better one), with our own few messages. With `--paths relay` steps 1 to 3 are skipped.
 
+**A link moves once, during setup, never during decode.** The move is inside the call that opens the link (`Endpoint.open` in `nocturne/net/connector.py`). The relayed channel carries only the few messages of the ladder. The call returns one socket, and the engine keeps that socket to the end of the run. There is no code that reopens a link or changes its path later. The order of a run is fixed: every link is opened, then the plan is sent, then weights, then each rank says READY, then the clocks are measured, then the first request starts.
+
+- Each end records two moments per link: when its relayed channel came up, and when the final path was agreed. Both as wall clock and on the engine's raw monotonic clock.
+- `record.json` holds them per link (`network.paths`): `final_wall_ns`, `on_relay_s` (how long the link was on the relay before it moved), `moved` (false for a link that stays on the relay), and `final_before_first_request_s`.
+- `network.final` compares the last link's moment with the start of the first request, warm-up included, on the coordinator's clock. A rank's moment is converted with the clock offset measured right after READY. The error is half that round trip plus the drift since the link came up.
+- Tokens per second count requests only. So every counted token ran after every link was on its final path. The run card says so in its header and in the section "Paths". When the check fails, the card and the log carry a warning that the rates are not valid.
+- The coordinator also refuses to start a request when a rank did not report the path of its links.
+
 **The engine does not care who dialed.** After the ladder a link is one connected socket. Which side opened it is not visible to the code above. A rank finds a link by its link id, not by the order in which connections arrived. Checked for every link type by a test.
 
 **What a path means for the numbers.** The run's record names the path of every pair (section 9). A relayed pair is marked: its rate is the tracker host's rate, not the pair's.
@@ -174,6 +188,10 @@ The agent asks the router, in this order: UPnP IGD (with `miniupnpc`), then NAT-
 - The agent renews at half the lease.
 - It removes the mapping when the run ends or the agent stops.
 - It writes every mapping it holds to `~/.nocturne/agent/mappings.json`. After a crash the next start removes what that file lists.
+- Run ports only. An agent maps a port only inside its run port range (50070 to 50078, or `port_range` in its config). An order that names another port is refused and nothing of it is mapped. The link probe of the `mapped` step uses two ports of that range (50077 and 50078) for the seconds of the probe.
+- A mapping does not outlive its run. The operator sends `unmap_ports` on every way out, also after a failed setup. The agent removes a mapping by itself when every rank of its run on that host has ended, or when no rank of the run started within 30 minutes. An operator process that was killed leaves a state file; the next run that maps removes what it names before it asks for anything.
+- The router's own table is read before a run asks for a mapping and again after the run removed its own (UPnP only; NAT-PMP has no call that lists). Both lists are in `record.json` under `network.mapping[host]` (`router_before`, `router_after`), with `cleanup`: `clean` is true when no port of the run is left in the table and the process holds none. A mapping that is left gives a warning in the log.
+- `python -m nocturne.net.portmap list` prints the table of this host's router now. `python -m nocturne.net.portmap md RECORD.json` prints the before and after of a run as Markdown, without the router's outside address. Both read only.
 - The public address the router reports is compared with the address the tracker saw. When they differ, or the router's address is in a private or shared range (RFC 6598), the mapping cannot be reached from outside (CGNAT or a second NAT). The agent says so and does not offer the mapped step.
 
 ## 9. The planner and the record
@@ -182,7 +200,7 @@ The agent asks the router, in this order: UPnP IGD (with `miniupnpc`), then NAT-
 - `--out FILE` writes the file `plan --auto --links FILE` reads. It holds, for every direction, the link of the first path in ladder order that worked. That is the path a run takes.
 - `--peers-out` and `--profiles-out` write the other two files the planner needs for hosts that only the tracker knows: the peer list merged with what the agents announced, and the compute profiles of the registry. `hybrid_run --auto --tracker` merges the peer list by itself and refuses to plan agent hosts without `--profiles` and `--links`.
 - When the link profile names paths, the plan table gets a block "Paths of the chosen layout": a line per pair that holds a link, with the path and the rate each way. Then a line per host with the weight bytes to ship and the time at the probed rate. A relayed pair gets a warning. With a LAN link profile the plan table is the table of before.
-- `record.json` gains `network`: the steps that were on, the candidates of every host, what each router answered, and `paths`. `paths` has one entry per link: the two hosts, the path used, who dialed, the time of every ladder step, the bytes, and for a relayed link the relay's own counter.
+- `record.json` gains `network`: the steps that were on, the candidates of every host, what each router answered, and `paths`. `paths` has one entry per link: the two hosts, the path used, who dialed, the time of every ladder step, the moment the link took its final path, the bytes, and for a relayed link the relay's own counter. `final` says whether every link was final before the first request (section 7).
 - The run log prints one line per link. The run card has a section "Paths" and the relay warnings at its top.
 
 ## 10. Weights, joining, pages
@@ -197,7 +215,7 @@ A shipment that is cut loses at most the slice in flight. The next run sends onl
 curl -fsSL http://TRACKER:PORT/join | bash
 ```
 
-It installs everything under `~/.nocturne`: `uv` when the machine has none (one file, no shell profile is changed), a Python 3.12 when the machine has none, a venv with torch, the engine and the agent as served by the tracker, so the guest runs the tracker's commit and passes the engine hash check. It starts the agent and prints what it did. No sudo. No Remote Login. No ssh key.
+It installs everything under `~/.nocturne`: `uv` when the machine has none (one file, no shell profile is changed), a Python 3.12 when the machine has none, a venv with the coordinator's torch version (pinned, `torch==X`; never the latest), the engine and the agent as served by the tracker, so the guest runs the tracker's commit and passes the engine hash check. After the install it reads the version back and stops when it is another one. It starts the agent and prints what it did. No sudo. No Remote Login. No ssh key.
 Options go after `bash -s --`: `--name NAME` (the name in the host list), `--no-map` (never ask the router for a port).
 `--leave` stops the agent (which ends its ranks and removes its port mappings), then removes the venv, the code, `uv`, the agent folder, and the slice cache and run files when the join created them. What was in `~/.nocturne` before the join stays. It prints what it removed.
 
@@ -215,7 +233,7 @@ The token is sent in the clear, so anyone on the path can read it. All of this i
 
 ## 12. What is built and what is tested
 
-State on 2026-12-09, after section 2 of the part. Details and numbers: `experiments/session14_trust/VERIFY_INTERNET.md`.
+State on 2026-12-09, after section 2 of the part and Ohad's answers before section 3. Details and numbers: `experiments/session14_trust/VERIFY_INTERNET.md`.
 
 | piece | code | state |
 |---|---|---|
@@ -223,10 +241,11 @@ State on 2026-12-09, after section 2 of the part. Details and numbers: `experime
 | Worker agent and its orders | `nocturne/worker_agent/`, `nocturne/net/orders.py` | built, tested on loopback (macOS). Not run on Linux or WSL2 |
 | Handshake and ladder: `lan`, `mapped`, `reverse`, `relay` | `nocturne/net/handshake.py`, `ladder.py`, `connector.py`, net mode in `hybrid.py` | built. Every step tested with fake hosts on loopback. `lan` and `relay` used by real runs on the M5 |
 | `punch` (TCP hole punching) | | not built. The step reports "not built" |
-| Port mapping: UPnP, NAT-PMP, by hand | `nocturne/net/portmap.py` | built, tested against a fake router only. No real router was asked. PCP is not built (a PCP router answers NAT-PMP) |
+| Port mapping: UPnP, NAT-PMP, by hand; the router's table before and after a run | `nocturne/net/portmap.py` | built, tested against a fake router only. No real router was asked. PCP is not built (a PCP router answers NAT-PMP). Ohad allowed real mappings for section 3 (2026-12-09): his and Lior's home routers, run ports only, with the table recorded before and after every run |
+| The moment a link takes its final path, and the check against the first request | `connector.py`, `pathrec.py`, `card.py` | built, tested on loopback |
 | Link profile per path type, paths in the plan, the record and the run card | `nocturne/net/netlinks.py`, `pathrec.py`, `nocturne/placement/paths.py` | built, tested, run on loopback |
 | `--ship-only`, progress lines, the bar | `shipping.py`, `nocturne/net/shipview.py`, dashboard | built, tested. A cut shipment sends only the missing slices again |
-| Join and leave | `nocturne/tracker/join.sh` | run on the M5 in a scratch home folder, not as another macOS user (that needs sudo). The branch that downloads `uv` was not run |
+| Join and leave | `nocturne/tracker/join.sh` | run on the M5 in a scratch home folder, not as another macOS user (that needs sudo). The branch that downloads `uv` was not run: the rehearsal of section 3.4 hides `uv` from `PATH` so that it runs. The torch pin is tested with a fake `uv`; no real install was repeated with it |
 | Read only page | `nocturne/tracker/page.html`, `pages.py` | built, opened on the M5 |
 
 Limits that a reader must know:
