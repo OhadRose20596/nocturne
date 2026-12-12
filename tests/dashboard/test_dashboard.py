@@ -593,12 +593,13 @@ from nocturne.dashboard import regview  # noqa: E402
 from nocturne.registry.store import Registry  # noqa: E402
 
 T0 = 1_800_000_000.0
-FRESH = {"state": "fresh", "owed": 0, "owed_summary": False}
+FRESH = {"state": "fresh", "owed": 0, "owed_summary": False, "inventory_age_s": 60.0}
 
 
 def test_what_the_background_does_next():
     nj = regview.next_job
-    states = {"m5": FRESH, "air": {"state": "stale", "owed": 2, "owed_summary": False}, "gtx": {"state": "missing", "owed": 0, "owed_summary": True}}
+    gone = {"host": "x", "state": "missing", "profiles": [], "links": [], "owed": 0}                  # the row of a host with no record at all
+    states = {"m5": FRESH, "air": dict(gone), "gtx": dict(gone)}
     assert nj(["m5", "air", "gtx"], states, {}, T0, T0, False, False) == ("enroll", "air")              # one host at a time, by name
     assert nj(["m5", "gtx"], states, {}, T0, T0, False, False) == ("enroll", "gtx")                     # air does not answer now
     assert nj(["m5", "air", "gtx"], states, {}, T0, T0, True, False) is None                            # never while a run is active
@@ -606,7 +607,10 @@ def test_what_the_background_does_next():
     tried = {"air": T0 - 3600, "gtx": T0 - 7 * 3600}
     assert nj(["m5", "air", "gtx"], states, tried, T0, T0, False, False) == ("enroll", "gtx")           # air was tried an hour ago: not again yet
     assert nj(["m5", "pc"], {"m5": FRESH}, {}, T0, T0, False, False) == ("enroll", "pc")                # a host the registry has never seen
-    assert nj(["m5", "air"], {"m5": FRESH, "air": dict(FRESH, owed=3)}, {}, T0, T0, False, False) == ("enroll", "air")   # the rest of the catalog
+    # a join is cold (Ohad, 2026-12-12): records that are stale, owed or absent are benchmarks, and the background starts none
+    for owing in ({"state": "stale", "owed": 2, "owed_summary": False}, dict(FRESH, owed=3), dict(FRESH, owed_summary=True), {"state": "cold", "owed": 12, "owed_summary": True}):
+        assert nj(["m5", "air"], {"m5": FRESH, "air": dict(owing, inventory_age_s=60.0)}, {}, T0, T0, False, False) is None
+    assert nj(["m5", "air"], {"m5": FRESH, "air": {"state": "stale", "inventory_age_s": None}}, {}, T0, T0, False, False) == ("enroll", "air")   # imported records, no inventory
     both = {"m5": FRESH, "air": FRESH}
     assert nj(["m5", "air"], both, {}, T0 - 1700, T0, False, False) is None
     assert nj(["m5", "air"], both, {}, T0 - 1801, T0, False, False) == ("links", None)                  # every 30 minutes
@@ -660,8 +664,9 @@ def test_an_enroll_from_the_page_is_one_child_process_at_a_time(tmp_path):
     e, started = enroller(tmp_path)
     st = e.start("air")
     argv = started[0].argv
-    assert argv[:4] == ["/engine/python", "-u", "-m", "nocturne.registry"] and argv[-3:] == ["air", "--budget-s", "0.0"]
-    assert argv[argv.index("--registry") + 1] == str(tmp_path / "r.sqlite") and "enroll" in argv
+    assert argv[:4] == ["/engine/python", "-u", "-m", "nocturne.registry"] and argv[-4:-1] == ["enroll", "--peers", e.peers_path] and argv[-1] == "air"
+    assert argv[argv.index("--registry") + 1] == str(tmp_path / "r.sqlite") and "bench" not in argv and "--budget-s" not in argv       # the join: no benchmark
+    assert st["what"]["bench"] is False
     assert st["running"] and st["what"]["host"] == "air" and st["log"] == ["[enroll] air: device summary in 20.0 s"]
     with pytest.raises(jobs.JobError, match="an enroll is running"):
         e.start("m5")
@@ -672,6 +677,9 @@ def test_an_enroll_from_the_page_is_one_child_process_at_a_time(tmp_path):
     assert not done["running"] and done["last"]["rc"] == 0 and done["last"]["host"] == "air"
     e.start(links=True)
     assert started[1].argv[-1] == "--refresh-links" and e.stop()["last"]["rc"] == -15
+    st = e.start("air", bench=True, budget_s=300.0)                         # the benchmark is its own job, on the operator's word
+    assert started[2].argv[-6:] == ["bench", "--peers", e.peers_path, "air", "--budget-s", "300.0"]
+    assert "enroll" not in started[2].argv and st["what"]["bench"] is True and st["what"]["text"] == "the benchmark of host air"
 
 
 def test_no_enroll_starts_while_a_run_is_in_flight(tmp_path):
@@ -686,11 +694,12 @@ def test_the_background_enrolls_only_where_a_registry_exists_and_only_what_is_ow
     probes = [{"peer": "m5", "ok": True}, {"peer": "air", "ok": True}]
     assert e.tick(probes) is None and started == []                        # no registry on this machine: nothing starts by itself
     Registry(e.registry).put_host({"host": "m5", "device": "mps"})
-    assert e.tick(probes) == ("enroll", "air") and started[0].argv[-3] == "air" and e.what["why"].startswith("background")
+    assert e.tick(probes) == ("enroll", "air") and started[0].argv[-1] == "air" and "bench" not in started[0].argv and e.what["why"].startswith("background")
     started[0].rc = 0
-    assert e.tick(probes) == ("enroll", "m5")                              # then the next host; air is not tried again for 6 hours
-    started[1].rc = 0
-    assert e.tick(probes) is None
+    assert e.tick(probes) is None and len(started) == 1                    # m5 has its inventory and no benchmark record: nothing starts for it
+    Registry(e.registry).put_host({"host": "air", "device": "mps"})
+    e.tried.clear()
+    assert e.tick(probes) is None and len(started) == 1                    # both joined, both without a benchmark: the background is done
     off, none = enroller(tmp_path, background=False)
     assert off.tick(probes) is None and none == []
 
@@ -707,7 +716,8 @@ def test_the_registry_routes_of_the_page(tmp_path):
         assert code == 200 and d["exists"] is False and d["hosts"] == {} and d["enroll"]["running"] is False and d["enroll"]["background"] is False
         Registry(str(reg)).put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24})
         d = json.loads(call(url + "api/registry")[1])
-        assert d["exists"] and d["hosts"]["m5"]["badge"] == {"cls": "bad", "text": "No records", "why": "the host has not enrolled"} or d["hosts"]["m5"]["badge"]["cls"] in ("warn", "good")
+        assert d["exists"] and d["hosts"]["m5"]["state"] == "cold" and d["hosts"]["m5"]["badge"]["text"] == "Joined" and d["hosts"]["m5"]["badge"]["cls"] == "good"
+        assert d["hosts"]["m5"]["ram_gb"] == 24 and d["hosts"]["m5"]["memory"] is None
         assert call(url + "api/registry/enroll", data={"peer": "nobody"}, headers=ok)[0] == 400
         assert call(url + "api/registry/enroll", data={"peer": "m5"})[0] == 403                    # the same guard as every POST
     finally:

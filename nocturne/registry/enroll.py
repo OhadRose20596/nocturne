@@ -1,5 +1,7 @@
-"""Enroll a host: its inventory, the fixed test, its links, into the registry (docs/PLANNER.md section 13.2).
-A LAN host is reached over a shell (ssh, or this machine), an agent host through the fixed_test order of its agent.
+"""A host in the registry (docs/PLANNER.md section 13.2). The join is cold: the inventory, the memory that is free now
+and the links, no benchmark (join_shell, join_agent, enroll_links). The fixed test is the benchmarks, run only when the
+operator asks: the device summary and the profiles of the catalog (enroll_shell, enroll_agent).
+A LAN host is reached over a shell (ssh, or this machine), an agent host through the orders of its agent.
 Both run the same code on the host and write the same rows. Run it with the engine Python on the coordinator host.
 The link probe opens port 50078 on the far host of a pair for one connection, without authentication: security is
 deferred by ADR-009. The listener binds the host's own address of peers.yaml, never 0.0.0.0."""
@@ -16,7 +18,8 @@ from .store import Registry
 LINK_PORT = 50078           # inside the run port range of every host (50070 to 50078): a firewall that allows the run allows the probe
 ANSWER_S = 3.0
 BATCH = 16                  # the order fixed_test takes 16 items at most (nocturne/net/orders.py)
-BUDGET_S = 300.0            # the fixed test at join stops starting new benchmarks after this; the rest stays owed and runs later
+BUDGET_S = 300.0            # the fixed test stops starting new benchmarks after this; the rest stays owed and runs later
+PROBE_S = 30.0              # the light probe of the join: the memory that is free now, the power state
 AGENT_PATHS = "lan,relay"   # mapped and reverse ask a router for a port mapping: never by default (docs/INTERNET.md section 6)
 ROOT = Path(__file__).resolve().parents[2]
 CACHE_ROOT = "~/.nocturne/profile"
@@ -81,9 +84,57 @@ def configured_device(peer: dict | None) -> str | None:
     return DEVICE.get(str((peer or {}).get("backend") or "").lower())
 
 
+def light_probe(peer: dict, timeout: float = PROBE_S) -> dict:
+    """The light host probe of a LAN host (hostprobe.light): the RAM that is free now, the CPU, the power state."""
+    from ..engines.torch_tp import hostprobe
+    from ..engines.torch_tp.operate import shell_argv
+
+    def sh(p, cmd, t):
+        return subprocess.run(shell_argv(p, cmd), capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL)
+    return hostprobe.run_remote(peer, peer.get("python") or "python3", ["--light"], run=sh, timeout=timeout)
+
+
+def join_shell(reg: Registry, name: str, peer: dict, log=print, run=on_host, probe=light_probe, clock=time.time, new_machine: bool = False) -> dict:
+    """The join of a LAN host: its inventory and the memory that is free now. No benchmark runs. The links follow
+    (enroll_links). A probe that fails is said and the join goes on: the inventory is the record a plan needs."""
+    t0 = clock()
+    peer = dict(peer, name=name)
+    inv = dict(run(peer, "nocturne.net.hostside", ["inventory"], "HOSTSIDE_JSON ", 180.0), host=name)
+    reg.put_host(inv, source="enroll", new_machine=new_machine)      # AliasConflict: the name is another machine's; nothing is written
+    out = {"host": name, "how": "shell", "inventory_s": clock() - t0, "memory": None, "probe_error": None}
+    try:
+        got = probe(peer)
+        reg.put_probe(name, got, source="enroll")
+        out["memory"] = got.get("ram")
+    except Exception as e:      # noqa: BLE001 - the memory is a note of the join, not a condition
+        out["probe_error"] = f"{type(e).__name__}: {str(e)[-200:]}"
+        log(f"[enroll] {name}: the light probe failed: {out['probe_error']}")
+    out["s"] = clock() - t0
+    return out
+
+
+def join_agent(tr, reg: Registry, name: str, log=print, timeout_s: float = PROBE_S, clock=time.time) -> dict:
+    """The join of an agent host. Its inventory came with its announce. This asks its agent for the light probe and
+    writes it. No benchmark runs. `reg` must be the tracker's file."""
+    t0 = clock()
+    out = {"host": name, "how": "agent", "inventory_s": 0.0, "memory": None, "probe_error": None}
+    if name not in reg.hosts():
+        raise RuntimeError(f"{name} has not announced to the tracker: start its agent first")
+    try:
+        got = tr.run(name, "host_probe", {"light": True}, timeout_s=timeout_s, ttl_s=timeout_s)
+        reg.put_probe(name, got, source="agent")
+        out["memory"] = got.get("ram")
+    except Exception as e:      # noqa: BLE001
+        out["probe_error"] = f"{type(e).__name__}: {str(e)[-200:]}"
+        log(f"[enroll] {name}: the light probe failed: {out['probe_error']}")
+    out["s"] = clock() - t0
+    return out
+
+
 def enroll_shell(reg: Registry, name: str, peer: dict, log=print, only=None, contend: bool = True, run=on_host,
                  budget_s: float | None = None, clock=time.time, new_machine: bool = False) -> dict:
-    """The fixed test of a LAN host: the inventory, the device summary, then every owed profile, the cheapest first.
+    """The fixed test of a LAN host, on the operator's word and never at join: the inventory, the device summary, then
+    every owed profile, the cheapest first.
     The benchmarks run on the device of the host's peers.yaml entry, with its thread count: what a run uses.
     With budget_s no benchmark starts after that many seconds; what is left stays owed (`left`) and an estimate serves
     it until a later enroll measures it. Returns the time of each part."""

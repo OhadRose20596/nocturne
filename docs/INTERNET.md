@@ -23,7 +23,7 @@ So this part adds an address list per host with a way to try it (the ladder), an
 | role | where | what it does | what it never does |
 |---|---|---|---|
 | **Tracker** | one host with one TCP port open to the internet | Keeps the registry (hosts, profiles, links). Takes announcements. Hands orders to agents. Tells peers how to reach each other. Relays the links that cannot be direct. Serves the join script and the read only pages | It never plans. It never sees a prompt or a token, except as relayed bytes it does not read (ADR-001) |
-| **Worker agent** | every volunteer machine | Opens one outbound HTTP connection to the tracker and keeps asking for orders. Runs the fixed test and posts it. Starts and stops rank processes. Asks its router for a port | It opens no inbound port by itself and needs no ssh. It runs no command that is not in its fixed list |
+| **Worker agent** | every volunteer machine | Opens one outbound HTTP connection to the tracker and keeps asking for orders. Runs the light host probe at join, and the fixed test when the operator orders it, and posts the result. Starts and stops rank processes. Asks its router for a port | It opens no inbound port by itself and needs no ssh. It runs no command that is not in its fixed list |
 | **Coordinator** | the requester's machine, as before | Plans, ships weights, runs the generation loop | |
 | **Operator** | the machine that starts a run, as before | Reaches a LAN host over ssh as before, and a remote host through its agent | |
 
@@ -81,7 +81,8 @@ Settings, all on the command line:
 | `--blob-dir` | `~/.nocturne/tracker_blobs` | where the run files of remote hosts wait for the operator |
 | `--torch` | none | the torch version of the coordinator, for example `2.14.1`. The join script installs exactly it |
 | `--engine-python` | none | instead of `--torch`: the engine Python of this host. The tracker asks it for its torch version once, at start |
-| `--catalog` | none | a JSON list of `{shape_key, mode, shape}`: the shapes of the fixed test. An agent is asked for every one the registry lacks or holds stale |
+| `--catalog` | none | a JSON list of `{shape_key, mode, shape}`: shapes of the fixed test, beside those of the registry |
+| `--bench-at-join` | off | ask an agent for the fixed test when it announces: every item the registry lacks or holds stale. Off: a join is cold and runs no benchmark (Ohad, 2026-12-12) |
 
 With neither `--torch` nor `--engine-python` the join script installs nothing and says why. Leaving still works.
 
@@ -95,7 +96,7 @@ The operator of a net mode run sits on the same machine (ADR-010, accepted 2026-
 `python -m nocturne.worker_agent --tracker HOST:PORT`. Outbound only. It runs on macOS, Linux and WSL2.
 
 1. It announces itself and learns the address the tracker saw.
-2. On the first connection, and when the tracker says its records are stale, it runs the fixed test with the engine Python and posts the results. This is "test at connect, report to the planner". The test is the one of `docs/PLANNER.md` section 13: the host inventory (with the hardware id, the power state and the hashes of its code), the device summary, and the compute profile of every shape and mode the tracker lists, the cheapest first. The tracker lists what the registry lacks or holds stale by the rules of section 13.3: the shapes of the registry's catalog and the items of `--catalog`. The links of the host are probed from the tracker host (`python -m nocturne.registry enroll HOST --tracker T`, on the steps `lan` and `relay` unless `--paths` says more).
+2. Its announce carries the host inventory (with the hardware id, the power state and the hashes of its code). That is its join, and the join is cold: the tracker asks for no benchmark (Ohad, 2026-12-12; `docs/PLANNER.md` section 13). The operator completes the join from the tracker host with `python -m nocturne.registry enroll HOST --tracker T`: the light probe of the host (the memory that is free now) and its links, on the steps `lan` and `relay` unless `--paths` says more. The fixed test (the device summary, and the compute profile of every shape and mode the registry lacks or holds stale, the cheapest first) runs when the operator orders it: `python -m nocturne.registry bench HOST --tracker T`. A tracker started with `--bench-at-join` lists those items in its answer to the announce, and the agent then runs them by itself, as before that date.
 3. It polls for orders. An order is one of a fixed list, with checked arguments:
 
 | order | what the agent does |

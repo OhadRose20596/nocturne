@@ -275,25 +275,30 @@ async function pageWorkers(main) {
   function enrollStatus() {
     const e = reg.enroll || {};
     if (e.running) return h("div", { class: "callout" },
-      h("div", { class: "row" }, h("span", { class: "pill live" }, "Enrolling"), h("span", null, `${e.what.text}, started ${ago(e.since)} (${e.what.why}). No run or plan starts until it ends.`),
+      h("div", { class: "row" }, h("span", { class: "pill live" }, e.what.bench ? "Benchmarking" : e.what.links ? "Probing links" : "Joining"), h("span", null, `${e.what.text}, started ${ago(e.since)} (${e.what.why}). No run or plan starts until it ends.`),
         h("button", { onclick: () => enroll({ stop: true }) }, "Stop")),
       e.log.length ? h("pre", { class: "small" }, e.log.join("\n")) : null);
-    if (e.last) return h("div", { class: "muted small" }, `Last enroll: ${e.last.text}, ${dur(e.last.s)}, ${e.last.rc === 0 ? "done" : "ended with code " + e.last.rc}, ${ago(e.last.ended)}.`);
+    if (e.last) return h("div", { class: "muted small" }, `Last job: ${e.last.text}, ${dur(e.last.s)}, ${e.last.rc === 0 ? "done" : "ended with code " + e.last.rc}, ${ago(e.last.ended)}.`);
     return null;
   }
   function records(p, up) {
     const r = reg.hosts[p.name];
-    if (!reg.exists) return h("div", { class: "small muted", style: { marginTop: "10px" } }, "No registry on this machine yet. The first enroll creates it.");
+    if (!reg.exists) return h("div", { class: "small muted", style: { marginTop: "10px" } }, "No registry on this machine yet. The first join creates it.");
     if (!r) return null;
     const b = r.badge, links = r.links || [];
-    const btn = h("button", { disabled: !up || (reg.enroll || {}).running, title: up ? "Run the fixed test on this machine now: inventory, device summary, every profile it owes, its links" : "The machine does not answer",
-      onclick: () => enroll({ peer: p.name }) }, "Enroll now");
+    const off = !up || (reg.enroll || {}).running;
+    const btn = h("button", { disabled: off, title: up ? "Join this machine again: its inventory, the memory that is free, its links. A few seconds, no benchmark" : "The machine does not answer",
+      onclick: () => enroll({ peer: p.name }) }, "Join now");
+    const benchBtn = h("button", { disabled: off, title: up ? "Run the fixed test on this machine: the device summary and every profile of the catalog it lacks. Minutes on a GPU, far longer on a slow CPU" : "The machine does not answer",
+      onclick: () => enroll({ peer: p.name, bench: true }) }, "Benchmark");
+    const mem = r.memory && r.memory.available_bytes != null && r.memory.total_bytes ? `Memory at join: ${(r.memory.available_bytes / 1e9).toFixed(1)} of ${(r.memory.total_bytes / 1e9).toFixed(1)} GB free, ${ageOf(r.memory.age_s)}.` : "Memory at join: not read.";
     return h("div", { style: { marginTop: "10px" } },
-      h("div", { class: "row" }, h("span", { class: "pill " + b.cls }, b.text), h("span", { class: "small muted" }, b.why), btn),
+      h("div", { class: "row" }, h("span", { class: "pill " + b.cls }, b.text), h("span", { class: "small muted" }, b.why), btn, benchBtn),
+      h("div", { class: "small muted" }, mem),
       h("details", null, h("summary", { class: "small" }, `Registry: ${r.profiles.length} profile${r.profiles.length === 1 ? "" : "s"}, ${r.owed || 0} owed, ${links.length} link${links.length === 1 ? "" : "s"}`),
         r.profiles.length ? dataTable([{ label: "Profile", get: x => x.key.replace("|default", "") }, { label: "State", get: x => x.state + (x.stale.length ? ": " + x.stale.join("; ") : "") },
           { label: "Age", get: x => ageOf(x.age_s) }, { label: "From", get: x => x.source }], r.profiles) : null,
-        h("div", { class: "small muted" }, "Device summary: " + (r.device_summary ? `${r.device_summary.state}, ${ageOf(r.device_summary.age_s)}` + ((r.device_summary.stale || []).length ? ` (${r.device_summary.stale.join("; ")})` : "") : "missing")),
+        h("div", { class: "small muted" }, "Device summary: " + (r.state === "cold" ? "none, the host was not benchmarked" : r.device_summary ? `${r.device_summary.state}, ${ageOf(r.device_summary.age_s)}` + ((r.device_summary.stale || []).length ? ` (${r.device_summary.stale.join("; ")})` : "") : "missing")),
         links.length ? dataTable([{ label: "Link", get: x => "to " + x.key.replace("|", " on ") }, { label: "State", get: x => x.state }, { label: "Age", get: x => ageOf(x.age_s) },
           { label: "Round trip", get: x => x.rtt_ms == null ? NA : ms(x.rtt_ms) }, { label: "MB/s", get: x => x.mb_per_s == null ? NA : x.mb_per_s.toFixed(1) }], links) : h("div", { class: "small muted" }, "No link measured."),
         (r.skipped || []).map(x => h("div", { class: "small muted" }, `Skipped ${x.shape_key} (${x.mode}): ${x.why}`))));
@@ -410,7 +415,7 @@ async function pageConnect(main) {
           else {
             const tick = async () => {
               let st; try { st = (await api.get("/api/registry")).enroll; } catch (x) { return; }
-              put(prog, h("div", null, st.running ? `Enrolling ${st.what.text}: inventory, device summary, compute profiles, links. About 5 minutes.` : `Enroll ${st.last && st.last.rc === 0 ? "done" : "ended"}${st.last ? " in " + dur(st.last.s) : ""}. The rest of the catalog is measured in the background.`),
+              put(prog, h("div", null, st.running ? `Joining ${st.what.text}: inventory, free memory, links. A few seconds, no benchmark.` : `Join ${st.last && st.last.rc === 0 ? "done" : "ended"}${st.last ? " in " + dur(st.last.s) : ""}. No benchmark ran; the Workers page has a Benchmark button.`),
                 st.log.length ? h("pre", { class: "small" }, st.log.join("\n")) : null);
               if (!st.running) clearInterval(iv);
             };

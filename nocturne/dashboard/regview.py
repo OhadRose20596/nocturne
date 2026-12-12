@@ -1,8 +1,9 @@
-"""The registry for the page (docs/PLANNER.md section 13, docs/DASHBOARD.md): the state of every worker's records, an
-enroll started from the page, and two background jobs. A host that is online with stale or missing records is enrolled,
-one host at a time. Every 30 minutes the links of the online pairs are probed again. Neither starts while a run is
-active or another enroll runs. The enroll itself is `python -m nocturne.registry enroll` in the engine Python: its link
-probe opens port 50078 on a host's own address for one connection, without authentication (ADR-009)."""
+"""The registry for the page (docs/PLANNER.md section 13, docs/DASHBOARD.md): the state of every worker's records, a
+join or a benchmark started from the page, and two background jobs. A host that is online and has no inventory is
+joined, one host at a time: its inventory, the memory that is free, its links, no benchmark. Every 30 minutes the links
+of the online pairs are probed again. Neither starts while a run is active or another job runs. A benchmark (the fixed
+test) starts only on its button. The jobs are `python -m nocturne.registry enroll` and `bench` in the engine Python: the
+link probe opens port 50078 on a host's own address for one connection, without authentication (ADR-009)."""
 import os
 import subprocess
 import threading
@@ -20,7 +21,6 @@ ROOT = Path(__file__).resolve().parents[2]
 LOG = HOME / "enroll.log"
 RETRY_S = 6 * 3600.0            # a host whose enroll was tried is not tried again before this
 LINKS_EVERY_S = 30 * 60.0
-ENROLL_BUDGET_S = 300.0         # the fixed test right after a join; the background finishes the catalog
 
 
 def state(peers_path: str = PEERS_PATH, path: str | None = None, now: float | None = None) -> dict:
@@ -45,7 +45,7 @@ def plan_badge(summary: dict) -> dict | None:
     ages = [s["age_s"] for s in hosts.values() if s["source"] == "registry" and s.get("age_s") is not None]
     if est:
         return {"cls": "bad" if low else "warn", "text": "estimated, low confidence" if low else "estimated",
-                "why": f"no profile of this model shape on {', '.join(est)}; it is measured in the background"}
+                "why": f"no profile of this model shape on {', '.join(est)}; the benchmark of a host measures it (Workers page)"}
     if all(s["source"] == "registry" for s in hosts.values()):
         return {"cls": "warn" if stale else "good", "text": "from registry, " + (freshness.age_text(max(ages)) if ages else "age unknown"),
                 "why": ("stale: " + ", ".join(sorted(set(stale)))) if stale else "the oldest profile the plan read"}
@@ -54,14 +54,15 @@ def plan_badge(summary: dict) -> dict | None:
 
 
 def next_job(online: list, states: dict, tried: dict, links_at: float, now: float, run_active: bool, busy: bool) -> tuple | None:
-    """What the background does next: ("enroll", host), ("links", None) or None. Pure.
-    online: the hosts that answer now. states: {host: row of state_rows}. tried: {host: when its enroll was last started}."""
+    """What the background does next: ("enroll", host), ("links", None) or None. Pure. An enroll is the cold join of a
+    host the registry holds no inventory of. Stale or owed benchmark records start nothing: a benchmark is the operator's.
+    online: the hosts that answer now. states: {host: row of state_rows}. tried: {host: when its join was last started}."""
     if run_active or busy:
         return None
     for h in sorted(online):
         r = states.get(h)
-        owes = r is None or r["state"] in ("stale", "missing") or r.get("owed") or r.get("owed_summary")
-        if owes and now - tried.get(h, 0.0) > RETRY_S:
+        new = r is None or r["state"] == "missing" or r.get("inventory_age_s") is None
+        if new and now - tried.get(h, 0.0) > RETRY_S:
             return "enroll", h
     if len(online) >= 2 and now - links_at > LINKS_EVERY_S:
         return "links", None
@@ -69,7 +70,7 @@ def next_job(online: list, states: dict, tried: dict, links_at: float, now: floa
 
 
 class Enroller:
-    """One enroll at a time, as a child process of the dashboard, with its log."""
+    """One join or benchmark at a time, as a child process of the dashboard, with its log."""
 
     def __init__(self, peers_path: str = PEERS_PATH, registry: str | None = None, background: bool = True, popen=subprocess.Popen,
                  active_runs=jobs.active_runs, log_path: Path | None = None):
@@ -87,8 +88,9 @@ class Enroller:
             self.last = dict(self.what, rc=self.proc.returncode, s=time.time() - self.since, ended=time.time())
             self.proc = None
 
-    def start(self, host: str | None = None, links: bool = False, why: str = "asked on the page", budget_s: float = 0.0) -> dict:
-        """Enroll one host (the whole catalog unless budget_s), or refresh the links. JobError when it must not start now."""
+    def start(self, host: str | None = None, links: bool = False, why: str = "asked on the page", bench: bool = False, budget_s: float = 0.0) -> dict:
+        """Join one host (no benchmark), or with bench run its fixed test (the whole catalog unless budget_s), or refresh
+        the links. JobError when it must not start now."""
         with self.lock:
             self._reap()
             if self.running():
@@ -100,11 +102,13 @@ class Enroller:
             if not links and host not in peers["peers"]:
                 raise jobs.JobError("no such peer")
             argv = [jobs.operator_python(peers), "-u", "-m", "nocturne.registry"] + (["--registry", self.registry] if self.registry else []) \
-                + ["enroll", "--peers", self.peers_path] + (["--refresh-links"] if links else [host, "--budget-s", str(budget_s)])
+                + (["bench", "--peers", self.peers_path, host, "--budget-s", str(budget_s)] if bench and not links else
+                   ["enroll", "--peers", self.peers_path] + (["--refresh-links"] if links else [host]))
             self.log.parent.mkdir(parents=True, exist_ok=True)
             with self.log.open("w") as f:
                 self.proc = self.popen(argv, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            self.what = {"host": host, "links": links, "why": why, "text": "the links of the online pairs" if links else f"host {host}"}
+            self.what = {"host": host, "links": links, "bench": bool(bench and not links), "why": why,
+                         "text": "the links of the online pairs" if links else f"the benchmark of host {host}" if bench else f"host {host}"}
             self.since = time.time()
             if links:
                 self.links_at = self.since
@@ -135,7 +139,7 @@ class Enroller:
             online = [p["peer"] for p in probes if p.get("ok")]
             job = next_job(online, st["hosts"], self.tried, self.links_at, now or time.time(), bool(self.active_runs()), self.running())
             if job:
-                self.start(job[1], links=job[0] == "links", why="background: " + ("stale or missing records" if job[0] == "enroll" else "every 30 minutes"))
+                self.start(job[1], links=job[0] == "links", why="background: " + ("a host with no inventory" if job[0] == "enroll" else "every 30 minutes"))
             return job
         except Exception as e:      # noqa: BLE001 - the background never breaks the probe loop
             print(f"[dashboard] background enroll: {type(e).__name__}: {e}", flush=True)

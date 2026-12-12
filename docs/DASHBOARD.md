@@ -71,12 +71,14 @@ The registry of `docs/PLANNER.md` section 13 holds the compute profiles and the 
 |---|---|
 | Records fresh | every profile and the device summary pass the stale rules. The text beside it gives the age of the newest profile and how many benchmarks of the catalog are not measured yet |
 | Records stale | a profile or the device summary breaks a rule. The text names the rule: the compute code changed, torch changed, the device changed, older than 30 days |
-| No records | the machine has not enrolled |
+| Joined | the machine joined and was never benchmarked: the registry holds its inventory and its links. The planner measures a shape on it at the first request |
+| No records | the machine has not joined |
 
 Under the badge, "Registry" opens the list: every profile with its state, age and source, the device summary, and every link with its state, age, round trip and rate. A link is stale after 6 hours.
-"Enroll now" runs the fixed test on that machine: `python -m nocturne.registry enroll NAME --budget-s 0` in the engine Python, as a child process of the dashboard. The box at the top of the page shows its log and a Stop button. One enroll runs at a time. No run and no plan starts while it runs, and it does not start while a run is in flight: it would time the machines the run is measuring.
+Under the badge the page shows the memory that was free when the machine joined.
+"Join now" joins that machine again: `python -m nocturne.registry enroll NAME` in the engine Python, as a child process of the dashboard. It reads the inventory, the free memory and the links, takes seconds and runs no benchmark (Ohad, 2026-12-12). "Benchmark" runs the fixed test on that machine: `python -m nocturne.registry bench NAME --budget-s 0`, the device summary and every profile of the catalog it lacks. It takes minutes on a GPU and far longer on a slow CPU. The box at the top of the page shows the log of the job and a Stop button. One job runs at a time. No run and no plan starts while it runs, and it does not start while a run is in flight: a benchmark would time the machines the run is measuring.
 
-**In the background.** After every round of reachability probes the page looks at the registry. A machine that answers and has stale or missing records, or benchmarks of the catalog still owed, is enrolled, one machine at a time, and not again within 6 hours. Every 30 minutes the links of the online pairs are probed again (`enroll --refresh-links`). Neither starts while a run is in flight. Neither happens on a machine that has no registry file yet: the first enroll is always asked for by a person. `--no-enroll` turns both off. `--probe-interval 0` turns them off too.
+**In the background.** After every round of reachability probes the page looks at the registry. A machine that answers and has no inventory in the registry is joined, one machine at a time, and not again within 6 hours. The background starts no benchmark: stale records and benchmarks that were never run wait for the Benchmark button. Every 30 minutes the links of the online pairs are probed again (`enroll --refresh-links`). Neither starts while a run is in flight. Neither happens on a machine that has no registry file yet: the first join is always asked for by a person. `--no-enroll` turns both off. `--probe-interval 0` turns them off too.
 
 **Connect a device.** After Apply the page enrolls the new machine (300 s of benchmarks) and shows the progress. The rest of the catalog follows in the background.
 
@@ -208,7 +210,7 @@ nocturne/dashboard/
   planner.py      the partition planner for the page: one `plan --auto` call, its table, the request of the run
   launch_run.py   the process the page starts: hybrid_run with an optional prompt list
   join.py         wrapper around scripts/16_join_apply.py
-  regview.py      the registry for the page: state and badges, Enroll now, the background enroll and link refresh
+  regview.py      the registry for the page: state and badges, Join now, Benchmark, the background join and link refresh
   store.py        SQLite: probe history and the runs the page started
   static/         index.html, app.css, app.js, charts.js (no library, no build step)
 nocturne/placement/

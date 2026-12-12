@@ -525,13 +525,13 @@ def engine_python(peers_text):
 
 
 def enroll(peer, peers_file, run=subprocess.call):
-    """The fixed test of the new host into the registry (docs/PLANNER.md section 13): python -m nocturne.registry enroll."""
+    """The join of the new host into the registry (docs/PLANNER.md section 13): python -m nocturne.registry enroll. No benchmark."""
     py = engine_python(peers_file.read_text())
     if not py or not pathlib.Path(py).exists():
         print("\nnot enrolled: the operator entry of %s names no engine python. Enroll by hand:"
               "\n  <engine python> -m nocturne.registry enroll %s" % (peers_file, peer))
         return 0
-    print("\nenroll: the fixed test of '%s' (inventory, device summary, compute profiles, links). About 5 minutes; --no-enroll skips it." % peer, flush=True)
+    print("\nenroll: the join of '%s' (inventory, free memory, links). A few seconds, no benchmark; --no-enroll skips it." % peer, flush=True)
     return run([py, "-m", "nocturne.registry", "enroll", peer, "--peers", str(peers_file)], cwd=str(REPO))
 
 

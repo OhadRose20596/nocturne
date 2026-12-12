@@ -2,6 +2,20 @@
 
 Updated: 2026-12-12. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## State on 2026-12-12, evening (a join is cold; the M5, the Air and the Surface in the registry)
+
+1. **Ohad's decision, 2026-12-12: the test when a host joins runs no benchmark.** It records the operating system, the GPU or CPU, the memory (the total, and what is free then) and the links. This reverses "profile at join" of 2026-12-09. Both are in `docs/PLANNER.md` section 13. The record is `experiments/session14_trust/VERIFY.md` section 22.
+2. The commands now:
+   - `~/dev/nocturne-torch/bin/python -m nocturne.registry enroll HOST` is the join: inventory, free memory, links. Seconds. It takes no benchmark option.
+   - `~/dev/nocturne-torch/bin/python -m nocturne.registry bench HOST` is the fixed test (the device summary and the profiles), only when the operator wants it. `--budget-s 0` for the whole catalog.
+   - The tracker asks an agent for no benchmark at its announce (`--bench-at-join` restores that). The dashboard's background joins a host with no inventory and starts no benchmark. The Workers page has "Join now" and "Benchmark".
+3. A host that only joined has no compute number. The planner measures the one shape of a request on it at the first request and keeps the result. That rule existed. An estimate of the rate from the cold facts alone is not built; it is a planner change and needs its own design step.
+4. Why: the Surface. Its device summary alone ran about 16 minutes and the enroll cut it at 15, with nothing stored. The summary does not bound one measurement on a slow CPU. Not fixed: the repair is in `profile.py`, which is in the compute code hash.
+5. The registry on the M5: the M5 and the Air hold the whole catalog (12 profiles each, fresh). The Surface is joined with no benchmark. gtx and pc did not join. Links of the three pairs were measured three times; one 2 MiB probe on this Wi-Fi moves by a factor of up to 2.7 between runs.
+6. Checks: 530 passed and 18 skipped (repository Python), 958 passed and 11 skipped (engine Python), mutation check 73 of 73. No hash changed, so no host has to pull for a run.
+7. Traps of the day: the join script must not run on the Air (git in its iCloud copy waited 17 minutes; apply an older report of the Air instead, or fix its two addresses). The entries of the M5 and the Air in `~/.nocturne/peers.yaml` still pointed at the hotspot network from the demo. Two enrolls at once disturb each other's links.
+8. Open: gtx (turn it on, pull, `enroll gtx`). The cold estimate of item 3. The summary bound of item 4. The probe port question of part 0. Part 2 (`02_VALIDATE.md`) was not started.
+
 ## State on 2026-12-12 (session 14, part 1: the Codex review of `8ff99de`, every high finding fixed; M5 only)
 
 1. The review is `experiments/session14_trust/REVIEW_CODEX.md`: 6 high, 16 medium and 4 low findings. **All six high findings are fixed, each with regression tests that fail on `8ff99de`.** Fifteen medium findings are fixed and M7 is fixed in part. The four low findings are fixed. The answers are at the end of the review file. The record of the checks is `VERIFY.md` section 21. **Part 2 (`02_VALIDATE.md`) has not started. Section 3 of `03_INTERNET.md` is still on hold until Ohad says start.** Nothing here touched a router or another machine.

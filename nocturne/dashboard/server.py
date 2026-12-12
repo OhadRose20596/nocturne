@@ -128,7 +128,7 @@ class App:
             if path == "/api/registry/enroll":
                 if body.get("stop"):
                     return self.enroller.stop()
-                return self.enroller.start(None if body.get("links") else str(body.get("peer")), links=bool(body.get("links")))
+                return self.enroller.start(None if body.get("links") else str(body.get("peer")), links=bool(body.get("links")), bench=bool(body.get("bench")))
             if path == "/api/estimate":
                 info = body.get("placement_info")
                 if isinstance(info, dict) and all(k in info for k in ("sha256", "model", "mode", "hosts")):
@@ -152,9 +152,9 @@ class App:
             if path == "/api/join/apply":
                 res = join.apply(str(body.get("report")), str(body.get("peer")), dry_run=bool(body.get("dry_run", True)),
                                  force=bool(body.get("force")))
-                if res["ok"] and not res["dry_run"]:        # the fixed test of the new host, with its progress on the page
+                if res["ok"] and not res["dry_run"]:        # the cold join of the new host, with its progress on the page
                     try:
-                        res["enroll"] = self.enroller.start(str(body.get("peer")), why="the host joined", budget_s=regview.ENROLL_BUDGET_S)
+                        res["enroll"] = self.enroller.start(str(body.get("peer")), why="the host joined")
                     except jobs.JobError as e:
                         res["enroll"] = {"running": False, "error": str(e)}
                 return res

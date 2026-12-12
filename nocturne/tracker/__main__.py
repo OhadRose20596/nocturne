@@ -50,7 +50,7 @@ async def serve(a, log=print, ready=None) -> None:
     front = Front(relay, inner.getsockname(), log=log)
     catalog = json.loads(open(os.path.expanduser(a.catalog)).read()) if a.catalog else []
     st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log,
-               torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json")
+               torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json", bench_at_join=a.bench_at_join)
     if ready is not None:
         ready(st)
     app = build_app(st)
@@ -95,8 +95,11 @@ def main(argv=None) -> int:
     ap.add_argument("--torch", default=None, help="the coordinator's torch version, for example 2.14.1; the join script installs exactly it")
     ap.add_argument("--engine-python", default=None, help="the engine Python of this host; its torch version is what guests install "
                     "(instead of --torch)")
-    ap.add_argument("--catalog", default=None, help="a JSON list of fixed test items every agent is asked for at connect: "
-                    '[{"shape_key", "mode", "shape"}] (part 1 of session 14 fills it)')
+    ap.add_argument("--catalog", default=None, help="a JSON list of fixed test items, beside the shapes of the registry: "
+                    '[{"shape_key", "mode", "shape"}]. An agent is asked for them at connect only with --bench-at-join')
+    ap.add_argument("--bench-at-join", action="store_true", help="ask an agent for the fixed test (the device summary and the profiles it "
+                    "lacks) when it announces. Off by default: a join is cold, and benchmarks run on the operator's word "
+                    "(python -m nocturne.registry bench HOST --tracker HOST:PORT)")
     a = ap.parse_args(argv)
     if is_wildcard(a.bind):
         ap.error("refusing to bind every address: give the address on purpose (CLAUDE.md rule 7)")

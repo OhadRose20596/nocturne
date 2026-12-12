@@ -339,10 +339,24 @@ def test_registry_api(tt, tr):
         tr.call("GET", "/api/registry/host/nobody")
 
 
-def test_the_catalog_is_what_a_new_host_is_asked_for(tmp_path):
+def test_a_join_is_cold_the_announce_asks_for_no_benchmark(tmp_path):
+    """Ohad, 2026-12-12: a join records what the host is, not how fast it computes. The catalog owes a profile and the
+    device summary, and the answer to the announce still asks for neither."""
     cat = tmp_path / "catalog.json"
     cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8}}]))
     t = TrackerThread(tmp_path, catalog=str(cat))
+    c = Tracker("127.0.0.1", t.port, key=KEY)
+    r = announce(c)
+    assert r["ok"] and r["want"] == [] and r["want_summary"] is False
+    assert t.st.wanted("w1")[0][0]["shape_key"] == "shapeA" and t.st.wanted("w1")[1] is True      # it is owed, and not asked for
+    assert c.call("GET", "/api/registry/host/w1")["inventory"]["os"] == "Darwin"                  # the inventory is the join record
+    t.stop()
+
+
+def test_with_bench_at_join_the_catalog_is_what_a_new_host_is_asked_for(tmp_path):
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8}}]))
+    t = TrackerThread(tmp_path, catalog=str(cat), bench_at_join=True)
     c = Tracker("127.0.0.1", t.port, key=KEY)
     assert [i["shape_key"] for i in announce(c)["want"]] == ["shapeA"]
     c.call("POST", "/api/registry/profile", json={"host": "w1", "shape_key": "shapeA", "mode": "default", "profile": {"decode_ms": 1.0}})
@@ -528,7 +542,31 @@ def test_an_order_is_never_run_twice(tt, tr, agent):
     assert seen == ["real"] and oid in agent.taken and oid not in agent.running
 
 
-def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(tmp_path):
+def test_an_agent_that_joins_runs_no_benchmark(tmp_path):
+    """The agent side of the cold join: the catalog owes a profile, the agent connects, and its Python is never called."""
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8, "intermediate": 16}}]))
+    fake = tmp_path / "fake_python"
+    fake.write_text('#!/bin/sh\necho "$@" >> "%s"\n' % (tmp_path / "calls"))
+    fake.chmod(0o755)
+    t = TrackerThread(tmp_path, catalog=str(cat))
+    c = Tracker("127.0.0.1", t.port, key=KEY)
+    a = Agent(("127.0.0.1", t.port), "w1", str(fake), tmp_path / "home" / ".nocturne", lambda *x: None, map_ports=False)
+    a.inventory = {"os": "Test", "device": "cpu"}
+    th = threading.Thread(target=a.serve, daemon=True)
+    th.start()
+    end = time.time() + 10
+    while time.time() < end and "w1" not in t.st.live:
+        time.sleep(0.05)
+    assert "w1" in t.st.live
+    time.sleep(1.0)
+    assert not (tmp_path / "calls").exists() and a.busy is None             # no benchmark and no summary started
+    assert c.call("GET", "/api/registry/profiles", params={"hosts": "w1", "shape_key": "shapeA"}) == {}
+    a.stop(), th.join(5)
+    t.stop()
+
+
+def test_with_bench_at_join_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(tmp_path):
     cat = tmp_path / "catalog.json"
     cat.write_text(json.dumps([{"shape_key": "shapeA", "mode": "default", "shape": {"hidden": 8, "intermediate": 16}}]))
     fake = tmp_path / "fake_python"
@@ -536,7 +574,7 @@ def test_the_fixed_test_runs_at_first_connect_and_only_when_a_record_is_missing(
     body = '{"decode_ms": 1.5, "device": "cpu", "compute_sha256": "%s"}' % compute_hash()
     fake.write_text('#!/bin/sh\necho "$@" >> "%s"\necho \'PROFILE_JSON %s\'\necho \'SUMMARY_JSON %s\'\n' % (tmp_path / "calls", body, body))
     fake.chmod(0o755)
-    t = TrackerThread(tmp_path, catalog=str(cat))
+    t = TrackerThread(tmp_path, catalog=str(cat), bench_at_join=True)
     c = Tracker("127.0.0.1", t.port, key=KEY)
 
     def start():

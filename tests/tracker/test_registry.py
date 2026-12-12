@@ -89,7 +89,7 @@ def test_two_writers_at_once(tmp_path):
 import json
 
 from nocturne.registry import catalog, enroll
-from nocturne.registry.__main__ import state_rows, state_text
+from nocturne.registry.__main__ import badge, main, state_rows, state_text
 
 NOW = time.time()
 COMP = "c" * 64
@@ -138,17 +138,23 @@ def test_a_cpu_host_owes_every_mode_and_a_small_host_skips_what_does_not_fit(reg
     assert {s["shape_key"] for s in w["skipped"]} == {"BIG"} and all("budget" in s["why"] for s in w["skipped"])
 
 
-def test_host_state_and_its_text_say_fresh_stale_and_missing(reg):
+def test_host_state_and_its_text_say_cold_fresh_stale_and_missing(reg):
     reg.put_shape("A", a_shape())
-    reg.put_host({"host": "m5", "device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.14.1", "hardware": "Apple M5", "power": "ac"})
+    reg.put_host({"host": "m5", "os": "Darwin", "device": "mps", "backend": "metal", "ram_gb": 24, "torch": "2.14.1", "hardware": "Apple M5", "power": "ac"})
     rows = state_rows(reg, now=NOW, compute_sha256=COMP)
-    assert rows[0]["state"] == "missing" and rows[0]["owed"] == 1 and rows[0]["owed_summary"]
+    assert rows[0]["state"] == "cold" and rows[0]["owed"] == 1 and rows[0]["owed_summary"]              # joined: no benchmark record
+    assert badge(rows[0])["text"] == "Joined" and badge(rows[0])["cls"] == "good"
+    cold = "\n".join(state_text(rows))
+    assert "m5: joined, no benchmark; Darwin, mps (Apple M5), RAM 24 GB, torch 2.14.1, power ac" in cold and "measures a shape at the first request" in cold
+    assert "owed" not in cold and "device summary" not in cold and "memory at join" not in cold
+    reg.put_probe("m5", {"ram": {"total_bytes": 24_000_000_000, "available_bytes": 9_500_000_000}, "time": NOW - 120}, t=NOW - 120)
+    assert "  memory at join: 9.5 of 24.0 GB free, 2 minutes old" in state_text(state_rows(reg, now=NOW, compute_sha256=COMP))
     reg.put_profile("m5", "A", "default", a_profile())
     reg.put_link("m5", "air", {"rtt_ms": 4.0, "mb_per_s": 30.0, "time": NOW - 7 * 3600}, path="lan")
     row = state_rows(reg, now=NOW, compute_sha256=COMP)[0]
     assert row["state"] == "fresh" and row["profiles"][0]["state"] == "fresh" and row["links"][0]["state"] == "stale"
     text = "\n".join(state_text([row]))
-    assert "m5: fresh; mps (Apple M5), torch 2.14.1, power ac" in text and "device summary: missing" in text and "link to air on lan: stale, 7 hours old" in text
+    assert "m5: fresh; Darwin, mps (Apple M5), RAM 24 GB, torch 2.14.1, power ac" in text and "device summary: missing" in text and "link to air on lan: stale, 7 hours old" in text
     reg.put_profile("m5", "A", "default", a_profile(compute_sha256="old"))
     assert state_rows(reg, now=NOW, compute_sha256=COMP)[0]["state"] == "stale"
     assert state_rows(reg, ["nobody"], NOW, COMP) == [{"host": "nobody", "state": "missing", "profiles": [], "links": [], "owed": 0}]
@@ -248,6 +254,73 @@ def test_enroll_of_a_lan_host_writes_inventory_summary_and_every_owed_profile_ch
     assert state_rows(reg, ["air"], compute_sha256=COMP)[0]["state"] == "fresh"
     again = enroll.enroll_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls))        # nothing owed: the inventory alone
     assert again["profiles"] == [] and again["summary_s"] is None and [c[2] for c in calls[4:]] == ["inventory"]
+
+
+def a_probe(peer):
+    return {"time": time.time(), "os": "Linux", "ram": {"total_bytes": 6_200_000_000, "available_bytes": 3_900_000_000, "source": "psutil.virtual_memory"},
+            "cpu": {"logical": 8}, "state": {"power": "ac"}, "notes": []}
+
+
+def test_the_join_of_a_lan_host_is_cold_inventory_and_free_memory_and_no_benchmark(reg, monkeypatch):
+    """Ohad, 2026-12-12: the test when a device joins runs no benchmark. On that day the device summary alone took the
+    Surface past 15 minutes and the join failed."""
+    monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
+    reg.put_shape("BIG", a_shape(3584, 18944, 28, 4))
+    reg.put_shape("SMALL", a_shape())
+    calls, said = [], []
+    res = enroll.join_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls), probe=a_probe)
+    assert [c[2] for c in calls] == ["inventory"] and said == []                        # one command on the host: no summary, no bench
+    assert res["how"] == "shell" and res["memory"]["available_bytes"] == 3_900_000_000 and res["probe_error"] is None
+    assert reg.hosts()["air"]["hardware"] == "Apple M5" and reg.hosts()["air"]["_source"] == "enroll"
+    assert reg.probe("air")["ram"]["total_bytes"] == 6_200_000_000 and reg.probe("air")["_source"] == "enroll"
+    assert reg.host_profiles("air") == {} and reg.device_summary("air") is None
+    row = state_rows(reg, ["air"], compute_sha256=COMP)[0]
+    assert row["state"] == "cold" and row["owed"] == 2 and row["memory"]["available_bytes"] == 3_900_000_000
+    assert "air: joined, no benchmark" in state_text([row])[0] and "memory at join: 3.9 of 6.2 GB free" in state_text([row])[1]
+    bench = enroll.enroll_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host(calls))       # the fixed test is still there, on its own command
+    assert [c[2] for c in calls[1:]] == ["inventory", "summary", "bench", "bench"] and len(bench["profiles"]) == 2
+    assert state_rows(reg, ["air"], compute_sha256=COMP)[0]["state"] == "fresh" and reg.probe("air") is not None
+
+
+def test_a_join_whose_memory_probe_fails_still_writes_the_inventory(reg):
+    def broken(peer):
+        raise RuntimeError("the host probe on air gave no result")
+    said = []
+    res = enroll.join_shell(reg, "air", LAN["peers"]["air"], said.append, run=a_host([]), probe=broken)
+    assert res["memory"] is None and "gave no result" in res["probe_error"] and "the light probe failed" in said[0]
+    assert reg.hosts()["air"]["device"] == "mps" and reg.probe("air") is None
+    assert state_rows(reg, ["air"], compute_sha256=COMP)[0]["memory"] is None
+
+
+class ProbeTracker:
+    def __init__(self):
+        self.orders = []
+
+    def run(self, host, op, args, timeout_s=None, ttl_s=None):
+        self.orders.append((host, op, args))
+        return a_probe(None)
+
+
+def test_the_join_of_an_agent_host_asks_its_agent_for_the_light_probe_and_nothing_else(reg):
+    tr = ProbeTracker()
+    with pytest.raises(RuntimeError, match="has not announced"):
+        enroll.join_agent(tr, reg, "pc")
+    reg.put_shape("S0", a_shape())
+    reg.put_host({"host": "pc", "device": "cuda:0", "backend": "cuda", "gpu_gb": 12, "torch": "2.14.1"})
+    res = enroll.join_agent(tr, reg, "pc", lambda *a: None)
+    assert tr.orders == [("pc", "host_probe", {"light": True})]                         # never fixed_test
+    assert res["how"] == "agent" and res["memory"]["available_bytes"] == 3_900_000_000 and reg.probe("pc")["_source"] == "agent"
+    assert reg.host_profiles("pc") == {} and state_rows(reg, ["pc"], compute_sha256=COMP)[0]["state"] == "cold"
+
+
+def test_the_enroll_command_takes_no_benchmark_option(tmp_path, capsys):
+    """The benchmark options moved to `bench`: an old command line with them fails loudly, it does not start a benchmark."""
+    for old in (["--budget-s", "0"], ["--shapes", "catalog"], ["--no-contend"]):
+        with pytest.raises(SystemExit) as e:
+            main(["--registry", str(tmp_path / "r.sqlite"), "enroll", "air"] + old)
+        assert e.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["--registry", str(tmp_path / "r.sqlite"), "bench"])                      # bench needs a host
 
 
 def test_the_order_goes_by_the_summary_rates_where_the_host_has_them_and_by_memory_where_not():

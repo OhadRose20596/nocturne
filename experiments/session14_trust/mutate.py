@@ -16,9 +16,13 @@ T = "nocturne/engines/torch_tp/timeline.py"
 P = "nocturne/placement/paths.py"
 S = "nocturne/registry/store.py"
 E = "nocturne/registry/enroll.py"
+M = "nocturne/registry/__main__.py"
+V = "nocturne/dashboard/regview.py"
+A = "nocturne/tracker/app.py"
 RULES = ["tests/placement/test_registry_rules.py", "tests/tracker/test_registry.py"]
 CRIT = ["tests/bench/test_session14_measure.py"]
 PAGES = ["tests/bench/test_session14_pages.py"]
+JOIN = ["tests/dashboard/test_dashboard.py", "tests/tracker/test_tracker.py", "-k", "background_does_next or join_is_cold or joins_runs_no_benchmark"]
 FAILED_OLD = '            p = next((p for p in PATHS if p in v and not v[p].get("failed")), None)'
 FAILED_NEW = '            p = next((p for p in PATHS if p in v), None)'
 PHASE_OLD = '    return e["tokens"] == 1 and not e.get("prefill")'
@@ -26,6 +30,21 @@ PHASE_NEW = '    return e["tokens"] == 1'
 
 # name, file, old, new, pytest args
 MUTATIONS = [
+    ("join: the join of a LAN host runs the device summary", E, '    out = {"host": name, "how": "shell", "inventory_s": clock() - t0, "memory": None, "probe_error": None}\n',
+     '    out = {"host": name, "how": "shell", "inventory_s": clock() - t0, "memory": None, "probe_error": None}\n'
+     '    run(peer, "nocturne.engines.torch_tp.profile", ["summary", "--device", "cpu"], "SUMMARY_JSON ", 900.0)\n', RULES),
+    ("join: a memory probe that fails ends the join", E, "    except Exception as e:      # noqa: BLE001 - the memory is a note of the join, not a condition\n",
+     "    except ZeroDivisionError as e:\n", RULES),
+    ("join: the join of an agent host orders the fixed test", E, '        got = tr.run(name, "host_probe", {"light": True}, timeout_s=timeout_s, ttl_s=timeout_s)\n',
+     '        got = tr.run(name, "fixed_test", {"items": [], "summary": True}, timeout_s=timeout_s, ttl_s=timeout_s)\n', RULES),
+    ("join: an agent host that never announced is joined", E, "    if name not in reg.hosts():\n", "    if False:\n", RULES),
+    ("join: a host with no benchmark record is called fresh", M, '            worst = "cold"              # joined: the inventory and the links, no benchmark record\n',
+     '            worst = "fresh"\n', RULES),
+    ("join: the enroll command takes a benchmark budget", M, '    b = sub.add_parser("bench", help=', '    e.add_argument("--budget-s", type=float, default=None)\n    b = sub.add_parser("bench", conflict_handler="resolve", help=', RULES),
+    ("join: the background benchmarks a host with stale or owed records", V, '        new = r is None or r["state"] == "missing" or r.get("inventory_age_s") is None\n',
+     '        new = r is None or r["state"] in ("stale", "missing", "cold") or r.get("owed") or r.get("owed_summary") or r.get("inventory_age_s") is None\n', JOIN),
+    ("join: the announce asks an agent for the fixed test", A, "        want, want_summary = st.wanted(host) if st.bench_at_join else ([], False)\n",
+     "        want, want_summary = st.wanted(host)\n", JOIN),
     ("order: a stored type the summary lacks has no stand-in", E, "                r = types.get(t) or types.get(stand_in(t, types))\n", "                r = types.get(t)\n", RULES),
     ("order: a stand-in may come from the other family", E, "    same = [m for m in types if (m in PLAIN) == (t in PLAIN)]\n", "    same = list(types)\n", RULES),
     ("order: the stand-in is the farthest in bits", E, "    return min(same, key=lambda m: (abs(bits(m) - bits(t)), m)) if same else None\n", "    return max(same, key=lambda m: (abs(bits(m) - bits(t)), m)) if same else None\n", RULES),
@@ -124,7 +143,7 @@ def main() -> int:
         root = Path(tmp)
         for d in ("nocturne", "tests"):
             shutil.copytree(REPO / d, root / d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "results", "live"))
-        for args in (RULES, CRIT, PAGES):
+        for args in (RULES, CRIT, PAGES, JOIN):
             rc, failed, tail = pytest(root, args)
             if rc != 0:
                 print(f"the tests do not pass on the copy as it is ({' '.join(args)}):\n{tail}")

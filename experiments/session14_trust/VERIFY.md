@@ -777,3 +777,74 @@ The same function orders the items of an agent host (`tracker/app.py`), so both 
 | hashes | unchanged: `registry/enroll.py` is in none of the three, so no host owes anything new for this |
 
 One more thing changed. `test_an_order_is_never_run_twice` (part 0) failed once in a repository suite run that shared the machine with the mutation check, and passed five times alone. The agent posts the result of an order first and clears the order from its running set after it. The test read the set at once. It now waits up to 5 s for the set to clear. The agent code is unchanged.
+
+## 22. The join made cold (2026-12-12, Ohad's decision), and the hosts joined that day
+
+### 22.1 What happened before the change
+
+Ohad pushed `9d9df1e`. The hosts were then enrolled from the M5, on the home Wi-Fi, with the code of that commit (a join still ran the fixed test).
+
+| host | what ran | result |
+|---|---|---|
+| M5 | `15_join.sh --self`, `16_join_apply.py apply --peer m5 --no-enroll` | its `bind` in `~/.nocturne/peers.yaml` moved from the hotspot address to the Wi-Fi address. The first report had one failed check (a VPN held the default route); the second, with the VPN off, had none |
+| Air | the join line, then `apply` of its report of 2026-12-06 with `--no-enroll`, then `enroll air` | the join script waited more than 17 minutes in `git status` and an automatic `git repack` of the iCloud copy, and was stopped by hand. Its report of 2026-12-06 held today's Wi-Fi address, so that one was applied. Engine hash on the Air read over ssh: `1ef69edc03ea`. Enroll: inventory 77.8 s, device summary 104.0 s, 4 profiles 128.6 s, 8 left after 300 s, total 319.8 s |
+| Air, later | `enroll air --links none --budget-s 0` | the 8 owed benchmarks: 33.4, 49.1, 167.6, 126.6, 255.4, 286.9, 449.8, 581.5 s. 8 profiles 1950.2 s, inventory 84.0 s, total 2034.2 s. The Air holds the whole catalog |
+| Surface | the Windows join line, then `enroll surface` | the join pulled it to `9d9df1e`. The enroll failed: the device summary ran past the 900 s limit of that step (`subprocess.TimeoutExpired`). Nothing but the inventory was stored |
+| gtx | nothing | it did not answer on its ssh port all day |
+
+The Surface in detail. The summary process was still running on the Surface 15 minutes 23 seconds after its start, at about 180 percent CPU, and was gone about 20 seconds later. Read: it finished at about 15.5 minutes and had nowhere to write, since the enroll had cut the connection at 15 minutes. This is an inference; the end was not seen. The summary limits itself to 45 s per stored type and 150 s in all, but it checks those limits only between measurements. One measurement of a quantized reference layer on that CPU is far longer, and nothing cuts it. The summary had run only on the M5 (70 s) before that day. Not fixed: the repair is in `profile.py`, which is in the compute code hash.
+
+Two things of that day that disturb numbers. The Air and Surface enrolls ran at the same time for some minutes, so the links measured at the end of the Air's enroll were taken while the Surface computed. They were measured again (22.4).
+
+A mistake of mine: I sent the join line to the Air. Its repository comes through iCloud, and git in that folder was known to wait for minutes (the note of session 11). The M5's own repository was checked after it: `9d9df1e`, the same three modified files as before.
+
+### 22.2 The decision and what changed
+
+Ohad, 2026-12-12: the test when a device joins runs no benchmark. It records the memory that is available, the GPU, the connectivity (rate and round trip) and the operating system. The benchmark is good, and it is a separate thing. This reverses his decision of 2026-12-09 ("profile at join"), which is kept in `docs/PLANNER.md` section 13 beside the new one.
+
+| part | before | now |
+|---|---|---|
+| `python -m nocturne.registry enroll HOST` | inventory, device summary, profiles (300 s), links | the join: inventory, the light host probe (the RAM that is free now), links. No benchmark. `--shapes`, `--budget-s` and `--no-contend` are refused |
+| `python -m nocturne.registry bench HOST` | did not exist | the fixed test: inventory, device summary, profiles. No link. The code of the old enroll, unchanged (`enroll_shell`, `enroll_agent`) |
+| an agent that announces | the tracker's answer listed the benchmarks it owed, and the agent ran them | the answer lists none. `--bench-at-join` on the tracker restores the old answer. `enroll HOST --tracker T` asks the agent for the light probe (the order `host_probe`, which existed) |
+| the dashboard's background | enrolled every online host with stale, missing or owed records | joins a host with no inventory. It starts no benchmark |
+| the Workers page | "Enroll now" (the fixed test) | "Join now" and "Benchmark", and the memory that was free at the join |
+| `registry state` | a host with no profile was "missing" | it is "joined, no benchmark", with its OS, its RAM or GPU memory, and the free memory of the join |
+| the registry | six kinds of row | a seventh, `probe`: the light probe of a join |
+
+What a plan does with a host that only joined did not change, because the rule was already there: no record and nothing to estimate from, so the planner measures the one shape of the request on that host and keeps it (`docs/PLANNER.md` 13.4, last row). An estimate from the cold facts alone is not built.
+
+Files: `nocturne/registry/enroll.py` (`join_shell`, `join_agent`, `light_probe`), `store.py` (`put_probe`, `probe`), `__main__.py`; `nocturne/tracker/app.py` and `__main__.py`; `nocturne/dashboard/regview.py`, `server.py`, `__main__.py`, `static/app.js`; `scripts/16_join_apply.py` (its message). No file of `engines/torch_tp`, `net` or `worker_agent`.
+
+### 22.3 Checks
+
+| check | result |
+|---|---|
+| new tests | 4 in `tests/tracker/test_registry.py` (the LAN join, a failed probe, the agent join, the refused options), 2 in `tests/tracker/test_tracker.py` (the announce, an agent that joins) |
+| old tests changed, each because the rule changed on purpose | the state test (a host with an inventory and no profile is `cold`, and the text holds the OS and the RAM); the two tracker tests of the fixed test at connect now start the tracker with `bench_at_join`; three dashboard tests (the background, the command line of a job, the badge) |
+| mutation check | 73 of 73 caught (`mutation_join.json`; 8 new mutations of the join rule) |
+| repository Python | 530 passed, 18 skipped |
+| engine Python | 958 passed, 11 skipped |
+| hashes | unchanged: engine `1ef69edc03ea`, compute code `dad1580611c2`, networking `d0e1b5bc6724`. No host has to pull for a run, and no record went stale |
+| on a real host | `enroll surface --links none`: inventory 10.2 s, 5.6 of 6.2 GB RAM free, total 15.1 s, no benchmark. State: `surface: joined, no benchmark` |
+
+The Workers page was opened in a browser against a scratch registry (`dashboard-scratch`, no background job): "Join now" and "Benchmark" show on each of the five hosts, with the memory line, and the console has no error. Not checked: a click on either button, and the "Joined" badge on the page (that registry holds no host that only joined; the badge is covered by the tests). The join of an agent host against a real agent (the test uses a tracker that answers the order). A plan with the Surface as a host that only joined.
+
+### 22.4 The registry at the end of the day
+
+| host | state |
+|---|---|
+| M5 | fresh, 12 profiles, device summary |
+| Air | fresh, 12 profiles, device summary |
+| Surface | joined, no benchmark: inventory, 5.6 of 6.2 GB free at the join |
+| gtx, pc | not joined that day |
+
+Links, measured three times in a row with `enroll --refresh-links`, no host busy, AWDL down on the M5 (2 MiB per direction, port 50078):
+
+| pair | round trip, ms | out, MB/s | back, MB/s |
+|---|---|---|---|
+| Air and M5 | 8.29, 9.99, 8.83 | 3.7, 8.8, 10.0 | 4.0, 13.3, 11.1 |
+| Air and Surface | 9.99, 9.88, 8.00 | 15.4, 13.7, 15.3 | 9.6, 10.8, 19.5 |
+| M5 and Surface | 9.96, 9.94, 6.07 | 13.2, 14.9, 16.5 | 15.7, 17.3, 19.8 |
+
+The registry holds the third of each. One probe of 2 MiB on this Wi-Fi moves by a factor of up to 2.7 between two runs a few seconds apart (Air to M5: 3.7 and 10.0 MB/s). A plan that reads one such number reads noise of that size.

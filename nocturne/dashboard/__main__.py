@@ -62,7 +62,7 @@ def main(argv=None) -> int:
     ap.add_argument("--placement-v1", action="store_true", help="the New run page uses automatic placement v1 (memory only, expected "
                     "times from past runs) in place of the partition planner (docs/PLANNER.md)")
     ap.add_argument("--registry", default=None, help="the registry file the page reads and enrolls into (default ~/.nocturne/registry.sqlite)")
-    ap.add_argument("--no-enroll", action="store_true", help="no background enroll: a host with stale records is enrolled only on its button, "
+    ap.add_argument("--no-enroll", action="store_true", help="no background job: a host with no inventory is joined only on its button, "
                     "and the links are not probed again every 30 minutes (docs/DASHBOARD.md)")
     a = ap.parse_args(argv)
     if is_wildcard(a.host):             # every spelling of all addresses: 0.0.0.0, 0, 0x0, ::, empty

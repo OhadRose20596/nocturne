@@ -12,7 +12,7 @@ from . import freshness
 SCHEMA = 1
 MAX_AGE_S = 30 * 86400
 PATHS = ("lan", "mapped", "reverse", "punch", "relay")
-KINDS = ("host", "profile", "device", "link", "shape", "observation")
+KINDS = ("host", "profile", "device", "link", "shape", "observation", "probe")
 CATALOG = "catalog"                 # the host name the shapes of the fixed test are stored under
 DEFAULT_PATH = "~/.nocturne/registry.sqlite"
 
@@ -92,6 +92,11 @@ class Registry:
         if kw.get("valid", True):
             self.check_machine(host, summary.get("host"), "device summary")
         return self._put("device", host, "", summary, source, **kw)
+
+    def put_probe(self, host: str, probe: dict, source: str = "agent", **kw) -> int:
+        """The light probe of a join (hostprobe.light): the RAM that was free then, the CPU, the power state. A note for
+        the operator. A plan reads the memory again at request time (regplan.request_checks)."""
+        return self._put("probe", host, "", probe, source, **kw)
 
     def put_link(self, a: str, b: str, link: dict, path: str = "lan", source: str = "agent", **kw) -> int:
         """The link from a to b as measured on one path type. A pair has one newest row per path type. A probe that
@@ -218,6 +223,10 @@ class Registry:
         rows = self._newest("device", [host])
         return dict(rows[0]["body"], _t=rows[0]["t"], _source=rows[0]["source"]) if rows else None
 
+    def probe(self, host: str) -> dict | None:
+        rows = self._newest("probe", [host])
+        return dict(rows[0]["body"], _t=rows[0]["t"], _source=rows[0]["source"]) if rows else None
+
     def host_state(self, host: str, now: float | None = None, compute_sha256: str | None = None) -> dict | None:
         """What the registry holds for one host, with the stale reasons of each record (freshness.py). With the
         compute code hash of the coordinator the first rule is checked too."""
@@ -240,6 +249,7 @@ class Registry:
                               "stale": self.stale_reasons(rec(r), now, compute_sha256=compute_sha256, inventory=body)} for r in prof],
                 "links": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)), "rtt_ms": r["body"].get("rtt_ms"), "mb_per_s": r["body"].get("mb_per_s"), "failed": r["body"].get("failed"),
                            "stale": freshness.link_stale(rec(r), now)} for r in links],
+                "probe": self.probe(host),
                 "device_summary": bool(dev), "device_summary_t": dev[0]["t"] if dev else None,
                 "device_summary_stale": self.stale_reasons(rec(dev[0]), now, compute_sha256=compute_sha256, inventory=body) if dev else None}
 

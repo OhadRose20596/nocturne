@@ -292,6 +292,10 @@ Limits.
 ## 13. The registry (session 14)
 
 Decision of Ohad, 2026-12-09: profile at join, decide at request. When a host joins it runs a fixed test and reports. The planner keeps the numbers of every host and every link. A request is planned at once from those numbers.
+
+**Changed by Ohad on 2026-12-12: a join is cold.** The test when a host joins runs no benchmark. It records what the host is: its operating system, its GPU or CPU, its memory (the total, and what is free at that moment) and its links (round trip and rate to every host that answers). That takes seconds on any host. The benchmarks (the device summary and the profiles) are still there as the fixed test. They run only when the operator asks: `python -m nocturne.registry bench HOST`, or the Benchmark button of the dashboard. Nothing starts them by itself, not the join, not the tracker and not the background of the dashboard.
+The reason is the Surface on 2026-12-12: its device summary alone ran for about 16 minutes, past the 15 minute limit of that step, and the join failed with nothing stored but the inventory (`experiments/session14_trust/VERIFY.md` section 22).
+What follows for a plan: a host that joined and was never benchmarked has no profile and no device summary, so it falls in the last row of the table in 13.4. The planner measures the one shape the request needs on that host, at the first request, and keeps the result. An estimate of the compute rate from the cold facts alone (memory bandwidth, device kind) is not built.
 Sections 2 and 9 describe the planner before this change. That behavior is still there behind `--fresh`.
 
 ### 13.1 What is stored, and where
@@ -312,12 +316,13 @@ A mode is how a cpu or xpu host computes (section 12): `default` is the run's dt
 
 ### 13.2 When a record is written
 
-- **At join.** An agent host announces its inventory and the tracker answers with the fixed test items it lacks. A LAN host is enrolled over ssh: `python -m nocturne.registry enroll HOST`. Both run the same code on the host (`profile.py bench`, `profile.py summary`, `nocturne.net.hostside inventory`) and write the same rows. `scripts/16_join_apply.py apply` ends with `enroll` (`--no-enroll` skips it).
-- **In the background.** The dashboard enrolls a host that is online with a stale or missing record, one host at a time, never while a run is active (`docs/DASHBOARD.md`). Every 30 minutes it refreshes the links of the online pairs (`enroll --refresh-links`).
+- **At join (cold, since 2026-12-12).** A LAN host is joined over ssh: `python -m nocturne.registry enroll HOST`. It writes the inventory (`nocturne.net.hostside inventory`), the light probe of the host (`hostprobe --light`: the RAM that is free now, the CPU, the power state) as a `probe` row, and the link to every registered host that answers. An agent host announces its inventory; `enroll HOST --tracker T` then asks its agent for the same light probe (the order `host_probe`) and probes its links. No benchmark runs on either path. `scripts/16_join_apply.py apply` ends with `enroll` (`--no-enroll` skips it). A probe that fails is said and the join goes on.
+- **On the operator's word: the fixed test.** `python -m nocturne.registry bench HOST` runs the device summary and the profiles the host owes (`profile.py summary`, `profile.py bench`), over ssh for a LAN host and by the order `fixed_test` for an agent host (`--tracker T`). It measures no link. A tracker started with `--bench-at-join` asks every agent for the fixed test at its announce, as before 2026-12-12; the default is off.
+- **In the background.** The dashboard joins a host that is online and has no inventory in the registry, one host at a time, never while a run is active (`docs/DASHBOARD.md`). It starts no benchmark. Every 30 minutes it refreshes the links of the online pairs (`enroll --refresh-links`).
 - **At a request.** A link that fails the check of 13.5 is probed and written. A host with no record at all is measured and written. `--fresh` writes what it measured.
 - **After a run with `--timeline`.** The measured compute per layer of each rank is written as an observation, only on a machine that already has a registry. The planner does not read observations in this session. Later use: compare a profile with what runs measured, and correct a profile that runs show to be wrong by more than its spread.
 
-**The order and the time of the fixed test.** The device summary runs first, because every estimate rests on it. The profiles follow, the cheapest benchmark first. The cost of a benchmark is taken from the summary just measured: per layer kind, the fixed time of a layer plus its weights times the rate of their stored type. A stored type the summary did not measure (Q5_0 in 0.5B Q4_K_M) takes the rate of the measured type of its own family, plain or quantized, nearest in bits per weight (`enroll.stand_in`). That prices the order only; the profile is measured. A host with no summary, or with no measured type of the family of some stored type, is ordered by the bytes of the benchmark layers instead (`enroll.cheapest_first`). `enroll` starts no benchmark after 300 s (`--budget-s`, 0 for no limit). What is left stays owed: an estimate serves it, and the background enroll or the next announcement of the agent measures it. The reason is the measured time of the whole catalog on the M5, which is far above the target of 5 minutes (`experiments/session14_trust/VERIFY.md` section 2).
+**The order and the time of the fixed test.** The device summary runs first, because every estimate rests on it. The profiles follow, the cheapest benchmark first. The cost of a benchmark is taken from the summary just measured: per layer kind, the fixed time of a layer plus its weights times the rate of their stored type. A stored type the summary did not measure (Q5_0 in 0.5B Q4_K_M) takes the rate of the measured type of its own family, plain or quantized, nearest in bits per weight (`enroll.stand_in`). That prices the order only; the profile is measured. A host with no summary, or with no measured type of the family of some stored type, is ordered by the bytes of the benchmark layers instead (`enroll.cheapest_first`). `bench` starts no benchmark after 300 s (`--budget-s`, 0 for no limit). What is left stays owed: an estimate serves it, and a later `bench` measures it. The device summary has no such limit inside one measurement: on a slow CPU host one reference layer of a quantized type can take minutes, and the step is cut by `enroll.py` after 15 minutes with nothing stored (seen on the Surface, 2026-12-12; not fixed, since it needs a change of `profile.py` and so of the compute code hash). The reason is the measured time of the whole catalog on the M5, which is far above the target of 5 minutes (`experiments/session14_trust/VERIFY.md` section 2).
 
 **An observation** is, per rank, the compute time of a decode step over the layers of the rank and its share of the stage (its part of the MLP rows). It is what `decode_ms` of a profile would be if a run were a benchmark. It also holds the fixed time of a step and the work around the all-reduce, so it is not a profile.
 
@@ -352,12 +357,12 @@ A commit that touches none of them leaves every profile fresh. Runs still record
 | the record of a host for the shape | what the planner does | source in the table |
 |---|---|---|
 | fresh | uses it | `registry` |
-| stale | uses it and names the rule. The host is enrolled again in the background | `registry`, stale |
+| stale | uses it and names the rule. Nothing measures it again by itself: `bench HOST` does | `registry`, stale |
 | not a record of this run (13.9) | never reads it, and names it under "not used" | none |
 | missing, and the host has a device summary or fresh profiles of other shapes on this device | estimates the shape (below) | `estimated` |
 | nothing to estimate from | measures the host now, as `--fresh` does, and writes the result. A profile that `profile.py` answered from its cache file is said as that, with the time of the file | `fresh`, or `cache` |
 
-A shape the registry has not seen joins the catalog before anything is asked, so every host profiles it in the background and an agent can be asked for it.
+A shape the registry has not seen joins the catalog before anything is asked, so the next `bench` of a host measures it and an agent can be asked for it.
 Nothing blocks a request except the checks of 13.5 and a host with no usable record under `--no-checks` (13.5).
 
 **The estimate.** Code: `nocturne/registry/estimate.py`, pure. The decode time of a layer is close to memory bound. So it is the number of weights of each stored type times a rate for that type, plus a fixed time per layer. The device summary measures both on two reference layers per stored type, with the engine's own layer code. Where the host has profiles of other shapes, the estimate is scaled by the median of measured over estimated on those shapes. A host with profiles and no device summary gets its rates from the profiles alone. The check: each shape of the host in turn is estimated from the others (leave one out). The gate: the median absolute error of `decode_ms` is 15 percent or less, over three estimates or more. Fewer than three are not a check. The gate is taken per family of shapes: unquantized (every layer kind stored as bf16 or f16) and quantized (some kind stored quantized). An estimate of a shape is trusted by the check of the shapes of its own family. The reason is measured: on the M5 the eight quantized shapes are estimated within 3 percent, and the three unquantized ones are off by 10, 38 and 56 percent, while the median over all eleven is 0.5 percent. One gate per host would hide that. The numbers are in `experiments/session14_trust/VERIFY.md` section 3; `python -m nocturne.registry check` prints them for the registry at hand. A plan that uses an estimate says so. When the gate is not met for the host and the family of the shape, it says "estimated, low confidence". An estimate is never stored as a profile.
@@ -393,10 +398,12 @@ At an announcement the tracker lists what the host lacks: every shape of the cat
 ~/dev/nocturne-torch/bin/python -m nocturne.engines.torch_tp.autoplan catalog
 # the old caches, once
 .venv/bin/python -m nocturne.registry import-cache
-# a host: inventory, device summary, profiles (300 s of them), links to the hosts that answer
+# the join of a host: inventory, free memory, links to the hosts that answer. No benchmark. A host behind an agent: add --tracker HOST:PORT
 ~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air
-# the same with the whole catalog, however long it takes; a host behind an agent: add --tracker HOST:PORT
-~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air --budget-s 0
+# the fixed test, when the operator wants it: device summary and profiles (no new one after 300 s)
+~/dev/nocturne-torch/bin/python -m nocturne.registry bench air
+# the same with the whole catalog, however long it takes
+~/dev/nocturne-torch/bin/python -m nocturne.registry bench air --budget-s 0
 # a name that moved to another machine: free it, or enroll the new machine under it on purpose
 .venv/bin/python -m nocturne.registry release air
 ~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air --new-machine
@@ -412,7 +419,9 @@ The link probe of `enroll` and of the checks listens on the far host's own addre
 ### 13.8 Limits
 
 - The registry trusts what a host posts. A host can post a false profile for its own name (ADR-009).
-- A stale record is used. The table says so, and the choice may rest on an old number until the background enroll ends.
+- A stale record is used. The table says so, and the choice rests on an old number until the operator runs `bench` on the host.
+- A host that only joined has no compute number. Its first plan for a shape waits for one benchmark of that shape on the host: seconds on a GPU host, minutes on a slow CPU host. With `--no-checks` nothing is measured and such a plan ends with an error. That error still names `enroll`; the command it means is now `bench` (the text is in an engine file, which this change did not touch).
+- The free memory of the join is a note for the operator. A plan reads the memory again at request time.
 - The thread count of a cpu host is part of its profile and not of the registry key. A record with another thread count than the run uses is not read (13.9), and the host owes a new one.
 - A record from before the review of part 1 lacks some identity fields (the thread count, on older ones the machine or the shape key). It is read, and the table says what could not be compared.
 - The round trip check uses the run ports 50070 to 50078. A firewall that drops them makes the round trip fail; the age of the link record then decides alone.

@@ -29,11 +29,12 @@ TRACKER_VERSION = 1
 class State:
     def __init__(self, reg: Registry, relay, front=None, poll_s: float = POLL_S, gone_s: float = GONE_S, blob_dir: str = "~/.nocturne/tracker/blobs",
                  catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print,
-                 torch: str | None = None, keys_path: str | None = None):
+                 torch: str | None = None, keys_path: str | None = None, bench_at_join: bool = False):
         self.reg, self.relay, self.front, self.log = reg, relay, front, log
         self.poll_s, self.gone_s = float(poll_s), float(gone_s)
         self.blob_dir = Path(os.path.expanduser(blob_dir))
         self.catalog = list(catalog or [])          # fixed test items every host is asked for: [{"shape_key", "mode", "shape"}]
+        self.bench_at_join = bool(bench_at_join)    # off: a join is cold, the announce asks for no benchmark (docs/PLANNER.md 13.2)
         self.own_addrs = set(own_addrs)
         self.public = public                        # HOST:PORT guests reach the tracker at, for the join line
         self.torch = torch                          # the coordinator's torch version; the join script installs exactly it
@@ -248,7 +249,7 @@ def build_app(st: State) -> FastAPI:
                          "state": b.get("state") if isinstance(b.get("state"), dict) else {}}
         if first:
             st.log(f"[tracker] {host} announced from {observed}")
-        want, want_summary = st.wanted(host)
+        want, want_summary = st.wanted(host) if st.bench_at_join else ([], False)
         return {"ok": True, "observed": observed, "poll_s": st.poll_s, "gone_s": st.gone_s, "want": want, "want_summary": want_summary,
                 "tracker_time": now}
 
