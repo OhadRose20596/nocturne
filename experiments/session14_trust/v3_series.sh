@@ -37,7 +37,7 @@ rung() {
 mkdir -p "$T/v3"
 for g in ${1:-3 5 6 1 0}; do
   case "$g" in
-    3) rung r3_tp2_m5_air "$T/placements/V3_r3_tp2_m5_air.yaml" wifi m5-air ;;
+    3) rung r3_tp2_m5_air_21_7 "$T/placements/V3_r3_tp2_m5_air.yaml" wifi m5-air ;;
     5) rung r5_tp2_m5_gtx "$T/placements/V3_r5_tp2_m5_gtx.yaml" wifi m5-gtx ;;
     6) rung r6_tp3 experiments/session11_measure/placements/T3_7b_bf16_tp3.yaml wifi m5-air m5-gtx air-gtx ;;
     1) rung r1_tp2_m5_loop "$T/placements/B4_7b_tp2.yaml" loopback ;;

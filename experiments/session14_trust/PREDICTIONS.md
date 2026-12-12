@@ -81,3 +81,8 @@ Other predictions:
 - Q1: rung 1 runs at 0.74 to 0.80 of rung 0. The count and the bytes match. The gloo criterion cannot be checked between the Macs: the gloo half hangs there (found tonight, before this section).
 - Q2: the time per all-reduce of rung 5 (mixed) is lower than that of rung 3 (two Macs), because the mixed pair has the faster link tonight. So mixing CUDA and MPS does not show as a cost.
 - Q4: TP is network bound on every Wi-Fi rung: the floor is more than half of the step.
+
+### Rung 3, changed at 20:20, before any rung 3 run computed a token
+
+The equal shares failed at shipping: the Air's disk has 5.6 GB free and its half needs 7.6 GB of new slices (`PRE_r3_tp2_m5_air`, `V3_r3_tp2_m5_air_tl_r1` and `_tl_r2`, all ended before the ranks were ready). So the disk forces the shares: the M5 holds 21 of 28 and the Air 7 of 28, which is the slice the Air already holds from session 11. Run ids `V3_r3_tp2_m5_air_21_7_*`.
+The prediction of the row stays: decode step 600 to 1300 ms, 0.64 to 1.45 tokens per second. The rank on the critical path is now the M5 (three quarters of every layer, about 116 ms per step back to back) and not the Air.
