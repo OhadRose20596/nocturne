@@ -113,6 +113,7 @@ Format: `- [tag] Title — why it matters for us. URL`
 - [should] **vLLM, distributed inference (`--tensor-parallel-size`)**: a reference tensor parallel implementation on GPUs of one machine. The NVLink script of session 14 (`experiments/session14_trust/nvlink_reference/`, not run) compares our TP2 with it on the same model. Check the flag with `vllm serve --help` on the machine first. https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html
 - [must] **Okabe and Ito, Color Universal Design (the eight color set)**: a palette chosen so that readers with the common color vision deficiencies can tell the colors apart. Session 14 takes the request colors from it. https://jfly.uni-koeln.de/color/
 - [must] **Machado, Oliveira and Fernandes 2009, "A Physiologically-based Model for Simulation of Color Vision Deficiency"**: the 3 by 3 matrices on linear RGB that simulate protanopia, deuteranopia and tritanopia. `nocturne/engines/torch_tp/palette_check.py` applies them (severity 1.0) and measures the difference between neighbours, with no package to install. https://www.inf.ufrgs.br/~oliveira/pubs_files/CVD_Simulation/CVD_Simulation.html
+- [should] **Chrome, headless mode (`--headless --screenshot --window-size`)**: renders a local page to a PNG file with no window. Session 14 part 2 uses it for the two timeline pictures of `experiments/session14_trust/FOR_CHEN.md`, so both come from the same page code at the same size. https://developer.chrome.com/docs/chromium/headless
 
 ---
 
