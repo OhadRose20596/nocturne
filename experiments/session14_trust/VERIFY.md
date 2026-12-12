@@ -758,4 +758,22 @@ Per benchmark, in the order they ran: 0.5B bf16 8.2 s, 1.5B bf16 8.2 s, 32B Q6_K
 
 State after it: `python -m nocturne.registry state` says `m5: fresh`, 12 profiles, the device summary, 0 owed. Every new record holds the compute code hash `dad1580611c2`, the device `mps` and the thread count 4 (the count torch reports on this machine).
 
-Found while it ran, not fixed: the order of the benchmarks is still the order by bytes, with the 92 s benchmark third. Section 2 says the order was changed to the rates of the device summary. The code does that only when the summary holds every stored type of every shape. The 0.5B Q4_K_M shape holds a Q5_0 tensor, the summary has no Q5_0 rate, and `enroll.cheapest_first` then orders the whole catalog by bytes. With the whole catalog (`--budget-s 0`) the order changes nothing. With the default budget of 300 s it decides which benchmarks stay owed.
+Found while it ran, and fixed after it (section 21.6): the order of the benchmarks is still the order by bytes, with the 92 s benchmark third. Section 2 says the order was changed to the rates of the device summary. The code does that only when the summary holds every stored type of every shape. The 0.5B Q4_K_M shape holds a Q5_0 tensor, the summary has no Q5_0 rate, and `enroll.cheapest_first` then orders the whole catalog by bytes. With the whole catalog (`--budget-s 0`) the order changes nothing. With the default budget of 300 s it decides which benchmarks stay owed.
+
+### 21.6 The order of the fixed test, fixed (2026-12-12, on Ohad's word)
+
+`enroll.cheapest_first` now prices a stored type the summary did not measure at the rate of its stand-in (`enroll.stand_in`): the measured type of its own family, plain or quantized, nearest in bits per weight. For Q5_0 on the M5 that is Q5_K. A quantized type never takes a plain rate. When the summary holds no type of the family, the whole catalog is ordered by bytes, as before. The stand-in prices the order only. The profile itself is measured.
+
+Check against the real registry, read only: with the device summary of section 21.5 the new order of the 12 shapes is exactly the order of their measured benchmark times (8.2, 8.2, 10.0, 13.1, 20.6, 38.7, 60.1, 92.4, 124.5, 144.7, 247.7, 322.0 s). By these times a first enroll with the default budget of 300 s would run the device summary (70 s) and then the eight cheapest shapes: the eighth starts at about 229 s and ends at about 321 s, and no benchmark starts after 300 s. The four longest stay owed (7B, 14B and 32B Q4_K_M, 32B Q5_K_M). That is worked out from the times above, not run. The M5 was not enrolled again for this: nothing it measured depends on the order.
+
+The same function orders the items of an agent host (`tracker/app.py`), so both enroll paths have the fix.
+
+| check | result |
+|---|---|
+| new test | `test_a_stored_type_the_summary_did_not_measure_is_priced_by_its_stand_in_and_the_rate_order_holds` (`tests/tracker/test_registry.py`) |
+| mutation check | 65 of 65 caught (`mutation_review.json`; three new mutations of the stand-in rule) |
+| repository Python | 524 passed, 18 skipped |
+| engine Python | 954 passed, 11 skipped |
+| hashes | unchanged: `registry/enroll.py` is in none of the three, so no host owes anything new for this |
+
+One more thing changed. `test_an_order_is_never_run_twice` (part 0) failed once in a repository suite run that shared the machine with the mutation check, and passed five times alone. The agent posts the result of an order first and clears the order from its running set after it. The test read the set at once. It now waits up to 5 s for the set to clear. The agent code is unchanged.

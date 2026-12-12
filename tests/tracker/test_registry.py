@@ -263,6 +263,23 @@ def test_the_order_goes_by_the_summary_rates_where_the_host_has_them_and_by_memo
     assert enroll.cheapest_first([]) == [] and enroll.cheapest_first([], summary) == []
 
 
+def test_a_stored_type_the_summary_did_not_measure_is_priced_by_its_stand_in_and_the_rate_order_holds():
+    """The 0.5B Q4_K_M shape holds a Q5_0 tensor and the summary has no Q5_0 rate: on 2026-12-12 that put the whole
+    catalog of the M5 back in the memory order."""
+    measured = {t: {"ns_per_weight": 0.6, "layer_ms": 0.3} for t in ("Q4_K", "Q5_K", "Q6_K", "Q8_0")}
+    summary = {"types": dict(measured, BF16={"ns_per_weight": 0.02, "layer_ms": 0.1})}
+    assert enroll.stand_in("Q5_0", summary["types"]) == "Q5_K" and enroll.stand_in("Q4_0", summary["types"]) == "Q4_K"
+    assert enroll.stand_in("Q5_0", {"BF16": {}}) is None and enroll.stand_in("BF16", measured) is None        # never across the two families
+    assert enroll.stand_in("Q5_0", {"Q4_K": {}, "Q6_K": {}}) == "Q4_K"                                       # 1.0 bit away, Q6_K is 1.06
+    items = [{"shape_key": "PLAIN_BIG", "mode": "default", "shape": a_shape(3584, 18944, 28, 4)},
+             {"shape_key": "QUANT_SMALL", "mode": "default", "shape": a_shape(q="Q5_0")}]
+    assert [i["shape_key"] for i in enroll.cheapest_first(items)] == ["QUANT_SMALL", "PLAIN_BIG"]
+    assert [i["shape_key"] for i in enroll.cheapest_first(items, summary)] == ["PLAIN_BIG", "QUANT_SMALL"]
+    slow_q5 = {"types": dict(summary["types"], Q5_K={"ns_per_weight": 6.0, "layer_ms": 0.3})}                # the stand-in's own rate is the one used
+    both = items + [{"shape_key": "QUANT_Q4", "mode": "default", "shape": a_shape(q="Q4_K")}]
+    assert [i["shape_key"] for i in enroll.cheapest_first(both, slow_q5)] == ["PLAIN_BIG", "QUANT_Q4", "QUANT_SMALL"]
+
+
 def test_enroll_stops_starting_benchmarks_after_its_budget_and_says_what_is_left(reg, monkeypatch):
     monkeypatch.setattr(enroll, "compute_hash", lambda: COMP)
     for k, s in (("A", a_shape()), ("B", a_shape(3584, 18944, 28, 4)), ("C", a_shape(5120, 27648, 40, 8))):

@@ -15,6 +15,7 @@ F = "nocturne/registry/freshness.py"
 T = "nocturne/engines/torch_tp/timeline.py"
 P = "nocturne/placement/paths.py"
 S = "nocturne/registry/store.py"
+E = "nocturne/registry/enroll.py"
 RULES = ["tests/placement/test_registry_rules.py", "tests/tracker/test_registry.py"]
 CRIT = ["tests/bench/test_session14_measure.py"]
 PAGES = ["tests/bench/test_session14_pages.py"]
@@ -25,6 +26,9 @@ PHASE_NEW = '    return e["tokens"] == 1'
 
 # name, file, old, new, pytest args
 MUTATIONS = [
+    ("order: a stored type the summary lacks has no stand-in", E, "                r = types.get(t) or types.get(stand_in(t, types))\n", "                r = types.get(t)\n", RULES),
+    ("order: a stand-in may come from the other family", E, "    same = [m for m in types if (m in PLAIN) == (t in PLAIN)]\n", "    same = list(types)\n", RULES),
+    ("order: the stand-in is the farthest in bits", E, "    return min(same, key=lambda m: (abs(bits(m) - bits(t)), m)) if same else None\n", "    return max(same, key=lambda m: (abs(bits(m) - bits(t)), m)) if same else None\n", RULES),
     ("stale: a record with no compute code hash is fresh", F, "        if not have:\n", "        if False:\n", RULES),
     ("stale: another compute code hash is fresh", F, "        elif have != compute_sha256:\n", "        elif False:\n", RULES),
     ("stale: a torch change is not seen", F, 'str(inv["torch"]) != str(rec["torch"]):', 'False:', RULES),

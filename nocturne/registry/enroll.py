@@ -42,19 +42,30 @@ def on_host(peer: dict, module: str, args: list, mark: str, timeout: float = 900
     return got
 
 
+def stand_in(t: str, types: dict) -> str | None:
+    """The measured stored type whose rate prices a type the summary did not measure: the one of its own family (plain
+    or quantized) nearest in bits per weight. None: the summary measured no type of that family."""
+    from .estimate import PLAIN
+    same = [m for m in types if (m in PLAIN) == (t in PLAIN)]
+    bits = lambda x: catalog.BITS.get(x, 16.0)
+    return min(same, key=lambda m: (abs(bits(m) - bits(t)), m)) if same else None
+
+
 def cheapest_first(items: list, summary: dict | None = None) -> list:
     """The order of the fixed test: the shortest benchmark first. With the device summary of the host: by the decode
-    time of the layer kinds of the shape at the summary's rate per weight. Without one, or when it lacks a stored
-    type of some shape: by the memory the benchmark holds, which goes the same way."""
+    time of the layer kinds of the shape at the summary's rate per weight. A stored type the summary did not measure
+    takes the rate of its stand-in (`stand_in`); this prices the order only, the profile itself is measured. Without a
+    summary, or when it holds no type of the family of some stored type: by the memory the benchmark holds."""
     types = (summary or {}).get("types") or {}
 
     def by_rate(i):
         total = 0.0
         for kind in i["shape"]["kinds"]:
             for t, n in catalog.kind_params(i["shape"], kind).items():
-                if t not in types:
+                r = types.get(t) or types.get(stand_in(t, types))
+                if r is None:
                     return None
-                total += types[t]["layer_ms"] + n * types[t]["ns_per_weight"] / 1e6
+                total += r["layer_ms"] + n * r["ns_per_weight"] / 1e6
         return total
 
     by_bytes = lambda i: catalog.bench_bytes(i["shape"]) * (len(i["shape"]["kinds"]) if catalog.quantized(i["shape"]) else 1)

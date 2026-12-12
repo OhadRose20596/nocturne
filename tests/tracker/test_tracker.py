@@ -522,6 +522,9 @@ def test_an_order_is_never_run_twice(tt, tr, agent):
     agent.taken.add("abc")
     oid = tr.order("w1", "status", {"tag": "real"})
     assert tr.wait(oid, 10)["state"] == "done"
+    end = time.time() + 5                   # the agent posts the result first and clears the order after it
+    while oid in agent.running and time.time() < end:
+        time.sleep(0.01)
     assert seen == ["real"] and oid in agent.taken and oid not in agent.running
 
 
