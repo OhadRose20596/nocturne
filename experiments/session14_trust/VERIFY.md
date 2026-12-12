@@ -966,3 +966,148 @@ The gloo reference between hosts: not obtained.
 - On the Air the gloo rank listened for its pair on an IPv6 link local address of `en0` (seen with `lsof`), not on the IPv4 address of the LAN. `GLOO_SOCKET_IFNAME=en0` makes gloo take the first address of the interface. The M5 rank never completes that connection. This is how gloo picks its address on macOS, not a fault of the link: our transport ran on the same pair before and after.
 - The tool takes one interface name for both sides, so a Mac and a WSL host (whose interface has another name) cannot run the gloo half through it. The hidden rank options allow a name per side; see section 26 for the try between gtx and the Surface.
 - So the gloo row exists on loopback only (section 15: our exchange 0.052 ms, gloo 0.50 ms). The Q1 criterion "our transport within 20 percent of gloo on the same link" is not checked on a real link. Fixing the address choice is an engine change, not made during a run series.
+
+## 24. V3: the TP ladder (2026-12-12, 20:16 to 22:37)
+
+`v3_series.sh` ran the rungs in the order 3, 5, 6, 1, 0. Per rung: the floor of its links (`arpair.py`, files in `v3/`), a short cache fill run (`PRE_*`, not a result), three runs with `--timeline`, one without, the floor again. Every run: `--link-probe --warmup 1 --workload experiments/session11_measure/workload_w1.json`, one request in flight, `--reference experiments/session11_measure/runs/S1_off_r1`. Model 7B bf16. 20 runs, all completed. The table of every run is `v3/table.json` (`v3_table.py`).
+
+Not run: rung 2 (no cable), rung 4 (no pc), and one rank on gtx for rung 0 (7B bf16 plans at 15.6 GB, the card has 8 GB).
+Changed against the file: rung 3 has shares 21 and 7 of 28, not equal shares. The Air's disk had 5.6 GB free and an equal share needs 7.6 GB of new slices (the three attempts `PRE_r3_tp2_m5_air`, `V3_r3_tp2_m5_air_tl_r1`, `_tl_r2` ended at shipping; their folders are kept). Rung 5 has shares 17 and 11: gtx is held at its 6.5 GB budget.
+
+### 24.1 The table
+
+Tokens per second are for the whole workload (320 tokens, prefill included). The three numbers are the three runs with the recorder, in run order.
+
+| rung | config | tokens per second | without the recorder | decode step, ms | all-reduces per decode token | bytes per decode step | compute, sum over devices, s | compute on the critical path, s | window, s |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | one rank on the M5 | 7.85, 7.90, 7.89 | 7.87 | 125, 124, 124 | 0 | 0 | 40.8, 40.5, 40.6 | 40.8, 40.5, 40.6 | 41 |
+| 1 | TP2 on the M5, loopback (two ranks share one GPU) | 6.03, 6.04, 6.02 | 6.44 | 162, 162, 162 | 57 | 819,932 | 83.7, 83.8, 84.0 | 42.7, 42.8, 42.9 | 53 |
+| 3 | TP2 M5 and Air, Wi-Fi, shares 21 and 7 | 0.571, 0.673, 0.672 | 0.666 | 1676, 1426, 1436 | 57 | 819,932 | 201.3, 178.6, 180.2 | 148.5, 127.0, 128.2 | 560, 475, 476 |
+| 5 | TP2 M5 and gtx, Wi-Fi, shares 17 and 11 | 1.773, 1.832, 1.071 | 1.137 | 505, 497, 847 | 57 | 819,932 | 113.4, 110.0, 159.9 | 76.4, 75.2, 99.7 | 180, 175, 299 |
+| 6 | TP3 M5, gtx, Air, Wi-Fi, shares 10, 11, 7 | 0.533, 0.644, 0.586 | 0.628 | 1628, 1308, 1441 | 57 | 2,459,752 | 265.3, 218.4, 238.5 | 152.7, 116.9, 131.2 | 601, 497, 546 |
+
+- The token check passes in all 20 runs: 8 of 8 short prompts identical to the one rank reference, accuracy 1.0, criterion met. Rung 0 has a logit difference of 0.0 against the session 11 reference. In the TP rungs the long open prompts leave the reference after 24 to 76 tokens (one at token 2 in rung 6), with a largest first step logit difference of 0.31 to 0.50. That is the float32 sum of two or three partial results against one bf16 product, as in sessions 10 and 11.
+- The counts match the Megatron count: 57 all-reduces per decode token (two per layer on 28 layers, and one for the output), 116 frames and 819,932 bytes per decode step in a group of two (57 times two frames of 7192 bytes, plus the token and the logits), 2,459,752 bytes in a group of three (six frames per all-reduce).
+- Rung 5 slowed in its third run and in the run without the recorder (step 847 and 775 ms against 500). Section 24.3.
+
+### 24.2 One all-reduce, split (B5), and the floor of the link
+
+`tpcost`, decode steps, milliseconds per all-reduce. "Compute" is compute plus the device sync that ends it. "Copies" is the copy to the host, the send call and the sum with the copy back. "Wait" is the wait with data in flight plus the wait for a peer that has not sent yet. The run of each rung with the middle rate.
+
+| rung, run | rank | compute, mean | copies, mean | wait, mean | one all-reduce: median (90th percentile), mean |
+|---|---|---|---|---|---|
+| 1, `tl_r1` | M5, half | 2.11 | 0.40 | 0.16 | 1.7 (4.2), 2.7 |
+| 1, `tl_r1` | M5, half | 2.11 | 0.40 | 0.15 | 1.7 (4.2), 2.7 |
+| 3, `tl_r3` | M5, 21 of 28 | 5.88 | 1.76 | 16.92 | 15.5 (57.5), 24.6 |
+| 3, `tl_r3` | Air, 7 of 28 | 3.00 | 1.93 | 19.47 | 16.1 (59.0), 24.4 |
+| 5, `tl_r1` | M5, 17 of 28 | 3.62 | 1.25 | 3.78 | 8.0 (13.2), 8.6 |
+| 5, `tl_r1` | gtx, 11 of 28 | 2.06 | 0.61 | 5.96 | 8.1 (14.4), 8.6 |
+| 6, `tl_r3` | M5, 10 of 28 | 3.85 | 1.73 | 19.07 | 16.5 (47.5), 24.6 |
+| 6, `tl_r3` | gtx, 11 of 28 | 4.61 | 0.89 | 19.03 | 14.2 (51.0), 24.5 |
+| 6, `tl_r3` | Air, 7 of 28 | 3.00 | 1.99 | 19.53 | 14.9 (52.9), 24.5 |
+
+The floor of one exchange with our transport and no compute, measured beside each rung (ms per exchange):
+
+| pair | before rung 3 (20:16, 20:20) | after rung 3 (21:05) | before rung 5 (21:06) | after rung 5 (21:32) | before rung 6 (21:33) | after rung 6 (22:24) |
+|---|---|---|---|---|---|---|
+| M5 and Air | 16.1, 7.5 | 18.6 | | | 18.1 | 17.5 |
+| M5 and gtx | | | 4.6 | 4.7 | 4.7 | 4.4 |
+| Air and gtx | | | | | 4.7 | 7.9 |
+
+The simple model of a decode step: the compute on the critical path per decode step, plus 57 times the floor.
+
+| rung, run | critical compute per decode step, ms | floor used, ms | model, ms | measured step, ms | measured against the model | share of the step that is the floor |
+|---|---|---|---|---|---|---|
+| 3, `tl_r1` | 451 | 18.6 | 1511 | 1676 | +11 percent | 63 percent |
+| 3, `tl_r2` | 383 | 18.6 | 1443 | 1426 | -1 percent | 74 percent |
+| 3, `tl_r3` | 390 | 18.6 | 1450 | 1436 | -1 percent | 74 percent |
+| 5, `tl_r1` | 229 | 4.65 | 494 | 505 | +2 percent | 52 percent |
+| 5, `tl_r2` | 227 | 4.65 | 492 | 497 | +1 percent | 53 percent |
+| 5, `tl_r3` | 299 | 4.65 | 564 | 847 | +50 percent | 31 percent |
+| 6, `tl_r1` | 452 | 18.1 (the slowest pair) | 1484 | 1628 | +10 percent | 63 percent |
+| 6, `tl_r2` | 334 | 18.1 | 1366 | 1308 | -4 percent | 79 percent |
+| 6, `tl_r3` | 374 | 18.1 | 1406 | 1441 | +2 percent | 72 percent |
+| 1, `tl_r1` | 132 | 0.052 (section 15) | 135 | 162 | +20 percent | 2 percent |
+
+- With the floor of the state the link was in, the model gives the step within 5 percent in six of the nine Wi-Fi runs and within 11 percent in eight. The ninth is the disturbed run of rung 5.
+- The M5 and Air link was in its slow state (about 18 ms) for the three runs of rung 3. The floor taken before the rung said 7.5 ms. With that number the model is 43 percent under. One floor measurement does not describe this link for the next ten minutes.
+- On loopback the 27 ms that the model misses is the copies around the all-reduce (0.40 ms times 57 is 23 ms), which the model does not hold.
+
+### 24.3 Rung 5, the two slow runs
+
+`tl_r1` and `tl_r2` (21:14 to 21:21): step 505 and 497 ms. `tl_r3` (21:21 to 21:27) and `off_r1` (21:27 to 21:33): 847 and 775 ms. The floor of the link was 4.6 ms before and 4.7 ms after, so the link did not change.
+In `tl_r3` the compute of the gtx rank per all-reduce doubled (4.03 ms against 2.06 and 1.89), its wait with data in flight rose to 7.6 ms (2.7 before), and the M5 waited 5.4 ms per all-reduce for a peer that had not sent (1.1 before). The critical path moved to gtx (59 of 100 s; 11 of 76 s in `tl_r1`). So gtx was slower as a host for about 12 minutes. The first run of rung 6 (21:38) still shows it (gtx compute 5.71 ms per all-reduce against 3.95 in the next run).
+Cause not established. Nothing of ours ran on gtx in that time. A reading of `nvidia-smi` at 21:35 shows the card at 683 MHz of 1911 MHz in power state P5 with a rank loaded, and Windows Defender among the large processes. My reading: the Windows side was busy. It is a reading, not a measurement.
+
+### 24.4 The questions
+
+**Q1. Is our TP right?** Four criteria.
+
+- Rung 1 against rung 0: 6.03 against 7.87 tokens per second with the recorder (0.77), 6.44 against 7.87 without (0.82). The step grows from 125 to 151 ms without the recorder. Two ranks share one GPU there, so no speedup can be expected; the 26 ms are 57 all-reduces at 0.46 ms each (two copies, a send, a sum). Holds, with that cost named.
+- Outputs against the one rank reference: holds in all 20 runs (section 24.1).
+- The all-reduce count and the bytes against the Megatron count: hold.
+- Our transport within 20 percent of gloo on the same link: not checked on a real link. gloo does not complete between the two Macs (section 23.5). On loopback our exchange is 9.6 times faster than gloo's all-reduce (section 15).
+- One more check that the ladder gives: the step is the compute on the path plus 57 times the floor of the link, within 5 percent in six of the nine Wi-Fi runs. No part of the step is left without a source.
+
+**Q2. Does mixing CUDA and MPS cost?** No sign of it.
+
+- Time of one all-reduce, mean: rung 5 (M5 and gtx, mixed) 8.5 to 8.6 ms in the two undisturbed runs. Rung 3 (M5 and Air, both MPS) 24.4 to 28.7 ms. The mixed pair is the faster one, because its link is the faster one tonight (4.7 against 18 ms per exchange).
+- Take the link out: the all-reduce minus the wait is 4.9 ms on the M5 and 2.7 ms on gtx in rung 5, and 7.6 ms on the M5 and 4.9 ms on the Air in rung 3. The mixed pair has no extra term. In both cases a frame is bf16 bytes on the wire and each rank makes the sum in float32 on its own device; no tensor crosses between the two device kinds.
+- Rung 4 (two CUDA hosts) was not run, so the comparison is against one same-architecture pair, not two.
+- Ohad's claim of 2026-12-07 (the TP cost comes from mixing CUDA and MPS) does not hold in these runs. What separates the pairs is the link.
+
+**Q3. Why did TP show more compute than the whole PP run?** Rung 6, the three runs, in seconds.
+
+| part | `tl_r1` | `tl_r2` | `tl_r3` |
+|---|---|---|---|
+| compute, the sum over the three devices (what the old card showed) | 265.3 | 218.4 | 238.5 |
+| compute on the critical path (B1) | 152.7 | 116.9 | 131.2 |
+| so counted more than once in the sum | 112.6 | 101.5 | 107.3 |
+| of the critical path: prefill | 12.9 | 13.7 | 15.6 |
+| of the critical path: decode, 309 steps | 139.8 | 103.2 | 115.6 |
+| decode, a: each rank's share of what one machine needs for the step (44 ms per step) | 13.7 | 13.7 | 13.7 |
+| decode, b: a slice costs more than its share, back to back (B6: about 84 ms per step for the slowest rank, so 40 ms more) | 12.4 | 12.4 | 12.4 |
+| decode, c: the device syncs the recorder adds (B4: at most 0.18 ms per all-reduce, measured on loopback) | at most 3.2 | at most 3.2 | at most 3.2 |
+| decode, d: bf16 on gtx (section 23.4) | 0 | 0 | 0 |
+| decode, e: what is left | 110.5 | 73.9 | 86.3 |
+
+- Rows a and b are estimates from the profiles and from B6, not from the run: one machine needs 124.5 ms per step (rung 0), so the M5's 10 of 28 is 44 ms; back to back the slowest rank at its share needs about 84 ms per step (the Air at a quarter, about 3.0 ms per layer with the all-reduce work).
+- What is left is the largest part: 74 to 111 s of 117 to 153 s. It is compute that takes longer because the rank waits 13 to 20 ms between two pieces of about 1 ms. Per all-reduce, against the back to back time of the same slice: the M5 3.7 to 4.2 ms against 1.3 (2.8 to 3.1 times), gtx 4.0 to 5.7 against 1.4 (2.8 to 4.1 times), the Air 2.9 to 3.2 against 1.5 (2 times). The M5 with a 3.8 ms wait (rung 5, 17 of 28) is at 2.0 times its back to back time, and with a 0.16 ms wait (rung 1, a half, two ranks on the one GPU) at 1.3 times. So the slowdown grows with the wait. This is the idle gap of session 12 (`docs/PLANNER.md` section 9), here per all-reduce. The one `nvidia-smi` reading during a TP run (683 of 1911 MHz, state P5) fits a device that clocks down between the pieces.
+- So the answer to Chen has three parts. The card added ranks that work at the same time: 102 to 113 s of the sum. A slice costs more than its share: about 12 s. And the compute itself is 2 to 4 times slower when it comes in 1 ms pieces with a 15 to 20 ms wait between them: 74 to 111 s. The recorder and bf16 on gtx are small or zero.
+- Against one machine: the whole workload needs 40.6 s of compute on the M5 alone. TP3 over Wi-Fi puts 117 to 153 s of compute on the path of the same tokens.
+
+**Q4. Is TP network bound here?** Yes on every Wi-Fi rung, when no host is disturbed.
+
+- The floor of the link is 74 percent of the decode step in rung 3, 52 to 53 percent in rung 5, 72 to 79 percent in rung 6 (the last column of the model table; the first run of rungs 3 and 6 is at 63 percent).
+- The network also causes most of the rest, through the idle gap of Q3. With a floor of zero and compute back to back, the model gives about 130 to 160 ms per step, which is rung 1.
+- This is the condition under which Megatron-LM does not use TP: it keeps a TP group inside one node with a fast link.
+
+### 24.5 The recorder between machines (B4)
+
+| rung | with the recorder, three runs | without, one run | reading |
+|---|---|---|---|
+| 0 | 7.85 to 7.90 | 7.87 | no cost |
+| 1 | 6.02 to 6.04 | 6.44 | 6.4 percent, 0.18 ms per all-reduce, as in part 1 |
+| 3 | 0.571 to 0.673 | 0.666 | inside the spread |
+| 5 | 1.071 to 1.832 | 1.137 | inside the spread, which is wide because of section 24.3 |
+| 6 | 0.533 to 0.644 | 0.628 | inside the spread |
+
+Between machines the cost of the recorder cannot be told from one run without it. The loopback number bounds it: 0.18 ms of 8 to 28 ms per all-reduce, under 2.5 percent.
+
+### 24.6 Against the predictions (`PREDICTIONS.md`, commit `f686593` and the rung 3 note)
+
+| prediction | result |
+|---|---|
+| rung 3: step 600 to 1300 ms, 0.64 to 1.45 tokens per second, 10.5 to 23 ms per all-reduce | miss: 1426 to 1676 ms, 0.57 to 0.67, 24 to 29 ms. The compute on the path was 383 to 451 ms per step where I assumed 150 to 255, and the link stayed in its slow state |
+| rung 5: step 370 to 520 ms, 1.55 to 2.4 tokens per second, 6.5 to 9 ms | holds for the first two runs (497 to 505 ms, 1.77 to 1.83, 8.5 ms); the two disturbed runs are outside |
+| rung 6: step 1100 to 1700 ms, 0.5 to 0.75, 19 to 30 ms | holds (1308 to 1628 ms, 0.53 to 0.64, 22 to 28 ms) |
+| rung 1: step 150 to 176 ms, 5.7 to 6.3 with the recorder, 6.1 to 6.7 without | holds (162 ms, 6.03, 6.44) |
+| rung 0: step 120 to 132 ms, 7.5 to 8.0 | holds (124 to 125 ms, 7.85 to 7.90) |
+| the token check passes everywhere; 57 all-reduces; 0.82 MB per step in a group of two | holds |
+| the step within 25 percent of the simple model | holds with the floor measured after rung 3 and before rungs 5 and 6, in eight of nine runs. Fails with the floor measured before rung 3 |
+| compute on the path over Wi-Fi is 1.3 to 2.2 times the back to back number | miss: 2 to 4 times |
+| the recorder is inside the spread between machines | holds |
+| Q1 ratio 0.74 to 0.80 | holds (0.77) |
+| Q2: rung 5 has the lower time per all-reduce | holds |
+| Q4: the floor is more than half of the step on every Wi-Fi rung | holds except the disturbed run of rung 5 (31 percent) |
+| floor share: rung 3 65 to 85, rung 5 50 to 70, rung 6 70 to 90 percent | rung 3 63 to 74, rung 5 52 to 53 (and 31), rung 6 63 to 79 |
