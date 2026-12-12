@@ -1,0 +1,17 @@
+# Session 14 part 2, V3 rung 5: 7B bf16, one TP group of the M5 and gtx over Wi-Fi. Shares 17 and 11 of 28: gtx is held at its budget of 6.5 GB, so the memory forces unequal shares
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 11.0, gtx: 6.5}
+allow_mixed_devices: true
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50070, weight: 17}
+      - {host: gtx, device: cuda, port: 50070, weight: 11}

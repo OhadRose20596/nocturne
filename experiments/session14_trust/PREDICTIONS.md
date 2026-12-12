@@ -55,3 +55,29 @@ Known when writing: B6 on the Air and on the Surface is done (the Air inside eve
 | M5 and gtx | B7, our transport, per exchange, median | 2.5 to 7 ms | idle round trip 6.0 ms in session 12 |
 | Air and gtx | B7, our transport, per exchange, median | 3 to 8 ms | idle round trip 6.2 ms in session 12 |
 | pairs with gtx | gloo against ours | 0.8 to 2.5 times ours | as the other pairs |
+
+## V3, written 2026-12-12 20:15, before the first run of the ladder
+
+Known when writing. The floors of tonight with our transport, per exchange: M5 and gtx 4.8 ms, Air and gtx 4.7 ms, M5 and Air 16.6, 7.6 and 18.1 ms in three takes (it moves by itself). AWDL is up on both Macs: the hold-down loop is not running on the Air (it was down on the Air in sessions 11 and 12). B6 of tonight: the Air 4.72 ms per layer at share 0.5, gtx 2.73. Part 1 on the M5 loopback: one rank 7.76 tokens per second (step 126 ms), TP2 5.98 with the recorder and 6.40 without (step 163 ms). Session 11, TP3 over Wi-Fi: step 1244 to 1254 ms, 0.67 to 0.72 tokens per second.
+The simple model of a decode step: the compute on the critical path plus 57 times the floor of one exchange.
+Rung 2 (cable) and rung 4 (the pc) are not run: no cable, no pc. Rung 0 on gtx: I expect the planner to refuse it, since 7B bf16 plans at 15.6 GB and the card has 8 GB.
+Flags of every run: `--timeline --link-probe --warmup 1 --workload experiments/session11_measure/workload_w1.json`, one request in flight, `--reference` the one rank run `S1_off_r1` of session 11. Three runs per rung with the recorder, one without.
+
+| rung | config | decode step, ms | tokens per second (whole workload) | time per all-reduce, ms | share of the step that is the floor |
+|---|---|---|---|---|---|
+| 3 | TP2 M5 and Air, shares 14 and 14 | 600 to 1300, my guess 1100 | 0.64 to 1.45 | 10.5 to 23 | 65 to 85 percent |
+| 5 | TP2 M5 and gtx, shares 17 and 11 | 370 to 520 | 1.55 to 2.4 | 6.5 to 9 | 50 to 70 percent |
+| 6 | TP3 M5, gtx, Air, shares 10, 11, 7 (the session 11 file) | 1100 to 1700 | 0.5 to 0.75 | 19 to 30 | 70 to 90 percent |
+| 1 | TP2 on the M5, loopback | 150 to 176 | 5.7 to 6.3 with the recorder, 6.1 to 6.7 without | 2.6 to 3.1 | under 3 percent |
+| 0 | one rank on the M5 | 120 to 132 | 7.5 to 8.0 | none | none |
+
+Other predictions:
+
+- Every run passes the token check against the one rank reference.
+- Every TP rung has 57 all-reduces per decode token, in a group of two and in a group of three, and 0.82 MB per decode step in a group of two.
+- The measured decode step of rungs 3, 5 and 6 is within 25 percent of the simple model, with the floor measured beside the rung. For rung 6 the floor is that of the slowest pair.
+- The compute on the critical path per step over Wi-Fi is 1.3 to 2.2 times the back to back number of B6 (the idle gap of session 12).
+- The recorder: between machines the run without it is inside the spread of the three runs with it (on loopback it costs 6 percent on TP2).
+- Q1: rung 1 runs at 0.74 to 0.80 of rung 0. The count and the bytes match. The gloo criterion cannot be checked between the Macs: the gloo half hangs there (found tonight, before this section).
+- Q2: the time per all-reduce of rung 5 (mixed) is lower than that of rung 3 (two Macs), because the mixed pair has the faster link tonight. So mixing CUDA and MPS does not show as a cost.
+- Q4: TP is network bound on every Wi-Fi rung: the floor is more than half of the step.
