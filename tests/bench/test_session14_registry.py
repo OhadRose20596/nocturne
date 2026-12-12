@@ -99,7 +99,11 @@ def test_the_registry_and_the_files_give_the_same_table_and_choice_on_a_lan(tmp_
     reg = filled(tmp_path)
     got = autoplan.auto_plan(["m5", "gtx", "air"], "m7", k, registry=reg.path, checks=False, **PLAN)
     same_plan(files, got)
-    assert "sources" not in files["summary"] and "sources" not in files["profile"]          # a plan from files is the plan of before
+    fs = files["summary"]["sources"]                 # M1: a plan from two files says what each entry is; the table and the choice are as before
+    assert all(v["source"] == "file" and v["legacy"] and v["unverified"] for v in fs["hosts"].values()) and files["profile"]["sources"] == fs
+    assert all(v["legacy"] and "the path" in v["unverified"] for v in fs["links"].values())
+    assert any("a hand entry" in l and "not verified" in l for l in files["summary"]["source_lines"])
+    assert "registry" not in files["summary"]
     src = got["summary"]["sources"]
     assert {h: s["source"] for h, s in src["hosts"].items()} == {"m5": "registry", "gtx": "registry", "air": "registry"}
     assert all(s["path"] == "lan" and not s["stale"] for s in src["links"].values()) and len(src["links"]) == 6
@@ -120,7 +124,10 @@ def test_the_identity_gate_holds_for_a_host_behind_an_agent(tmp_path):
     lf = tmp_path / "links.json"
     lf.write_text(json.dumps({"links": links, "source": "a file of netlinks --out"}))
     plan = dict(PLAN, peers=AGENT_PEERS)
-    files = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(lf), **plan)
+    files = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(lf),
+                               steps=["lan", "relay"], **plan)
+    with pytest.raises(ValueError, match=r"measured on the path relay, which this run may not take \(its paths: lan\)"):      # M1
+        autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(lf), **plan)
     reg = filled(tmp_path, links, path_of)
     got = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, registry=reg.path, checks=False, steps=["lan", "relay"], **plan)
     same_plan(files, got)
@@ -237,7 +244,8 @@ def test_the_budget_of_a_cpu_host_is_its_free_ram_now_and_never_a_registry_value
 def kinds_profile(shape: dict, ns_per_weight: float, **more) -> dict:
     ks = [{"layers": k["layers"], "qtypes": k["qtypes"], "decode_ms": sum(estimate.kind_weights(shape, k).values()) * ns_per_weight / 1e6,
            "prefill_ms": 0.05} for k in shape["kinds"]]
-    return dict({"kinds": ks, "head_ms": 5.0, "embed_ms": 0.1, "step_ms": 0.4, "contention": 1.0, "time": time.time() - 60, "device": "mps"}, **more)
+    return dict({"kinds": ks, "head_ms": 5.0, "embed_ms": 0.1, "step_ms": 0.4, "contention": 1.0, "time": time.time() - 60, "device": "mps",
+                 "compute_sha256": compute_hash()}, **more)
 
 
 def test_a_missing_shape_is_estimated_and_a_host_with_nothing_is_measured_now(tmp_path):
@@ -280,8 +288,8 @@ def test_a_plan_with_an_estimate_says_so_in_its_table(tmp_path):
 
 def test_a_cpu_host_gets_every_mode_the_registry_holds(tmp_path):
     reg = Registry(str(tmp_path / "r.sqlite"))
-    reg.put_profile("s", KEY, "default", kinds_profile(SHAPE, 0.3))
-    reg.put_profile("s", KEY, "float32+chunked", kinds_profile(SHAPE, 0.2))
+    reg.put_profile("s", KEY, "default", kinds_profile(SHAPE, 0.3, device="cpu"))
+    reg.put_profile("s", KEY, "float32+chunked", kinds_profile(SHAPE, 0.2, device="cpu"))
     raw, by_mode, src = regplan.registry_profiles(reg, ["s"], {"s": "cpu"}, SHAPE, "m7", time.time(), True, None, QUIET)
     assert set(by_mode["s"]) == {("bfloat16", None), ("float32", None)} and raw["s"] is by_mode["s"][("bfloat16", None)]
     _, none, _ = regplan.registry_profiles(reg, ["s"], {"s": "cpu"}, SHAPE, "m7", time.time(), False, None, QUIET)
@@ -442,3 +450,264 @@ def test_the_summary_carries_the_share_factor_per_type_and_the_estimate_ignores_
         t.pop("shares")
     shape = prof.shape_of(Q7B)
     assert estimate.estimate(shape, a)["kinds"] == estimate.estimate(shape, b)["kinds"]
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md): a record is read only when it is a record of this run -----------------------------
+INV = {"host": "m5", "hostname": "M5-Mac", "device": "mps", "torch": "2.14.1", "torch_threads": 8, "hardware": "Apple M5"}
+
+
+def enrolled(shape: dict, ns: float, mode: tuple = ("bfloat16", None), threads=None, **more) -> dict:
+    """A profile as the fixed test writes it: every identity field, the shape key of its mode shape."""
+    ms = prof.mode_shape(shape, mode[0] if mode[0] != "bfloat16" else None, mode[1], threads)
+    return kinds_profile(shape, ns, **dict({"host": "M5-Mac", "torch": "2.14.1", "torch_threads": 8, "hardware": "Apple M5",
+                                             "shape_key": prof.shape_key(ms)}, **more))
+
+
+def one(reg, device="mps", shape=SHAPE, measure=None, peers=None, host="m5", now=None):
+    raw, by_mode, src = regplan.registry_profiles(reg, [host], {host: device}, shape, "m7", now or time.time(), True, measure, QUIET, peers=peers)
+    return raw[host], by_mode.get(host), src[host]
+
+
+def test_h1_a_record_of_another_device_shape_or_machine_is_never_read(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    reg.put_host(INV)
+    reg.put_profile("m5", KEY, "default", enrolled(SHAPE, 0.02))
+    raw, _, src = one(reg)
+    assert src == {"source": "registry", "age_s": pytest.approx(60, abs=5), "stale": [], "row": "agent", "mode": "default", "unverified": []}
+    assert freshness.source_lines({"hosts": {"m5": src}}) == ["m5: profile from the registry, 60 s old"]
+    cases = [({"device": "cpu"}, "measured on cpu, the run uses mps"),
+             ({"shape_key": "qwen2_h1536_other"}, "measured for another shape (qwen2_h1536_other)"),
+             ({"host": "Other-Mac"}, "measured on the machine Other-Mac, the host is the machine M5-Mac")]
+    for change, why in cases:
+        r2 = Registry(str(tmp_path / f"{len(why)}.sqlite"))
+        r2.put_host(INV)
+        r2._put("profile", "m5", f"{KEY}|default", enrolled(SHAPE, 0.02, **change), "agent")       # as a store of before the machine check held it
+        with pytest.raises(RuntimeError, match="no record for the shape .* on mps and nothing to estimate it from"):
+            one(r2)
+        seen = []
+        raw, _, src = one(r2, measure=lambda h: seen.append(h) or enrolled(SHAPE, 0.05, cache={"used": False}))
+        assert seen == ["m5"] and src["source"] == "fresh" and src["not_used"] == [f"the default record ({why})"], why
+        assert raw["kinds"][0]["decode_ms"] == pytest.approx(enrolled(SHAPE, 0.05)["kinds"][0]["decode_ms"])
+        assert f"not used: the default record ({why})" in freshness.source_lines({"hosts": {"m5": src}})[0]
+
+
+def test_h1_what_a_record_does_not_say_is_surfaced_and_the_record_is_still_read(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    reg.put_profile("m5", KEY, "default", kinds_profile(SHAPE, 0.02))                  # a legacy record: a device and a hash, nothing else; no inventory
+    raw, _, src = one(reg)
+    assert src["source"] == "registry" and src["stale"] == [] and src["unverified"] == ["the shape", "the machine", "torch"]
+    assert freshness.source_lines({"hosts": {"m5": src}}) == ["m5: profile from the registry, 60 s old; not verified: the shape, the machine, torch"]
+
+
+def test_h1_enrollment_runs_on_the_configured_device_with_its_threads(tmp_path):
+    from nocturne.registry import enroll
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    reg.put_shape(KEY, SHAPE, models=["m7"])
+    calls = []
+
+    def run(peer, module, args, mark, timeout):
+        calls.append((module, list(args)))
+        if module.endswith("hostside"):
+            return {"hostname": "GTX-PC", "device": "cuda:0", "backend": "cuda", "torch": "2.14.1", "torch_threads": 16, "gpu_gb": 8.0, "ram_gb": 32.0,
+                    "device_kinds": ["cuda", "cpu"]}
+        if args[0] == "summary":
+            return {"host": "GTX-PC", "device": "cpu", "types": {}, "time": time.time(), "compute_sha256": compute_hash(), "torch": "2.14.1"}
+        shape = json.loads(args[args.index("--shape") + 1])
+        return enrolled(SHAPE, 0.3, host="GTX-PC", device="cpu", torch_threads=shape.get("threads"), shape_key=prof.shape_key(shape))
+
+    peer = {"host": "gtx", "ssh": "x", "backend": "cpu", "threads": 4, "python": "/py"}
+    out = enroll.enroll_shell(reg, "gtx", peer, QUIET, run=run, contend=False)
+    devs = [a[a.index("--device") + 1] for m, a in calls if "--device" in a]
+    assert devs and set(devs) == {"cpu"} and out["summary_s"] is not None                     # never the cuda of the inventory
+    shapes = [json.loads(a[a.index("--shape") + 1]) for m, a in calls if "--shape" in a]
+    n = len(catalog.modes_for(SHAPE, "cpu"))
+    assert len(shapes) == n and all(sh["threads"] == 4 for sh in shapes)                      # every cpu mode, each with the thread count of the entry
+    assert reg.wanted("gtx", compute_hash(), device="cpu", threads=4)["items"] == []
+    assert len(reg.wanted("gtx", compute_hash(), device="cpu", threads=2)["items"]) == n      # another thread count: every record is owed again
+    assert [i["mode"] for i in reg.wanted("gtx", compute_hash())["items"]] == ["default"]      # the default device of the inventory has nothing yet
+    peers = {"peers": {"gtx": peer}}
+    raw, by_mode, src = one(reg, "cpu", peers=peers, host="gtx")
+    assert src["source"] == "registry" and src["unverified"] == [] and len(by_mode) == n
+    with pytest.raises(RuntimeError, match="measured with 4 threads, the run uses 2"):
+        one(reg, "cpu", peers={"peers": {"gtx": dict(peer, threads=2)}}, host="gtx")
+
+
+def test_h1_the_inventory_names_every_device_kind_and_the_machine_as_a_profile_does(monkeypatch):
+    import socket
+    from nocturne.net import hostside
+    monkeypatch.setattr(socket, "gethostname", lambda: "Some-Host.local")
+    inv = hostside.inventory()
+    assert inv["hostname"] == "Some-Host" and inv["torch_threads"] == torch.get_num_threads()
+    assert inv["device"].split(":")[0] == inv["device_kinds"][0] and inv["device_kinds"][-1] == "cpu"
+    src = (ROOT / "nocturne" / "net" / "hostside.py").read_text()
+    assert 'torch.xpu.is_available()' in src and '"xpu", "xpu"' in src
+
+
+def test_h2_an_estimate_rests_only_on_fresh_records_of_this_device(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    reg.put_host(INV)
+    sizes = [dict(SHAPE, hidden=h, kinds=[{"qtypes": None, "layers": [0]}], embed_qtype=None, head_qtype=None) for h in (512, 1024, 1536, 2048)]
+    plain = dict(SHAPE, kinds=[{"qtypes": None, "layers": list(range(SHAPE["n_layers"]))}], embed_qtype=None, head_qtype=None)
+    for sh in sizes:
+        reg.put_shape(prof.shape_key(sh), sh)
+        reg.put_profile("m5", prof.shape_key(sh), "default", enrolled(sh, 0.02, device="cpu", time=1.0, torch="1.0", compute_sha256="0" * 64))
+    with pytest.raises(RuntimeError) as e:
+        one(reg, shape=plain)
+    said = str(e.value)
+    assert "nothing to estimate it from" in said and "left out" in said and said.count("measured on cpu, the run uses mps") == 4
+    assert "the compute code changed" in said and "torch changed (1.0 to 2.14.1)" in said and "older than 30 days" in said
+    for sh in sizes:                                                # the same four, measured now on this device: the gate has four samples
+        reg.put_profile("m5", prof.shape_key(sh), "default", enrolled(sh, 0.02))
+    raw, _, src = one(reg, shape=plain)
+    assert src["source"] == "estimated" and src["gate"]["n"] == 4 and src["gate"]["ok"] and src["stale"] == [] and "left_out" not in src
+    reg.put_profile("m5", prof.shape_key(sizes[0]), "default", enrolled(sizes[0], 0.2, torch="2.13.0"))     # one of them goes stale: it leaves both sets
+    raw, _, src = one(reg, shape=plain)
+    assert src["gate"]["n"] == 3 and list(src["left_out"]) == [prof.shape_key(sizes[0])] and src["left_out"][prof.shape_key(sizes[0])] == ["torch changed (2.13.0 to 2.14.1)"]
+    assert "left out of the estimate: " + prof.shape_key(sizes[0]) in freshness.source_lines({"hosts": {"m5": src}})[0]
+
+
+def test_h2_a_device_summary_of_another_device_gives_no_estimate(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    reg.put_host(INV)
+    reg.put_device_summary("m5", {"host": "M5-Mac", "device": "cuda:0", "torch": "2.14.1", "compute_sha256": compute_hash(), "time": time.time(), "types": {}})
+    with pytest.raises(RuntimeError, match=r"left out: the device summary \(measured on cuda, the run uses mps"):
+        one(reg)
+
+
+def test_h3_the_source_is_the_record_of_the_mode_that_won(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    inv = dict(INV, host="s", hostname="Surface", device="cpu")
+    reg.put_host(inv)
+    cpu = dict(host="Surface", device="cpu")
+    reg.put_profile("s", KEY, "default", enrolled(SHAPE, 0.3, **cpu))
+    reg.put_profile("s", KEY, "float32+chunked", enrolled(SHAPE, 0.01, ("float32", None), torch="2.13.0", compute_sha256="0" * 64, **cpu))
+    raw, by_mode, src = one(reg, "cpu", host="s")
+    assert set(by_mode) == {("bfloat16", None)}                    # a stale record of another mode does not compete with a fresh default
+    assert src["not_used"] == ["the float32+chunked record (stale: the compute code changed; torch changed (2.13.0 to 2.14.1))"] and src["stale"] == []
+    reg.put_profile("s", KEY, "float32+chunked", enrolled(SHAPE, 0.01, ("float32", None), time=time.time() - 7200, **cpu))      # fresh, two hours old
+    peers = {"models": PEERS["models"], "peers": {"s": {"host": "s", "backend": "cpu", "mem_gb": 128, "python": sys.executable, "bind": "127.0.0.1"}}}
+    out = autoplan.auto_plan(["s"], "m7", 1, registry=reg.path, checks=False, **dict(PLAN, peers=peers, budgets={"s": 100.0}))
+    assert out["summary"]["modes"]["s"]["chosen"] == ["float32", None]
+    got = out["summary"]["sources"]["hosts"]["s"]
+    assert got["mode"] == "float32+chunked" and got["age_s"] == pytest.approx(7200, abs=10) and got["stale"] == []
+    assert out["summary"]["source_lines"] == ["s: profile in the mode float32+chunked from the registry, 2 hours old"]
+    assert set(got["modes"]) == {"default", "float32+chunked"}
+    reg.put_profile("s", KEY, "default", enrolled(SHAPE, 0.3, torch="2.13.0", **cpu))        # the default is stale: every mode competes, the line names the winner
+    reg.put_profile("s", KEY, "float32+chunked", enrolled(SHAPE, 0.01, ("float32", None), time=time.time() - 40 * 86400, **cpu))
+    out = autoplan.auto_plan(["s"], "m7", 1, registry=reg.path, checks=False, **dict(PLAN, peers=peers, budgets={"s": 100.0}))
+    assert out["summary"]["source_lines"] == ["s: profile in the mode float32+chunked from the registry, 40 days old; stale: older than 30 days"]
+
+
+def test_m3_a_cache_hit_is_not_measured_now(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    day_old = enrolled(SHAPE, 0.05, time=time.time() - 86400, cache={"used": True, "path": "/home/x/.nocturne/profile/m5/k.json"})
+    raw, _, src = one(reg, measure=lambda h: day_old)
+    assert src["source"] == "cache" and src["age_s"] == pytest.approx(86400, abs=10) and src["file"].endswith("k.json")
+    line = freshness.source_lines({"hosts": {"m5": src}})[0]
+    assert line.startswith("m5: profile from the cache file of this machine, 24 hours old (no record and no estimate") and "measured now" not in line
+    assert regplan.measured_source(enrolled(SHAPE, 0.05, cache={"used": False}), time.time())["source"] == "fresh"
+    assert reg.host_profiles("m5")[(KEY, "default")]["time"] == day_old["time"]             # the registry keeps the time of the measurement
+
+
+def test_m2_m16_a_new_shape_joins_the_catalog_before_anything_is_asked_and_no_checks_measures_nothing(tmp_path):
+    reg = Registry(str(tmp_path / "r.sqlite"))
+    asked = []
+
+    def measure(h):
+        asked.append(sorted(reg.shapes()))
+        raise RuntimeError("the agent of m5 gave no profile")
+
+    with pytest.raises(RuntimeError, match="gave no profile"):
+        one(reg, measure=measure)
+    assert asked == [[KEY]] and KEY in reg.shapes()                 # the order of an agent is built from the catalog: the shape is there, also after the failure
+    peers = {"models": PEERS["models"], "peers": {"far": {"host": "far", "agent": True, "backend": "cuda", "mem_gb": 12.0, "python": "python3", "bind": "10.9.0.2"},
+                                                  "m5": PEERS["peers"]["m5"]}}
+    called = []
+    import nocturne.engines.torch_tp.autoplan as ap
+    orig = ap.measure_profiles
+    ap.measure_profiles = lambda *a, **k: called.append(a) or {}
+    try:
+        for hosts in (["m5"], ["m5", "far"]):
+            with pytest.raises(RuntimeError, match=r"no record for the shape .*python -m nocturne.registry enroll"):
+                autoplan.auto_plan(hosts, "m7", 1, registry=str(tmp_path / "empty.sqlite"), checks=False, **dict(PLAN, peers=peers, budgets={"m5": 20.0, "far": 10.0}))
+    finally:
+        ap.measure_profiles = orig
+    assert called == []
+
+
+def test_h4_the_plan_reads_the_path_the_pair_may_take_now(tmp_path):
+    reg = filled(tmp_path)                                          # LAN rows for every pair, 10 minutes old
+    for a, b in (("m5", "gtx"), ("gtx", "m5"), ("air", "gtx"), ("gtx", "air")):
+        reg.put_link(a, b, {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": time.time() - 300}, path="relay")
+    steps = ["lan", "relay"]
+    links, src = regplan.registry_links(reg, ["m5", "gtx", "air"], PEERS, steps, time.time())
+    assert {s["path"] for s in src.values()} == {"lan"}             # three LAN hosts of peers.yaml: one home
+    reg.put_host({"host": "gtx", "hostname": "far", "observed": "93.184.216.34"}, source="agent")     # gtx left: it announces from another home
+    links, src = regplan.registry_links(reg, ["m5", "gtx", "air"], AGENT_PEERS, steps, time.time())
+    assert {k: s["path"] for k, s in src.items() if "gtx" in k} == {k: "relay" for k in src if "gtx" in k} and src["m5 -> air"]["path"] == "lan"
+    assert links["m5 -> gtx"]["mb_per_s"] == 2.0 and src["m5 -> gtx"]["note"] == "not on lan: the two hosts are not in one home now"
+    assert "m5 - gtx: relay link from the registry, 5 minutes old; not on lan: the two hosts are not in one home now" in freshness.source_lines({"links": src})
+    with pytest.raises(RuntimeError, match="no link record on the paths lan for m5 -> gtx"):
+        regplan.registry_links(reg, ["m5", "gtx"], AGENT_PEERS, ["lan"], time.time())
+    reg.put_host({"host": "gtx", "hostname": "far", "observed": "192.168.1.30"}, source="agent")      # back in the tracker's home
+    assert regplan.registry_links(reg, ["m5", "gtx"], AGENT_PEERS, steps, time.time())[1]["m5 -> gtx"]["path"] == "lan"
+    assert regplan.homes(["m5", "gtx", "pc"], AGENT_PEERS, reg) == {"m5": "tracker-lan", "gtx": "tracker-lan", "pc": "tracker-lan"}
+
+
+def test_h4_a_probe_that_fails_on_a_path_is_kept_and_that_path_is_not_read(tmp_path):
+    reg = filled(tmp_path)
+    reg.put_host({"host": "gtx", "hostname": "far", "observed": "192.168.1.30"}, source="agent")
+    for a, b in (("m5", "gtx"), ("gtx", "m5")):
+        reg.put_link(a, b, dict(LINKS[f"{a} -> {b}"], time=time.time() - 7 * 3600), path="lan")        # old: the pair is probed again
+        reg.put_link(a, b, {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": time.time() - 7 * 3600}, path="relay")
+    calls, io = stand_ins(reg)
+
+    def probe(a, b):                                                # the prober of an agent pair: lan gave no link, relay did
+        calls["probe"].append((a, b))
+        for x, y in ((a, b), (b, a)):
+            reg.put_link(x, y, {"rtt_ms": 31.0, "mb_per_s": 2.5, "time": time.time()}, path="relay", source="request")
+        return {"by_path": {f"{a} -> {b}": {"relay": {}}}, "failed": {(a, b, "lan"): "timed out"}}
+
+    out = regplan.request_checks(["m5", "gtx"], AGENT_PEERS, reg, "m5", ["lan", "relay"], QUIET, **dict(io, probe=probe))
+    row = out["pairs"]["m5 - gtx"]
+    assert calls["probe"] == [("m5", "gtx")] and row["probed"] is True and row["failed"] == {"lan": "timed out"}
+    links, src = regplan.registry_links(reg, ["m5", "gtx"], AGENT_PEERS, ["lan", "relay"], time.time(), out)
+    assert src["m5 -> gtx"]["path"] == "relay" and links["gtx -> m5"]["mb_per_s"] == 2.5 and src["m5 -> gtx"]["note"] == "not on lan: a probe just now gave no link"
+    nothing = lambda a, b: {"by_path": {}, "failed": {(a, b, "lan"): "timed out", (a, b, "relay"): "the relay did not pair"}}  # noqa: E731
+    reg2 = filled(tmp_path / "x") if (tmp_path / "x").mkdir() is None else None
+    reg2.put_host({"host": "gtx", "hostname": "far", "observed": "192.168.1.30"}, source="agent")
+    reg2.put_link("m5", "gtx", dict(LINKS["m5 -> gtx"], time=time.time() - 7 * 3600), path="lan")
+    out = regplan.request_checks(["m5", "gtx"], AGENT_PEERS, reg2, "m5", ["lan", "relay"], QUIET, **dict(stand_ins(reg2)[1], probe=nothing))
+    row = out["pairs"]["m5 - gtx"]
+    assert row["probed"] is False and "no path gave a link: lan: timed out; relay: the relay did not pair" == row["error"]
+    assert "Links probed again" not in " ".join(__import__("nocturne.registry.checks", fromlist=["notes"]).notes(out["hosts"], out["pairs"]))
+    with pytest.raises(RuntimeError, match="no link record on the paths lan,relay for m5 -> gtx, gtx -> m5"):
+        regplan.registry_links(reg2, ["m5", "gtx"], AGENT_PEERS, ["lan", "relay"], time.time(), out)
+
+
+def test_m1_a_file_wins_and_is_held_to_the_identity_rule_and_to_the_paths_of_the_run(tmp_path):
+    now = time.time()
+    ok = regplan.file_profile_source(enrolled(SHAPE, 1.0), "f.json", "m5", "mps", SHAPE, now, INV, {})
+    assert ok["source"] == "file" and ok["stale"] == [] and ok["unverified"] == [] and 50 < ok["age_s"] < 70 and "legacy" not in ok
+    old = regplan.file_profile_source(enrolled(SHAPE, 1.0, compute_sha256="0" * 64, time=now - 40 * 86400), "f.json", "m5", "mps", SHAPE, now, None, {})
+    assert old["stale"] == ["the compute code changed", "older than 30 days"] and old["unverified"] == ["the machine", "torch"]
+    for device, entry, why in (("cuda:0", enrolled(SHAPE, 1.0), "measured on mps, the run uses cuda"),
+                               ("mps", enrolled(prof.shape_of(Q15B), 1.0), "measured for another shape"),
+                               ("mps", enrolled(SHAPE, 1.0, host="Other-Mac"), "measured on the machine Other-Mac")):
+        with pytest.raises(ValueError, match=f"the profile of m5 in the file f.json is not a profile of this run \\({why}"):
+            regplan.file_profile_source(entry, "f.json", "m5", device, SHAPE, now, INV, {})
+    hand = regplan.file_profile_source(HAND["m5"], "f.json", "m5", "mps", SHAPE, now, INV, {})
+    assert hand["legacy"] and hand["unverified"] and hand["stale"] == []
+    links = {"m5 -> gtx": {"rtt_ms": 1.0, "mb_per_s": 100.0, "path": "relay", "time": now - 60}, "gtx -> m5": {"rtt_ms": 1.0, "mb_per_s": 100.0}}
+    src = regplan.file_link_sources(links, "l.json", ["lan", "relay"], now)
+    assert src["m5 -> gtx"]["path"] == "relay" and src["m5 -> gtx"]["stale"] == [] and "legacy" not in src["m5 -> gtx"]
+    assert src["gtx -> m5"]["legacy"] and src["gtx -> m5"]["unverified"] == ["the path", "the time it was measured"]
+    with pytest.raises(ValueError, match="the link m5 -> gtx in the file l.json was measured on the path relay, which this run may not take"):
+        regplan.file_link_sources(links, "l.json", ["lan"], now)
+    lines = freshness.source_lines({"hosts": {"m5": old, "gtx": hand}, "links": src})
+    assert lines[0].startswith("m5: profile from the file f.json, 40 days old; stale: the compute code changed; older than 30 days; not verified: the machine, torch")
+    assert lines[1].startswith("gtx: profile from the file f.json, a hand entry; not verified:")
+    assert "m5 -> gtx: relay link from the file l.json" in lines[2] and "from before the paths; not verified: the path" in lines[3]
+    (tmp_path / "p.json").write_text(json.dumps({"hosts": {h: enrolled(SHAPE, 1.0, device="cpu") for h in ("m5", "gtx", "air")}}))
+    with pytest.raises(ValueError, match="the profile of m5 in the file .*p.json is not a profile of this run"):      # a plan with both files has no registry
+        autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(tmp_path / "p.json"), links_file=str(S12 / "links_s11.json"), **PLAN)

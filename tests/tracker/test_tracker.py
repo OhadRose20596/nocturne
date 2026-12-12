@@ -591,3 +591,25 @@ def test_only_the_two_generated_pages_of_a_run_are_served(tt, tmp_path, monkeypa
         for name in ("extra.html", "timeline.html", "from_guest", "record.json", "from_guest%2Frun_card.html"):
             assert c.get(tt.url + f"/view/files/s/r1/{name}").status_code == 404, name
         assert c.get(tt.url + "/view/files/s/r2/run_card.html").status_code == 404
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md), H5 ------------------------------------------------------------------------------
+def test_h5_a_name_enrolled_over_ssh_is_not_given_to_an_agent_of_another_machine(tt, tr):
+    tt.st.reg.put_host({"host": "gtx", "hostname": "DESKTOP-A", "device": "cuda:0"}, source="enroll")       # a LAN enroll on the tracker host
+    inv = lambda name: {"host": "gtx", "agent_version": 1, "inventory": {"hostname": name, "device": "cpu"}, "addrs": {}}  # noqa: E731
+    with pytest.raises(TrackerError, match="409.*belongs to another machine") as e:
+        tr.announce(inv("LAPTOP-B"))
+    assert "DESKTOP-A" not in str(e.value) and "gtx" not in tt.st.keys                       # the machine name stays on the tracker; the name got no key
+    assert tt.st.reg.hosts()["gtx"]["hostname"] == "DESKTOP-A" and "gtx" not in tt.st.live
+    assert tr.announce(inv("desktop-a"))["ok"]                                              # the same machine may also join through its agent
+    prof = {"host": "gtx", "shape_key": "s", "profile": {"host": "LAPTOP-B", "decode_ms": 1.0}}
+    with httpx.Client(trust_env=False) as local:                                             # the tracker host itself, with no worker key
+        assert local.post(tt.url + "/api/registry/profile", json=prof).status_code == 409
+        assert local.post(tt.url + "/api/registry/device", json={"host": "gtx", "summary": {"host": "LAPTOP-B"}}).status_code == 409
+        ok = dict(prof, profile={"host": "DESKTOP-A", "decode_ms": 1.0})
+        assert local.post(tt.url + "/api/registry/profile", json=ok).status_code == 200      # the operator's import path stays
+    assert tt.st.reg.host_profiles("gtx")[("s", "default")]["host"] == "DESKTOP-A"
+    assert tr.release_name("gtx")["released"] is True and tt.st.reg.machine_of("gtx") is None
+    other = Tracker("127.0.0.1", tt.port, key="ef" * 32)
+    assert other.announce(inv("LAPTOP-B"))["ok"] and tt.st.reg.machine_of("gtx") == "LAPTOP-B"   # released by the operator: the name moves
+    other.close()

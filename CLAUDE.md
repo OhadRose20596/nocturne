@@ -33,7 +33,7 @@ nocturne/     Python package (O5): requester/ (stub)
   registry/              append-only SQLite store of hosts, profiles, device summaries and links per (pair, path) (store.py; docs/PLANNER.md section 13)
                          freshness (pure: when a record is stale), estimate (pure: a profile for a shape not measured, the gate per family), checks (pure: what still
                          runs at request time), catalog (the shapes every host profiles), enroll (the fixed test: over ssh for a LAN host, by the agent's order for an agent host)
-                         python -m nocturne.registry state | import-cache | enroll HOST | check; the catalog is written by python -m nocturne.engines.torch_tp.autoplan catalog
+                         python -m nocturne.registry state | import-cache | enroll HOST | release HOST | check; the catalog is written by python -m nocturne.engines.torch_tp.autoplan catalog
   net/                   runs over the internet: ladder, handshake (pure), connector, relay, orders (pure), portmap (UPnP, NAT-PMP), client,
                          netrun (the operator of hybrid_run --tracker), netlinks (link profile per path type), pathrec and shipview (pure), linkprobe, hostside
   placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md

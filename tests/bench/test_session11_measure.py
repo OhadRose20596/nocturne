@@ -400,7 +400,7 @@ def test_the_head_reader_stamps_the_frame_when_it_is_off_the_socket():
         before = recorder.now_ns()
         a.send(transport.KIND_HEAD, aux0=5, aux1=6)
         time.sleep(0.2)                                                  # the scheduler is busy with a step meanwhile
-        sp, nbytes, frame, t_read = reader.q.get(timeout=5)
+        sp, nbytes, frame, t_read, t_head = reader.q.get(timeout=5)
         taken = recorder.now_ns()
     finally:
         reader.stop()
@@ -437,6 +437,7 @@ def test_head_waits_of_a_run_with_slots_end_before_the_next_span_of_their_reques
     assert part["exact"] and part["unmatched_links"] == []
     waits = [e for e in run["ranks"][0]["events"] if e["kind"] == "recv_wait" and e["ch"] == recorder.CH_CTL]
     assert waits and all(e["t1"] >= e["t0"] for e in waits)
+    assert all(e["r0_at"] <= e["t1"] and e["t0"] <= e["r0"] <= e["t1"] for e in waits), "the reader gives every head frame the start of its read (M9)"
     ends = sorted(e["t1"] for e in waits)
     assert ends == [e["t1"] for e in waits], "the reader's stamps keep the order of the socket"
 
@@ -449,7 +450,7 @@ def test_the_scheduler_ends_a_head_wait_at_the_readers_stamp(tiny4, tmp_path, mo
             assert stamp is True, "with a recorder the scheduler asks the reader for the read time"
             super().__init__(links, decode, stamp)             # no head frame can come before the first step is sent
             put = self.q.put
-            self.q.put = lambda item, *a, **k: put((item[0], item[1], item[2], 12345 if item[0] is not None else 0), *a, **k)
+            self.q.put = lambda item, *a, **k: put((item[0], item[1], item[2], 12345 if item[0] is not None else 0, item[4]), *a, **k)
     monkeypatch.setattr(hybrid, "HeadReader", Stamped)
     specs, co, th = boot(tiny4, pp3(free_ports(8)), slots=2, timeline=True, run_dir=str(tmp_path))
     try:

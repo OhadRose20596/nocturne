@@ -8,15 +8,32 @@ MB = 1e6
 LADDER = ("lan", "mapped", "reverse", "relay")
 
 
-def pick_links(by_path: dict, steps=("lan",)) -> dict:
-    """{"a -> b": {path: link}} -> {"a -> b": link with its "path"}: for each direction the link of the path a run with
-    these steps on takes. That is the LAN link for two hosts on one LAN, else the first direct path in ladder order
-    that was measured (mapped, then reverse), else the relay link. A step that is off for the run is not looked at."""
+def pick_links(by_path: dict, steps=("lan",), lan_ok=None, skip=None) -> dict:
+    """{"a -> b": {path: link}} -> {"a -> b": link with its "path"}: the link of the path a run with these steps on
+    takes. A link of a run is one connection, so a pair has one path: the first in ladder order that is usable in
+    both directions. That is the LAN link for two hosts in one home, else the first direct path that was measured
+    (mapped, then reverse), else the relay link. A path is usable when its step is on for the run, a link record
+    exists and is not the record of a failed probe, the pair may take it now (lan_ok(a, b) is False for two hosts
+    that are not in one home: the ladder of a run skips the LAN step for them), and no probe of this plan just failed
+    on it (skip: {(a, b): steps}). A pair with no path that has both directions keeps, per direction, its first usable
+    path: the table then prints each direction."""
+    def usable(key: str, s: str) -> bool:
+        rec = (by_path.get(key) or {}).get(s)
+        if s not in steps or rec is None or rec.get("failed"):
+            return False
+        a, b = (x.strip() for x in key.split("->"))
+        if s == "lan" and lan_ok is not None and not lan_ok(a, b):
+            return False
+        return s not in ((skip or {}).get((a, b)) or (skip or {}).get((b, a)) or ())
+
     out = {}
-    for key, paths in (by_path or {}).items():
-        p = next((s for s in LADDER if s in steps and s in paths), None)
+    for key in by_path or {}:
+        a, b = (x.strip() for x in key.split("->"))
+        p = next((s for s in LADDER if usable(key, s) and usable(f"{b} -> {a}", s)), None)
+        if p is None:
+            p = next((s for s in LADDER if usable(key, s)), None)
         if p is not None:
-            out[key] = dict(paths[p], path=p)
+            out[key] = dict(by_path[key][p], path=p)
     return out
 
 
@@ -50,12 +67,17 @@ def pairs_of(stages: list, requester: str) -> list:
 
 
 def pair_table(stages: list, requester: str, links: dict) -> list:
-    """[{"a", "b", "path", "rtt_ms", "mb_per_s": [a to b, b to a], "relay_local"}] for every pair that holds a link."""
+    """[{"a", "b", "path", "paths": [a to b, b to a], "rtt_ms", "mb_per_s": [a to b, b to a], "relay_local"}] for every
+    pair that holds a link. `path` is the path of the pair; None when it has no link, "mixed" when the two directions
+    were read from different paths (each rate then belongs to its own path, `paths`)."""
     out = []
     for a, b in pairs_of(stages, requester):
         ab, ba = links.get(f"{a} -> {b}"), links.get(f"{b} -> {a}")
         v = ab or ba
-        out.append({"a": a, "b": b, "path": v.get("path") if v else None, "rtt_ms": v.get("rtt_ms") if v else None,
+        each = [ab.get("path") if ab else None, ba.get("path") if ba else None]
+        mixed = ab is not None and ba is not None and each[0] != each[1]
+        out.append({"a": a, "b": b, "path": "mixed" if mixed else (v.get("path") if v else None), "paths": each, "rtt_ms": v.get("rtt_ms") if v else None,
+                    "rtt_ms_each": [ab.get("rtt_ms") if ab else None, ba.get("rtt_ms") if ba else None],
                     "mb_per_s": [ab.get("mb_per_s") if ab else None, ba.get("mb_per_s") if ba else None],
                     "relay_local": bool(v.get("relay_local")) if v else None})
     return out
@@ -97,6 +119,10 @@ def text(pairs: list, ship: list) -> list:
         if p["path"] is None:
             out.append(f"{p['a']} - {p['b']}: no link profile")
             continue
+        if p["path"] == "mixed":            # each direction was measured on its own path: never one label over both rates
+            for (x, y), path, rate, rtt in zip(((p["a"], p["b"]), (p["b"], p["a"])), p["paths"], p["mb_per_s"], p["rtt_ms_each"]):
+                out.append(f"{x} -> {y}: {path}, " + ("?" if rate is None else f"{rate:.2f}") + " MB/s, round trip " + ("?" if rtt is None else f"{rtt:.1f}") + " ms")
+            continue
         r = " / ".join("?" if x is None else f"{x:.2f}" for x in p["mb_per_s"])
         out.append(f"{p['a']} - {p['b']}: {p['path']}" + (" (tracker on one end's host)" if p["path"] == "relay" and p["relay_local"] else "")
                    + f", {r} MB/s each way, round trip {p['rtt_ms']:.1f} ms")
@@ -109,7 +135,7 @@ def text(pairs: list, ship: list) -> list:
         else:
             out.append(f"ship to {s['host']}: {gb:.2f} GB over {s['path']} at {s['mb_per_s']:.2f} MB/s, about {_dur(s['s'])} "
                        f"(nothing when its slice cache holds them)")
-    relayed = [p for p in pairs if p["path"] == "relay"]
+    relayed = [p for p in pairs if "relay" in (p.get("paths") or [p["path"]])]
     if relayed:
         far = [p for p in relayed if not p.get("relay_local")]
         out.append(f"warning: {len(relayed)} of {len(pairs)} pairs are relayed through the tracker host: the rate above is that host's "

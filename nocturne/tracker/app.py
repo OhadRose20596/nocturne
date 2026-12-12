@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from ..net import orders as order_rules
 from ..net.ladder import address_kind
 from ..registry import compute_hash
-from ..registry.store import PATHS, Registry
+from ..registry.store import PATHS, AliasConflict, Registry
 
 POLL_S, GONE_S = 25.0, 90.0
 ORDER_KEEP_S = 3600.0
@@ -217,6 +217,12 @@ def build_app(st: State) -> FastAPI:
     async def _bad_order(request, exc):         # noqa: ARG001
         return JSONResponse({"detail": f"order refused: {exc}"}, 400)
 
+    @app.exception_handler(AliasConflict)
+    async def _other_machine(request, exc):     # noqa: ARG001 - the machine names stay on the tracker host (its log)
+        st.log(f"[tracker] refused: {exc}")
+        return JSONResponse({"detail": "this name belongs to another machine in the registry of the tracker: join under another name (--name), "
+                                       "or have the operator release it on the tracker host"}, 409)
+
     # ---- agents ------------------------------------------------------------------------------------------------------
     @app.get("/api/whoami")
     async def whoami(request: Request):
@@ -229,10 +235,11 @@ def build_app(st: State) -> FastAPI:
     async def announce(request: Request):
         b = await _json(request)
         host, observed, now = _host(b.get("host")), st.peer(request), time.time()
-        st.need_worker(request, host, enroll=True)
         addrs = b.get("addrs") if isinstance(b.get("addrs"), dict) else {}
         inv = dict(b.get("inventory") if isinstance(b.get("inventory"), dict) else {}, host=host, agent_version=b.get("agent_version"),
                    addrs=addrs, observed=observed)
+        st.reg.check_machine(host, inv.get("hostname"))         # a name enrolled over ssh is that machine's: before the name gets a key
+        st.need_worker(request, host, enroll=True)
         old = st.reg.hosts().get(host)
         if old is None or {k: v for k, v in old.items() if not k.startswith("_")} != inv:
             st.reg.put_host(inv, source="agent")
@@ -313,12 +320,17 @@ def build_app(st: State) -> FastAPI:
         if host not in st.keys:
             return {"ok": True, "released": False}
         st.need_worker(request, host)
+        if st.reg.machine_of(host):             # the worker gives the name back: another machine may take it
+            st.reg.release(host, source="leave")
         return {"ok": True, "released": st.forget(host)}
 
     @app.delete("/api/hosts/{host}/key")
     async def release_name(host: str, request: Request):
         st.need_local(request)
-        return {"ok": True, "released": st.forget(_host(host))}
+        host = _host(host)
+        if st.reg.machine_of(host):             # the name may go to another machine: its next inventory is not a conflict
+            st.reg.release(host, source="tracker")
+        return {"ok": True, "released": st.forget(host)}
 
     @app.get("/api/hosts")
     async def hosts():
@@ -414,7 +426,7 @@ def build_app(st: State) -> FastAPI:
         b = await _json(request)
         if not isinstance(b.get("profile"), dict):
             raise HTTPException(400, "profile: a dict is needed")
-        if not st.is_local(request):
+        if not st.is_local(request):            # the tracker host itself may import (the operator); the machine check holds for it too
             st.need_worker(request, _host(b.get("host")))
         rid = st.reg.put_profile(_host(b.get("host")), order_rules.tag(b.get("shape_key"), "shape key"), str(b.get("mode") or "default")[:64],
                                  b["profile"], source=f"agent@{st.peer(request)}")

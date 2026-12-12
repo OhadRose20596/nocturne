@@ -1,7 +1,11 @@
 """Session 14 part 1, pages (docs/MEASUREMENT.md section 23): the two lanes per device, the table under a timeline,
 the palette check, and no color outside palette.py. Pure: runs under either Python.
 Run: python -m pytest tests/bench/test_session14_pages.py"""
+import copy
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -58,10 +62,10 @@ def test_the_wait_before_a_read_is_split_at_the_start_of_the_send_it_waits_for()
 
 def test_a_frame_is_in_flight_from_the_end_of_the_send_call_to_the_start_of_the_read_with_the_bytes_of_both_ends():
     L = lanes(pair())
-    assert L["flights"] == [[0, 1, 10.2, 11.0, 64, 1, 0, 64], [1, 0, 30.1, 39.0, 16, 1, 0, 16]]
+    assert L["flights"] == [[0, 1, 10.2, 11.0, 64, 1, 0, 64, 0], [1, 0, 30.1, 39.0, 16, 1, 0, 16, 0]]       # the last: the start of the read was recorded
     send = next(c for c in L["comm"] if c[0] == 0 and c[1] == KIND["send"])
     read = next(c for c in L["comm"] if c[0] == 1 and c[1] == KIND["read"])
-    assert send[4:] == [1, 1, 64, 64, 0, 0] and read[4:] == [1, 0, 64, 64, 0, 0]       # request, peer, bytes, bytes at the other end, frame, step
+    assert send[4:] == [1, 1, 64, 64, 0, 0, 0] and read[4:] == [1, 0, 64, 64, 0, 0, 0]       # request, peer, bytes, bytes at the other end, frame, step, holds the read
 
 
 def test_a_run_from_before_the_read_start_has_one_block_for_the_wait_and_the_read_and_says_so():
@@ -171,3 +175,184 @@ def test_no_color_is_defined_outside_palette_py():
                 found[rel] = hits[:5]
     assert not found, found
     assert HEX.search(palette.page_css()) and len(HEX.findall((ROOT / OWN).read_text())) > 60
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md): M8, M9, M13, M15, L2, L3 ----------------------------------------------------------
+def test_m8_a_wait_with_no_clock_relation_is_one_block_and_its_frames_have_no_flight():
+    """The reviewer's case: the remote rank has no clock measurement. Before, its device was "not aligned" and still
+    showed two kinds of wait and a timed flight."""
+    run, reqs = pair(), [REQ(1, 0, 40 * MS)]
+    run["ranks"][1]["aligned"] = False
+    part = timeline.partition(run, reqs, None, intervals=True)
+    L = timeline.lanes_data(run, part, reqs)
+    assert part["no_clock_ranks"] == ["b"] and [(d["aligned"], d["split"]) for d in L["devices"]] == [(True, False), (False, False)]
+    assert L["flights"] == [] and blocks(L, 1, "wait") == [[0.0, 11.0]] and blocks(L, 0, "wait") == [[10.2, 39.0]]
+    assert not [c for c in L["comm"] if c[1] in (KIND["net_wait"], KIND["peer_wait"])]
+    assert blocks(L, 0, "send") == [[10.0, 10.2]] and L["compute"][1][1:3] == [12.0, 30.0]            # a span keeps its own length
+    assert any("no measured relation" in n and "2 frames" in n for n in L["notes"])
+    for dev in part["per_device"].values():
+        w = dev["window"]
+        assert w["no_clock_wait_ns"] == w["wait_ns"] > 0 and w["ns"]["peer_wait"] == 0 and not timeline.split_reliable(w)
+        assert w["hidden_comm_ns"] is None                           # no frame of this pair has a time in flight
+    assert all(r[4] == "not separable" for r in timeline.table_text(timeline.device_table(part))[1:])
+    run["ranks"][1]["aligned"] = True                                # with the relation the same spans split again
+    assert timeline.lanes_data(run, timeline.partition(run, reqs, None, intervals=True), reqs) == lanes(pair())
+    three = mk(("a", 0, "m5", "mps", [E("recv_wait", 0, 10 * MS, "c", 8, ch="p"), E("recv_wait", 10 * MS, 20 * MS, "b", 8, ch="g")]),
+               ("b", 1, "gtx", "cuda", [E("send", 15 * MS, 15.1 * MS, "a", 8, ch="g")]), ("c", 2, "pc", "cuda", [E("send", 5 * MS, 5.1 * MS, "a", 8, ch="p")]))
+    three["ranks"][2]["aligned"] = False                             # one peer of three without a relation: only its waits are in doubt
+    w = timeline.partition(three, [REQ(1, 0, 20 * MS)])["per_device"]["m5 mps"]["window"]
+    assert w["no_clock_wait_ns"] == 10 * MS and w["ns"]["peer_wait"] == 5 * MS and w["near_split_share_of_wait"] == 0.5
+
+
+def test_m9_every_flight_says_whether_the_start_of_its_read_was_recorded():
+    run = pair()
+    del run["ranks"][1]["events"][0]["r0"]                           # one link of a run of today: its frames were read by another thread
+    L = lanes(run)
+    assert L["has_read"] is True
+    assert L["flights"] == [[0, 1, 10.2, 12.0, 64, 1, 0, 64, 1], [1, 0, 30.1, 39.0, 16, 1, 0, 16, 0]]
+    assert any("not recorded for 1 of the frames on a -> b" in n and "part of the wait block" in n for n in L["notes"])
+    net = next(c for c in L["comm"] if c[0] == 1 and c[1] == KIND["net_wait"])
+    assert net[2:4] == [10.0, 12.0] and net[10] == 1 and all(c[10] == 0 for c in L["comm"] if c is not net)
+    old = lanes(pair(read=False))
+    assert [f[8] for f in old["flights"]] == [1, 1] and "part of the wait block" in old["notes"][0] and "data in flight" in old["notes"][0]
+    run = pair()
+    run["ranks"][1]["events"][0]["r0_at"] = 10.6 * MS                # the reader thread had the header before the scheduler asked for the frame
+    assert lanes(run)["flights"][0] == [0, 1, 10.2, 10.6, 64, 1, 0, 64, 0]
+
+
+def test_m9_the_reader_thread_gives_the_start_of_the_read_to_the_span(tmp_path):
+    from nocturne.engines.torch_tp import recorder
+    rec = recorder.Recorder("s0/0", 0, "m5", "cpu")
+    head = rec.t - 500                                                           # the header was read 500 ns before the span starts
+    rec.lap_to("recv_wait", recorder.now_ns(), "s1/0", 40, recorder.CH_CTL, head)
+    rec.lap("recv_wait", "s1/0", 40, recorder.CH_PIPE, None)
+    assert rec.ev[0][10] == head and rec.ev[1][10] is None
+    rec.write(tmp_path)
+    e = timeline.load(tmp_path)["ranks"][0]["events"][0]
+    assert e["r0_at"] == head < e["t0"] == e["r0"] <= e["t1"]                    # the block is clamped into its span, the flight is not
+
+
+def test_m15_a_row_whose_request_is_not_a_whole_number_is_refused_before_a_page_is_built(tmp_path):
+    import gzip
+    good = ["recv_wait", 10, 20, 0, 1, "s1/0", 40, 1, 0, "c", 15]
+    assert timeline.row_fault(dict(zip(timeline.COLS, good))) is None
+    assert timeline.row_fault(dict(zip(timeline.COLS, good[:10]))) is None       # a file of ten columns, from before the read start
+    for i, v, word in ((4, "<img src=x onerror=alert(1)>", "req is not a whole number"), (3, 1.5, "step"), (6, True, "bytes"), (5, 7, "peer is not text"),
+                       (1, "0", "t0_ns"), (10, "x", "r0_ns"), (0, None, "kind")):
+        bad = list(good)
+        bad[i] = v
+        assert word in timeline.row_fault(dict(zip(timeline.COLS, bad))), word
+    with gzip.open(tmp_path / "timeline_s0_0.jsonl.gz", "wt") as f:
+        f.write(json.dumps({"rank": "s0/0", "gid": 0, "host": "m5", "device": "cpu"}) + "\n" + json.dumps(good) + "\n")
+        f.write(json.dumps(good[:4] + ["<b>x</b>"] + good[5:]) + "\n")
+    with pytest.raises(ValueError, match="timeline_s0_0.jsonl.gz, event 2: req is not a whole number"):
+        timeline.load(tmp_path)
+
+
+def test_l2_a_span_of_38_ns_keeps_its_two_ends():
+    L = lanes(mk(("a", 0, "m5", "mps", [E("compute", 0, 1000), E("compute", 1_000_011, 1_000_049), E("compute", 2 * MS, 40 * MS)])))
+    assert L["compute"][1][1:3] == [1.000011, 1.000049] and L["domain"] == [0, 40.0]       # ms with six decimals: whole ns
+
+
+def test_l3_a_run_with_no_decode_step_keeps_its_table_and_shows_its_inference_window():
+    run, reqs = pair(), [REQ(1, 0, 40 * MS)]
+    for rk in run["ranks"]:
+        for e in rk["events"]:
+            e["tokens"] = 4
+    part = timeline.partition(run, reqs, None, intervals=True)
+    rows = timeline.breakdown(run, reqs)
+    assert timeline.pick_window(rows, None, None, 3) is None             # a prompt of four tokens and one step: no decode step
+    tab = timeline.table_page(timeline.device_table(part, timeline.critical_compute(run, reqs), timeline.frame_check(run)))
+    d = timeline.page_data(run, rows, timeline.summary(rows), {}, {}, {}, None, None, part, reqs, tab)
+    assert d["table"] == tab and d["lanes"]["compute"] and d["lanes"]["domain"] == [0, 40.0]
+    assert d["window"]["first_step"] is None and "no decode step" in d["window"]["scope"]
+    tpl = (Path(timeline.__file__).parent / "timeline_page.html").read_text()
+    assert tpl.index('Lanes.table($("tl-table"), D.table)') < tpl.index("No step was recorded") < tpl.index("Lanes.mount(")
+
+
+def busy():
+    """A warm-up request (0 to 1 ms), request 1 in slot 0 (2 to 40 ms, a pipeline exchange) and request 2 in slot 1,
+    whose one compute block is 4 µs: under a pixel in the whole window."""
+    wa = R0(E("recv_wait", 10.2 * MS, 40 * MS, "b", 16, step=1, ch="p"), 39 * MS)
+    a = [E("compute", 0, 1 * MS, req=0, tokens=4), E("compute", 2 * MS, 10 * MS, step=1), E("send", 10 * MS, 10.2 * MS, "b", 64, step=1, ch="p"), wa,
+         E("compute", 40 * MS, 40.004 * MS, step=2, req=2, slot=1)]
+    b = [R0(E("recv_wait", 0, 12 * MS, "a", 64, step=1, ch="p"), 11 * MS), E("compute", 12 * MS, 30 * MS, step=1), E("send", 30 * MS, 30.1 * MS, "a", 16, step=1, ch="p")]
+    run = mk(("a", 0, "m5", "mps", a), ("b", 1, "gtx", "cuda", b))
+    reqs = [REQ(0, 0, 1 * MS, warmup=True), REQ(1, 2 * MS, 40 * MS), dict(REQ(2, 40 * MS, 41 * MS), slot=1)]
+    return timeline.lanes_data(run, timeline.partition(run, reqs, None, intervals=True), reqs, window=(0, 41 * MS))
+
+
+def drawn(data, moves=(), tmp_path=None, **kw):
+    """What lanes.js draws for `data` on a canvas 1000 px wide, and the tooltip at each of `moves` (lanes_harness.js)."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("no node on this machine: the lanes are not drawn here")
+    f = tmp_path / "in.json"
+    f.write_text(json.dumps(dict({"data": data, "width": 1000, "moves": list(moves)}, **kw)))
+    r = subprocess.run([node, str(ROOT / "tests/bench/lanes_harness.js"), str(Path(timeline.__file__).parent / "lanes.js"), str(f)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-800:]
+    return json.loads(r.stdout)
+
+
+X = lambda t: 176 + t / 41 * (1000 - 176 - 14)  # noqa: E731 - the place of a time (ms) of busy() on that canvas
+
+
+def test_m13_the_lanes_draw_a_hatched_warm_up_and_name_the_request_of_a_narrow_block_and_of_a_wait(tmp_path):
+    """The canvas itself, at the zoom the page opens with: not a search for a drawing instruction in the source."""
+    L = busy()
+    assert [q[0::3] for q in L["requests"]] == [[0, 1], [1, 0], [2, 0]] and [q[4] for q in L["requests"]] == [0, 0, 1]
+    C = L["colors"]
+    out = drawn(L, [(X(40.002), 60), (X(40.002), 30), (X(0.5), 10), (X(20), 92)], tmp_path)
+    rects = [c for c in out["calls"] if c[0] == "rect"]
+    texts = [c[1] for c in out["calls"] if c[0] == "text"]
+    warm = [r for r in rects if r[1] == {"pattern": C["request"][0]}]
+    assert warm and warm[0][3] == 8 and warm[0][5] == 7, "the band of the warm-up request is hatched, in the row of slot 0"
+    assert [r for r in rects if r[1] == C["request"][2] and r[3] == 8 + 19 and r[5] == 7], "request 2 has its band in the row of slot 1"
+    assert "w0" in texts and "request 1" in texts and "request 2" not in texts and "2" not in texts       # the band and the block of request 2 are 1 px wide
+    strips = [r for r in rects if r[1] == C["request"][1] and r[5] == 3 and r[3] == 87]
+    assert len(strips) == 3 and sum(r[4] > 100 for r in strips) == 2, "the two waits of rank a carry the strip of request 1, as its read does"
+    assert texts.count("1") >= 6                                              # and its number: compute, send side, waits and reads of both ranks
+    block, band, warm_band, wait = out["tips"]
+    assert "request 2" in block and "step 2" in block and "compute" in block             # the narrow block names its request in the tooltip
+    assert band.startswith("<b>request 2</b>") and "slot 1" in band
+    assert warm_band.startswith("<b>warm-up request 0</b> (not counted)")
+    assert "request 1" in wait and "wait, the peer has not started to send" in wait
+    assert any(l.startswith("warm-up request (hatched") for l in out["legend"]) and any("its number where it fits" in l for l in out["legend"])
+
+
+def test_m15_m9_the_tooltip_writes_no_field_of_the_data_as_markup_and_says_what_a_flight_ends_at(tmp_path):
+    L = copy.deepcopy(busy())
+    send = next(c for c in L["comm"] if c[0] == 0 and c[1] == KIND["send"])
+    send[4] = send[8] = send[9] = "<img src=x onerror=alert(1)>"              # request, frame and step of a page that did not come from our loader
+    L["flights"][0][8] = 1                                                    # the start of this read was not recorded
+    L["flights"][0][5] = "<i>1</i>"
+    mid = ((X(10.2) + X(11.0)) / 2, (82 + 157) / 2)
+    out = drawn(L, [(X(10.1), 80), mid], tmp_path)
+    tip, flight = out["tips"]
+    assert "send call" in tip and "<img" not in tip and "onerror" not in tip and "request" not in tip
+    assert "frame in flight" in flight and "<i>" not in flight and "the start of this read was not recorded" in flight
+    assert ["line", [4, 3]] in out["calls"] and ["line", []] in out["calls"]                  # that flight is dashed, the other is not
+    assert any("dashed" in l for l in out["legend"])
+
+
+def test_m14_a_file_that_leads_outside_the_run_folder_is_not_opened(tmp_path):
+    import gzip
+    run, out = tmp_path / "exp" / "s" / "runs" / "R1", tmp_path / "elsewhere"
+    run.mkdir(parents=True)
+    out.mkdir()
+    row = ["compute", 0, 10, 0, 1, None, 0, 1, 0, None, None]
+    for d, name in ((run, "timeline_s0_0.jsonl.gz"), (out, "timeline_s9_9.jsonl.gz"), (out, "samples_rank_s9_9.jsonl.gz")):
+        with gzip.open(d / name, "wt") as f:
+            f.write(json.dumps({"rank": name[9:13].replace("_", "/"), "gid": 0, "host": "m5", "device": "cpu"}) + "\n" + json.dumps(row) + "\n")
+    assert len(timeline.load(run)["ranks"]) == 1 and timeline.contained(run / "timeline_s0_0.jsonl.gz", run)
+    for name in ("timeline_s9_9.jsonl.gz", "samples_rank_s9_9.jsonl.gz", "timeline_s9_9.jsonl"):       # the compressed and the plain pattern
+        link = run / name
+        link.symlink_to(out / name.replace(".jsonl", ".jsonl.gz").replace(".gz.gz", ".gz"))
+        assert not timeline.contained(link, run)
+        with pytest.raises(ValueError, match=f"{name} leads outside the run folder: not read"):
+            timeline.load(run)
+        link.unlink()
+    inner = run / "timeline_s1_0.jsonl.gz"
+    inner.symlink_to(run / "timeline_s0_0.jsonl.gz")                 # a link that stays inside the folder is read
+    assert timeline.contained(inner, run) and not timeline.contained(run / "nope" / ".." / ".." / "x", run)

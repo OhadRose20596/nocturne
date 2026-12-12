@@ -399,15 +399,16 @@ def bench(shape: dict, device: str, repeats: int = REPEATS, contend: bool = True
 
 
 def identity(device: str) -> dict:
-    """What a measurement is tied to: the host, the device and its hardware, torch, the engine hash and the compute
-    code hash (the files that set the time of a layer: nocturne/registry/freshness.py)."""
+    """What a measurement is tied to: the host, the device and its hardware, torch and its thread count as the
+    benchmark ran, the engine hash and the compute code hash (the files that set the time of a layer:
+    nocturne/registry/freshness.py)."""
     import socket
     import torch
     from ...net import code_hashes
     from ...registry import compute_hash
     from .devices import hardware_id
     return {"host": socket.gethostname().split(".")[0], "device": device, "hardware": hardware_id(device), "torch": torch.__version__,
-            "engine_sha256": code_hashes()["engine"], "compute_sha256": compute_hash(), "time": time.time()}
+            "torch_threads": torch.get_num_threads(), "engine_sha256": code_hashes()["engine"], "compute_sha256": compute_hash(), "time": time.time()}
 
 
 def _ref_shape(ref: dict, qtype: str | None, dtype: str) -> tuple:

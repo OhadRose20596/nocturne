@@ -275,7 +275,7 @@ The point that divides a wait span into `peer_wait` and `net_wait` is the start 
 - For each: ns and share of every state, the three groups, `utilization` (the compute share), and three more numbers.
 - `hidden_comm_ns`: compute time during which the device's own frames were being copied, sent or in flight. This is communication that cost the device no time. It is zero in a plain pipeline with one request at a time. It is large with `--async-send`, with several requests in flight, and in a TP group even with the options off: while one rank of a group waits, its own frame is still in flight to a rank that computes (11 percent of the window on `OVc_pair_tp2_off_r1`).
 - `wait_ns`: the two waits together. `near_split_share_of_wait`: `near_split_ns` divided by it.
-- `near_split_ns`: wait time that lies within one clock bound of its split point. The bound of a wait is the sum of the bounds of the two ranks (half the larger control link round trip of each, zero for the coordinator's rank). This part of the wait could belong to either kind of wait. A rank with no clock measurement has no bound: it counts as zero here, and the card and the report name the rank.
+- `near_split_ns`: wait time that lies within one clock bound of its split point. The bound of a wait is the sum of the bounds of the two ranks (half the larger control link round trip of each, zero for the coordinator's rank). This part of the wait could belong to either kind of wait. A rank with no clock measurement has no bound at all. Since the review of part 1 (finding M8) a wait with such a rank at either end is not split: all of it counts as near its split point, it is counted as `no_clock_wait_ns`, and it is `unsplit` wait. The card, the report and the dashboard name it.
 - `unsplit_wait_ns`: wait time on a link whose sends and receives do not match (a run that failed part way, or a file from before the channel column). It is counted as `net_wait` and the link is named in `unmatched_links`.
 - `tagged_compute_ns` (prefill and decode only): the compute time of the prefill steps, or of the decode steps, by the step tag of each compute span, wherever it falls.
 
@@ -501,6 +501,15 @@ The reason for the division: a share of the window must compare one path with on
 
 **When the segments cannot be matched.** If the ranks of a group do not have the same number of segments in a step (a run that failed part way), the stage falls back to the compute of its slowest rank in that step. That is a lower bound of the definition. The step is counted in `unmatched_steps` and the card says so.
 
+**A trace that is not complete** (the review of part 1, finding H6). The bounds above hold for a complete trace. A run folder that lost a timeline file, or holds one more than its record, can break them, so the function checks its own input and says what it found:
+
+- The run value uses the same requests above and below the line: the sum of the critical compute of the timed requests, over their mean number in flight. A request with compute spans and no time of its own (no stamp in the request list, no span on the coordinator's rank) is left out of both and listed in `untimed_requests`. Before, its compute was in the sum and its time was not in the divisor.
+- `missing_ranks`: requests for which some rank of the run recorded no span.
+- `over_window`: the value is longer than the inference window. This is checked on the value itself.
+- `incomplete` is the list of these findings as text, with `uneven_requests`, `unmatched_steps` and `over_request`. `complete` is true when the list is empty. The card, the table under a timeline and the run log print "trace not complete" with the reasons, and the value is then not a measurement of the run.
+
+**A prefill step of one token** (finding M6). A step of one token is a decode step, except the prefill of a prompt of one token and the last chunk of a longer prompt. The request list holds the prompt length, so `timeline.mark_phases` counts the tokens of the first steps of a request up to that length and marks them as prefill. Without a request list the token count decides, as before. Nothing in the trace file or on the wire changed.
+
 Limits.
 
 - A segment is as sharp as the device sync at the end of a compute span (section 16). With `--async-send` the compute thread does not wait for the device, so the segments are thread time (section 3.1).
@@ -536,13 +545,18 @@ The recorder of the sender writes the wire bytes of each frame on its send span.
 
 - `checked`: frames with both ends recorded.
 - `differ`: frames whose two byte counts are not equal. It must be 0.
+- `tags_differ`: frames whose two ends name another request or another slot. It must be 0.
 - `unpaired`: sends with no receive, or receives with no send. A run that ended in the middle of a step has some.
+- `no_bytes`: wait spans on a data socket that carry no byte count. It must be 0.
 - `bytes_sent`, `bytes_received`: per directed link and for the run.
+- `ok`: all four counts are 0.
 
 The run card prints `frames checked at both ends: N, differ: M`. A run with a difference or an unpaired frame carries a warning at the top of its card, and the record has `timeline.frames.ok` false.
 On the timeline page a send block and its receive block show the same frame number and the bytes of both ends in their tooltips.
 
-What the check can and cannot find. Both numbers come from the same header format, so a frame that was cut or doubled, a frame matched to the wrong socket, or a recorder that lost a span shows up. A payload whose bytes changed on the way and kept its length does not. TCP carries the checksum for that.
+What the check can and cannot find. Both numbers come from the same header format, so a frame that was cut or doubled, a frame matched to the wrong socket, or a recorder that lost a span shows up. A payload whose bytes changed on the way and kept its length does not. TCP carries the checksum for that. A frame that is missing at both ends, or two frames of equal size and equal tags that changed places, are not seen either: that needs a frame number from the sender, which is not on the wire (the review of part 1, finding M7; adding it changes the frame header, so it is deferred).
+
+**Which frames are checked.** A step span records the frames of a step: token, hidden state, all-reduce and head frames. The frames of setup and control (hello, plan, weights, clock, probe, metrics, ready) are outside every step span and are not checked. `timeline.counters_check` sets the count of checked frames against the counters of the transports by kind: the step kinds must equal the frames checked, and the rest is listed as out of scope. On `B4_7b_tp2_tl_r1`: 38,091 frames sent, 38,048 of step kinds and checked, 43 out of scope (hello 2, plan 1, weights 3, clock 33, metrics 2, ready 1, metrics reply 1).
 
 ## 20. The cost of the recorder (session 14)
 
@@ -560,9 +574,10 @@ The recorder takes a clock reading per span and, on a GPU rank, waits for the de
 Medians of three runs. The spread between the runs of one cell is 0.3 to 1.4 percent, so a difference under about 1 percent is not shown.
 
 - One rank and a pipeline: no cost that three runs can show, except about 1 percent on the 1.5B pipeline.
-- A TP group pays about 10 ms per decode token on both models, which is 0.17 to 0.19 ms per all-reduce (57 per token). The cost is fixed per all-reduce. Its share is 15 and 6 percent here because an all-reduce on loopback takes only 1.1 and 1.75 ms.
-- So the note of section 3 needs a second half. The sync at the end of `compute` moves time from `host_copy` to `compute`, and with the clock readings and the records of about six spans it also costs about 0.18 ms per all-reduce on MPS.
-- Tokens per second of a TP run with `--timeline` are therefore lower than the same run without. Compare runs with the recorder in the same state. Between hosts, where an all-reduce took 10 to 19 ms over Wi-Fi, the same cost would be 1 to 2 percent; that half is measured in part 2 of session 14.
+- A TP group pays 10.91 and 9.93 ms per decode token on the two models. Over the 57 all-reduces of a token that is about 0.19 and 0.17 ms per all-reduce for the whole change. Its share is 15 and 6 percent here because an all-reduce on loopback takes only 1.1 and 1.75 ms.
+- These are aggregate differences. The recorder changes three things together: the wait for the device before an all-reduce, the clock readings, and the span records. No run changed one alone, and both ranks share one GPU. So the runs do not give the cost of the device sync by itself, and they do not show that the cost per all-reduce is a constant (the review of part 1, finding M12).
+- So the note of section 3 needs a second half. The sync at the end of `compute` moves time from `host_copy` to `compute`, and the recorder as a whole costs about 0.18 ms per all-reduce on MPS in this setup.
+- Tokens per second of a TP run with `--timeline` are therefore lower than the same run without. Compare runs with the recorder in the same state. Between hosts, where an all-reduce took 10 to 19 ms over Wi-Fi, the same change would be 1 to 2 percent if it stays the same per all-reduce, which is not tested; that half is measured in part 2 of session 14.
 
 The 7B runs swapped (24 GB, applications open). The record with every run is `experiments/session14_trust/VERIFY.md` section 12; the note is in `experiments/RESULTS.md`.
 
@@ -586,19 +601,19 @@ Per rank and per phase (prefill steps, decode steps) it prints the median and th
 
 **The two waits** are split at the start of the peer's send on the coordinator clock, as in section 10. Where the clock bound of the run cannot carry the split, the two are one column, `wait`.
 
-**The read start.** With `--timeline` a link notes when the header of a frame had arrived (`transport.STAMP`, off without the recorder). The wait span carries it as `r0_ns`, column 11 of the timeline file. From `r0` to the end of the span the rank reads the payload. The timeline page draws that part as the receive block (section 23). Files from before session 14 have ten columns and no read start.
+**The read start.** With `--timeline` a link notes when the header of a frame had arrived (`transport.STAMP`, off without the recorder). The wait span carries it as `r0_ns`, column 11 of the timeline file. From `r0` to the end of the span the rank reads the payload. The timeline page draws that part as the receive block (section 23). Files from before session 14 have ten columns and no read start. The head frames of a run with several slots are read by a reader thread, not by the scheduler. That thread now hands the read start to the span with the frame (the review of part 1, finding M9), so it can lie before the span; files of 2026-12-11 and before have none on those spans. A process reads this clock only while one of its recorders lives: a recorder that was written, closed or dropped leaves the links as they are in a run without `--timeline` (finding L1).
 
 Limits. The parts are thread time of the rank's own thread. A frame that left on a helper thread (a large frame, or `--async-send`) has its send outside the thread, so its `send` part is the handoff. With two ranks on one device (loopback) the device sync of one rank also waits for the other rank's work.
 
 ## 22. The floor of an all-reduce exchange (session 14)
 
-`python -m nocturne.engines.torch_tp.arfloor --peer HOST --hidden 3584 --count 56 --repeats 50` measures what one decode step of a TP group of two would pay for its all-reduces if compute took no time: no model, no device, the transport alone.
+`python -m nocturne.engines.torch_tp.arfloor --peer HOST --hidden 3584 --count 57 --repeats 50` measures what the all-reduces of a TP group of two cost if compute took no time: no model, no device, the transport alone. The result to carry is the time per exchange. A floor per token is that times the all-reduces of a token in the run it is compared with: 57 in a recorded decode step of the 7B model in a group of two, which is the default count. The numbers of 2026-12-09 were taken with 56.
 
 One round is `count` exchanges. In an exchange each side sends one frame of `hidden` values in bf16 (2 bytes each, plus the frame header) and then reads the peer's. That is the order of a real all-reduce: every rank sends before it receives. The tool runs `repeats` rounds after 5 warm-up rounds and prints the median and the 90th percentile of a round and of one exchange, from both ends. `--peer 127.0.0.1` starts the far side itself. For another host, start `arfloor --serve --bind ADDR` there first.
 
-**The same with torch.distributed.** The second half runs the same exchange as `torch.distributed.all_reduce` over the gloo backend: CPU tensors, the same two addresses, a port of the run range. It is the reference of a library all-reduce on the same link. If the installed torch has no gloo, the tool says so and stops that half. Nothing is installed for it.
+**torch.distributed as an outside reference.** The second half runs `torch.distributed.all_reduce` over the gloo backend for the same tensor: CPU tensors, the same two addresses, a port of the run range. It is not the same work. A gloo all-reduce also adds the tensors and runs its own algorithm. So it says what a library collective costs on the same link. It does not say which part of our exchange could be saved. If the installed torch has no gloo, the tool says so and stops that half. Nothing is installed for it.
 
-Ports: 50077 for our transport, 50078 for the gloo rendezvous. On loopback both bind 127.0.0.1. The peers of the gloo half open further ports that torch picks itself. Security is deferred by ADR-009.
+Ports: 50077 for our transport, 50078 for the gloo rendezvous. On loopback both bind 127.0.0.1. A gloo rank refuses a store address that is every interface, and a missing interface name, before it opens a socket. The peers of the gloo half open further ports that torch picks itself, on the named interface (`--gloo-ifname`; loopback picks its own; a remote pair with none skips the gloo half). Security is deferred by ADR-009.
 
 Limits. Loopback has no wire, so the number is the cost of the system calls, the copies and the wake-ups of two processes. Between hosts the link adds its round trip. The gloo half adds the tensors on the CPU, so it also holds one add of `hidden` values that our half does not.
 
@@ -623,13 +638,23 @@ Chen asked to see compute and communication apart, so that overlap can be seen a
 | send | communication, upper half | the start of the send call | its return |
 | wait | communication, lower half, hatched | the start of the wait span | the start of the read (`r0`, section 21) |
 | receive | communication, lower half, solid | the start of the read | the end of the wait span |
-| in flight | a thin line between the rows of the sender and the receiver | the end of the send call | the start of the read |
+| in flight | a thin line between the rows of the sender and the receiver | the end of the send call | the start of the read; dashed where that start was not recorded, and the line then ends with the wait and read block |
 
 A send block is narrow. The send call hands the bytes to the kernel and returns; it does not wait for the peer. The receive side is wider, because it holds the wait. The line "in flight" carries its duration. Time a frame spends in the buffer of a receiver that is still computing counts as in flight: the receiver had not started to read.
 
 **The wait is split in two** where the split of its device can be read (section 10): "peer has not started to send" up to the start of the peer's send call, "data in flight" after it. On a device whose split cannot be read at the clock bound of the run, the wait is one block with the label of section 10. The legend lists only the kinds the view holds.
 
-**A run from before session 14** has no read start in its files. Its wait and its read are one block, a frame is in flight until that block ends, and the page says so.
+**A run from before session 14** has no read start in its files. The read of a frame is then part of the wait block before it (where the wait is split in two, of its part with the data in flight), a frame is in flight until that block ends, and the page says so. This is kept per frame, not per run: every flight carries whether its read start was recorded, the tooltip of a flight and of a wait block say it, and a note names the links and the count (the review of part 1, finding M9).
+
+**A rank with no clock measurement** (finding M8). Its times are on its own clock, and nothing relates them to the coordinator clock. Its blocks keep their lengths. A wait with such a rank at either end is one block, the device is "not separable" in the table, a frame to or from it has no line in flight, and a note says how many. Section 10 counts all of such a wait as near its split point.
+
+**The request row.** Above the lanes every request has a band in its color, in the row of its slot, with its number under it. Two requests in flight never share a row. A warm-up request has a hatched band, and the legend says so. A band or a block too narrow for its number names the request in its tooltip (finding M13).
+
+**Precision.** Times in the page data are ms with six decimals, which is whole ns, so a span stays as long as it was at every zoom the page allows (finding L2).
+
+**What the loader accepts** (findings M14 and M15). `timeline.load` reads only files that lie inside the run folder with every link followed, and stops with an error on one that leads outside. It holds every event row to the types the recorder writes: whole numbers for the step, the request, the bytes, the tokens and the slot, text or nothing for the peer and the channel, numbers for the times. The tooltip writes whole numbers, formatted numbers and escaped text only. The dashboard applies the same check to the record, the log and every file it serves from a run folder.
+
+**A run with no decode step** shows its whole inference window, and the table under it is there in any case (finding L3).
 
 **The bytes of both ends.** The tooltip of a send block, of its receive block and of the line between them shows the frame number on its socket, the bytes the sender recorded and the bytes the receiver recorded (section 19). They are the same frame by the order of the frames on one socket.
 
@@ -644,7 +669,7 @@ A send block is narrow. The send call hands the bytes to the kernel and returns;
 Every color of every page and chart is defined in `nocturne/engines/torch_tp/palette.py`. A test reads every `.py`, `.html`, `.js` and `.css` under `nocturne/` and `scripts/` and fails on a hex or `rgb()` color anywhere else. Two files are exempt: the live bench pages of sessions 5 and 6 (`nocturne/bench/live/page.html`, `hybrid_page.html`), which are not charts of a recorded run.
 
 - **States** keep their colors (section 12). A lane uses them: compute blue, send, receive and copy in the transfer orange, the waits hatched.
-- **Requests** take the eight colors of Okabe and Ito. No order of the eight keeps every pair of neighbours apart for protanopia (orange and bluish green stay at 11.4). So the color is a thin strip on the block and a band at the top, and every block also carries its request number. A request can be followed in grayscale by the number.
+- **Requests** take the eight colors of Okabe and Ito. No order of the eight keeps every pair of neighbours apart for protanopia (orange and bluish green stay at 11.4). So the color is a thin strip on the block and a band in the request row, and the request is told by its number: on a block wide enough for it (waits too), in the request row, and in the tooltip of every block. A request can be followed in grayscale by the number.
 - **A peer is never a color.** The old `timeline.html` colored a send by the rank it went to. Now the line between two rows says who, and the tooltip names the rank.
 - **The page colors** of the dashboard, the timeline page, the explorer page and the tracker page (`palette.PAGE`, light and dark) are served or filled in from the same file. A chart is always drawn on the white surface it was checked on, in a dark page too.
 

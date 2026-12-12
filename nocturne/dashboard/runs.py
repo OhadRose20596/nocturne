@@ -173,7 +173,8 @@ def device_states(part: dict | None) -> list[dict]:
         ms = {k: v / 1e6 for k, v in ns.items() if ok or k not in ("net_wait", "peer_wait")}
         out.append({"device": name, "ranks": row.get("ranks"), "window_ms": w["window_ns"] / 1e6, "exact": w.get("exact"),
                     "ms": ms if ok else dict(ms, wait=wait / 1e6), "near_split_share_of_wait": share, "split_reliable": ok,
-                    "bound_ms": timeline.pair_bound_ns(part, name) / 1e6 if row.get("ranks") else 0.0})
+                    "bound_ms": timeline.pair_bound_ns(part, name) / 1e6 if row.get("ranks") else 0.0,
+                    "no_clock_ms": (w.get("no_clock_wait_ns") or 0) / 1e6})          # wait with a rank whose clock was not measured at one end
     return out
 
 
@@ -184,9 +185,14 @@ def lanes(run_dir: Path, req: int | None = None) -> dict:
     """The two lanes per device of one run and the table under them (timeline.lanes_data, timeline.table_page): the
     whole inference window when the run has at most LANES_LIMIT spans, else one request, by default the one with the
     longest decode. The table is always the whole run."""
+    if not timeline.contained(run_dir / "record.json", run_dir):
+        return {"error": "The record of this run leads outside its folder: not read."}
     rec = json.loads((run_dir / "record.json").read_text())
     clocks, requests = rec.get("clock"), rec.get("requests")
-    run = timeline.load(run_dir, clocks)
+    try:
+        run = timeline.load(run_dir, clocks)
+    except ValueError as e:                 # a file that leads outside the run folder, or a row of the wrong types
+        return {"error": f"The timeline of this run was not read: {e}."}
     if not run["ranks"]:
         return {"error": "This run was recorded without a timeline."}
     asyn = bool((rec.get("overlap") or {}).get("async_send") or (rec.get("args") or {}).get("async_send"))
@@ -243,7 +249,7 @@ class RunIndex:
             self._sets = load_prompt_sets()
         text = dict(self._sets)
         job = run_dir / "job.json"
-        if job.exists():
+        if job.exists() and timeline.contained(job, run_dir):
             try:
                 text.update({q["id"]: q["prompt"] for q in json.loads(job.read_text()).get("prompts") or [] if q.get("prompt")})
             except (ValueError, KeyError, OSError):
@@ -252,6 +258,8 @@ class RunIndex:
 
     def _load(self, path: Path) -> dict | None:
         try:
+            if not timeline.contained(path, path.parent):       # a record that leads outside its run folder is not a run
+                return None
             st = path.stat()
             key = (st.st_mtime_ns, st.st_size)
             hit = self._cache.get(str(path))
@@ -265,7 +273,7 @@ class RunIndex:
             ts = parse_date(rec.get("date"))
             end = None
             log = run_dir / "coordinator.log"
-            if ts and log.exists():
+            if ts and log.exists() and timeline.contained(log, run_dir):
                 end = log_end(log.read_text(errors="replace"), ts)
             s = summarize(rec, session=run_dir.parent.parent.name, prompt_text=self._prompt_text(run_dir), end_ts=end,
                           files=sorted(f.name for f in run_dir.iterdir() if f.is_file()))

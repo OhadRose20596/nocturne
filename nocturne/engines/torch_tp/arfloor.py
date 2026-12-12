@@ -1,17 +1,22 @@
 """The floor of the all-reduces of one token, with no model and no device (session 14, B7). docs/MEASUREMENT.md section 22.
-Usage: python -m nocturne.engines.torch_tp.arfloor --peer HOST --hidden 3584 --count 56 --repeats 50 [--port 50077] [--out FILE]
+Usage: python -m nocturne.engines.torch_tp.arfloor --peer HOST --hidden 3584 --count 57 --repeats 50 [--port 50077] [--out FILE]
        python -m nocturne.engines.torch_tp.arfloor --serve --bind ADDR [--port 50077]        (the far side, started first)
 One exchange is what two ranks of a TP group do in an all-reduce: each sends one hidden state in bf16 (one frame of our
-transport), then each reads the other's. `count` exchanges back to back are the all-reduces of one token (56 for 28
-layers) with zero compute between them. The time of `count` exchanges is taken `repeats` times, after 5 warm-up rounds,
-at both ends: this side and the far side each time their own sends and reads.
-Then the same exchange with torch.distributed on the gloo backend (CPU tensors, the same two addresses, a port in the
-run range) as an outside reference. If the installed torch has no gloo, that half is skipped and the result says so.
+transport), then each reads the other's. `count` exchanges back to back are the all-reduces of one token with zero
+compute between them: 57 in a recorded decode step of the 7B model in a group of two (28 layers). The result is
+read per exchange; a floor per token is that times the exchanges counted in the run it is compared with. The time of
+`count` exchanges is taken `repeats` times, after 5 warm-up rounds, at both ends: this side and the far side each
+time their own sends and reads. Both ends make their payload before the first round, so no timed round holds it.
+Then torch.distributed on the gloo backend (CPU tensors, the same two addresses, a port in the run range) as an
+outside reference. It is not the same work: an all_reduce of gloo also adds the tensors and runs its own algorithm.
+So it says what another transport costs for the whole collective, not what part of our exchange could be saved. If
+the installed torch has no gloo, that half is skipped and the result says so.
 Nothing is installed. With --peer 127.0.0.1 the far side is started here, on loopback.
 Security: the far side listens on the address given with --bind and accepts any peer; never 0.0.0.0. In the gloo half
-the store of torch listens on a socket this tool binds to the same address (--gloo-port), and the two gloo ranks open
-their own data ports on the interface of that address (GLOO_SOCKET_IFNAME). --no-gloo leaves that half out. Nothing
-checks who connects: deferred by ADR-009, not forgotten."""
+the store of torch listens on a socket this tool binds to the same address (--gloo-port; never 0.0.0.0, checked before
+the socket is opened), and the two gloo ranks open their own data ports on one named interface (GLOO_SOCKET_IFNAME:
+loopback picks its own, a remote pair needs --gloo-ifname or the gloo half is skipped). --no-gloo leaves that half
+out. Nothing checks who connects: deferred by ADR-009, not forgotten."""
 import argparse
 import json
 import os
@@ -23,6 +28,7 @@ import time
 from . import transport
 
 WARMUP = 5
+COUNT = 57          # the all-reduces of one decode step of the 7B model in a group of two, counted in a recorded run (B4_7b_tp2_tl_r1)
 PORT, GLOO_PORT = 50077, 50078
 LOOPBACK = ("127.0.0.1", "localhost")
 GLOO_DTYPES = ("bfloat16", "float16", "int16", "float32")       # tried in this order; the first three are the bytes of one bf16 hidden state
@@ -56,14 +62,14 @@ def serve(bind: str, port: int, python: str = sys.executable) -> int:
     sock, _ = srv.accept()
     srv.close()
     link = transport.Link(sock)
-    ns = []
+    ns, made = [], {}
     while True:
         kind, payload, _, _, _, _ = link.recv()
         if kind == transport.KIND_SHUTDOWN:
             break
         plan = json.loads(bytes(payload).decode())
         if plan["do"] == "round":
-            mine = frame(plan["hidden"])
+            mine = made.get(plan["hidden"]) or made.setdefault(plan["hidden"], frame(plan["hidden"]))      # made in the first warm-up round, never in a timed one
             t0 = time.perf_counter_ns()
             exchange(link, mine, plan["hidden"], plan["count"])
             ns.append(time.perf_counter_ns() - t0)
@@ -129,14 +135,23 @@ def loop_ifname() -> str:
     return "lo0" if sys.platform == "darwin" else "lo"
 
 
+def gloo_guard(addr: str | None, ifname: str | None) -> None:
+    """Pure. Refuse a gloo rank whose store address is missing or is every interface, or whose data interface is not
+    named: both are chosen on purpose (CLAUDE.md rule 7). Raises before any socket is opened."""
+    if not addr or transport.is_wildcard(addr):
+        raise ValueError("refusing a gloo store on 0.0.0.0 or on no address: choose the address of the network on purpose (CLAUDE.md rule 7)")
+    if not ifname:
+        raise ValueError("refusing a gloo rank with no interface name: gloo would pick the interface of its data ports itself (--gloo-ifname)")
+
+
 def gloo_child(rank: int, addr: str, port: int, hidden: int, count: int, repeats: int, dtype: str, ifname: str | None) -> int:
     """One rank of the gloo pair. Rank 0 holds the store at addr:port. Rank 1 times and prints GLOO_JSON."""
+    gloo_guard(addr, ifname)                # before torch is loaded and before any socket is opened
     import datetime
+    import socket
     import torch
     import torch.distributed as dist
-    import socket
-    if ifname:
-        os.environ["GLOO_SOCKET_IFNAME"] = ifname
+    os.environ["GLOO_SOCKET_IFNAME"] = ifname
     wait = datetime.timedelta(seconds=90)
     if rank == 0:                           # the store listens on a socket bound here, to this address only: torch alone would take every interface
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -162,6 +177,8 @@ def gloo_child(rank: int, addr: str, port: int, hidden: int, count: int, repeats
 
 
 def gloo(link: transport.Link, peer: str, port: int, hidden: int, count: int, repeats: int, ifname: str | None) -> dict:
+    if not ifname:
+        return {"skipped": "no --gloo-ifname: the interface of the gloo data ports is chosen on purpose, on both sides"}
     dtype, why = gloo_dtype()
     if dtype is None:
         return {"skipped": why}
@@ -209,11 +226,12 @@ def main(argv=None) -> int:
     ap.add_argument("--bind", default="127.0.0.1", help="with --serve: the address to listen on (never 0.0.0.0)")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--hidden", type=int, default=3584)
-    ap.add_argument("--count", type=int, default=56)
+    ap.add_argument("--count", type=int, default=COUNT, help="exchanges per round: 57 is one decode step of the 7B model in a group of two")
     ap.add_argument("--repeats", type=int, default=50)
     ap.add_argument("--no-gloo", action="store_true", help="our transport only")
     ap.add_argument("--gloo-port", type=int, default=GLOO_PORT)
-    ap.add_argument("--gloo-ifname", default=None, help="the network interface gloo uses on both sides (GLOO_SOCKET_IFNAME); loopback picks its own")
+    ap.add_argument("--gloo-ifname", default=None, help="the network interface gloo uses on both sides (GLOO_SOCKET_IFNAME); loopback picks its own, "
+                                                        "a remote pair with none skips the gloo half")
     ap.add_argument("--out", default=None, help="write the result as JSON")
     ap.add_argument("--gloo-rank", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--gloo-addr", default=None, help=argparse.SUPPRESS)

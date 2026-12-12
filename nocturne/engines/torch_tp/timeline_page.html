@@ -152,14 +152,15 @@ function niceTicks(a, b, n) { const span = b - a || 1, raw = span / n, p = Math.
 // ---- timeline: two lanes per device (lanes.js) ----
 (function () {
   const w = D.window;
-  if (!w || !D.lanes) { $("tl").innerHTML = "<p class='note'>No decode steps were recorded.</p>"; return; }
+  Lanes.table($("tl-table"), D.table);         // the table is of the whole inference window: it does not wait for a decode step
+  if (!w || !D.lanes) { $("tl").innerHTML = "<p class='note'>No step was recorded inside an inference window.</p>"; return; }
   $("tl-title").textContent = `Timeline of ${w.scope}`;
   $("tl-note").textContent = `Every device has a compute lane and a communication lane; a device with several ranks has one row per rank in each. ` +
-    `The view opens on decode steps ${w.first_step} to ${w.last_step}. All times are on the coordinator clock.` +
+    (w.first_step == null ? "No decode step was recorded: the view is the whole inference window." : `The view opens on decode steps ${w.first_step} to ${w.last_step}.`) +
+    ` All times are on the coordinator clock.` +
     (D.overlap && D.overlap.async_send ? " This run sent off the compute thread: a compute block is the time of the compute thread, which no longer waits for the device." : "");
   const p = (D.lanes.presets || [])[0];
   window.TL = Lanes.mount($("tl"), D.lanes, p && p[0].startsWith("steps") ? { view: [p[1], p[2]] } : {});
-  Lanes.table($("tl-table"), D.table);
 })();
 
 // ---- tables ----

@@ -258,3 +258,93 @@ def test_the_link_of_the_path_a_run_takes():
 def test_a_lan_run_reads_lan_links_only():
     assert set(pick_links(BY_PATH)) == {"a -> b"} and pick_links(BY_PATH)["a -> b"] == {"rtt_ms": 1.0, "path": "lan"}
     assert pick_links({}) == {} and pick_links(None) == {}
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md) ------------------------------------------------------------------------------------
+def test_h1_identity_names_what_is_wrong_and_what_could_not_be_compared():
+    rec = dict(REC, host="M5-Mac", shape_key="k7", torch_threads=8)
+    inv = dict(INV, hostname="m5-mac")
+    assert freshness.identity(rec, "mps", {"k7"}, inv) == ([], [])                          # the machine name is compared without case
+    assert freshness.identity(rec, "mps:0", {"k7", "k7t"}, inv) == ([], [])
+    assert freshness.identity(rec, "cpu", {"k7"}, inv, 8)[0] == ["measured on mps, the run uses cpu"]
+    assert freshness.identity(rec, "mps", {"k15"}, inv)[0] == ["measured for another shape (k7)"]
+    assert freshness.identity(rec, "mps", {"k7"}, dict(inv, hostname="Air"))[0] == ["measured on the machine M5-Mac, the host is the machine Air"]
+    cpu = dict(rec, device="cpu")
+    assert freshness.identity(cpu, "cpu", {"k7"}, inv, 8) == ([], [])
+    assert freshness.identity(cpu, "cpu", {"k7"}, inv, 4)[0] == ["measured with 8 threads, the run uses 4"]
+    assert freshness.identity(cpu, "cpu", {"k7"}, inv, None) == ([], ["the thread count"])
+    assert freshness.identity(rec, "mps", {"k7"}, inv, 4) == ([], [])                       # threads say nothing about a GPU record
+    bare = {"time": NOW}
+    assert freshness.identity(bare, "mps", {"k7"}, inv) == ([], ["the device", "the shape", "the machine", "torch"])
+    assert freshness.identity(rec, "mps", {"k7"}, None) == ([], ["the machine", "torch"])
+    assert freshness.identity(rec, "mps", None, inv) == ([], [])                            # a device summary has no shape
+
+
+def test_h1_a_cpu_record_on_a_gpu_host_is_not_a_device_change():
+    inv = {"torch": "2.14.1", "device": "cuda:0", "hardware": "GTX 1070", "device_kinds": ["cuda", "cpu"]}
+    cpu = dict(REC, device="cpu", hardware="Intel i7")
+    assert freshness.record_stale(cpu, NOW, COMP, inv) == []                                # the host still has a cpu; the hardware id is of the cuda device
+    assert freshness.record_stale(dict(REC, device="mps"), NOW, COMP, inv) == ["the device changed (mps to cuda)"]
+    assert freshness.record_stale(dict(REC, device="cuda:0", hardware="GTX 1060"), NOW, COMP, inv) == ["the device changed (GTX 1060 to GTX 1070)"]
+
+
+def test_m5_a_clock_ahead_or_a_time_that_is_not_a_number_never_keeps_a_record_fresh():
+    assert freshness.record_stale(dict(REC, time=NOW - 30 * DAY), NOW, COMP, INV) == []                 # the boundaries stay inclusive
+    assert freshness.record_stale(dict(REC, time=NOW - 30 * DAY - 1), NOW, COMP, INV) == ["older than 30 days"]
+    assert freshness.link_stale({"time": NOW - 6 * 3600}, NOW) == [] and freshness.link_stale({"time": NOW - 6 * 3600 - 1}, NOW) == ["older than 6 hours"]
+    for bad in (float("nan"), float("inf"), "yesterday", True):
+        assert freshness.record_stale(dict(REC, time=bad, _t=NOW - 5), NOW, COMP, INV) == ["the time of the record is not a number"], bad
+        assert freshness.link_stale({"time": bad, "_t": NOW - 5}, NOW) == ["the time of the record is not a number"], bad
+        assert freshness.measured_at({"time": bad, "_t": NOW - 5}) == NOW - 5
+    assert freshness.measured_at({"time": float("nan")}) is None and freshness.record_stale({"compute_sha256": COMP, "_t": float("nan")}, NOW, COMP) == ["older than 30 days"]
+    ahead = dict(REC, time=NOW + 90 * DAY, _t=NOW - 40 * DAY)                              # written 40 days ago by a host whose clock ran 90 days ahead
+    assert freshness.measured_at(ahead) == NOW - 40 * DAY                                  # never later than its row
+    assert freshness.record_stale(ahead, NOW, COMP, INV) == ["the clock of the host was 130 days ahead when it measured", "older than 30 days"]
+    assert freshness.record_stale(dict(REC, time=NOW + 3600), NOW, COMP, INV) == ["the clock of the host was 60 minutes ahead when it measured"]
+    assert freshness.link_stale({"time": NOW + 3600, "_t": NOW - 60}, NOW) == ["the clock of the host was 61 minutes ahead when it measured"]
+    assert freshness.record_stale(dict(REC, time=NOW + 200, _t=NOW), NOW, COMP, INV) == []               # a few minutes of skew is not a rule
+    assert freshness.record_stale(dict(REC, time=NOW - 100, _t=NOW - 50), NOW, COMP, INV) == []
+    assert freshness.age_text(-5) == "0 s old"
+
+
+def test_h4_a_pair_has_one_path_and_only_one_it_may_take_now():
+    by = {"a -> b": {"lan": {"rtt_ms": 1.0, "mb_per_s": 100.0}, "relay": {"rtt_ms": 40.0, "mb_per_s": 2.0}},
+          "b -> a": {"relay": {"rtt_ms": 41.0, "mb_per_s": 2.0}}}
+    got = pick_links(by, ("lan", "relay"))
+    assert {k: (v["path"], v["mb_per_s"]) for k, v in got.items()} == {"a -> b": ("relay", 2.0), "b -> a": ("relay", 2.0)}     # one connection, one path
+    both = dict(by, **{"b -> a": dict(by["b -> a"], lan={"rtt_ms": 1.1, "mb_per_s": 90.0})})
+    assert {v["path"] for v in pick_links(both, ("lan", "relay")).values()} == {"lan"}
+    away = pick_links(both, ("lan", "relay"), lan_ok=lambda a, b: False)                    # not in one home now: the run's ladder skips the LAN step
+    assert {v["path"] for v in away.values()} == {"relay"}
+    assert pick_links(both, ("lan",), lan_ok=lambda a, b: False) == {}
+    assert {v["path"] for v in pick_links(both, ("lan", "relay"), skip={("b", "a"): {"lan"}}).values()} == {"relay"}          # a probe just failed on lan
+    dead = dict(both, **{"a -> b": dict(both["a -> b"], lan={"failed": "connection refused", "time": NOW})})
+    assert {k: v["path"] for k, v in pick_links(dead, ("lan", "relay")).items()} == {"a -> b": "relay", "b -> a": "relay"}       # a failed probe is not a link
+    one = {"a -> b": {"lan": {"rtt_ms": 1.0, "mb_per_s": 100.0}}, "b -> a": {"relay": {"rtt_ms": 41.0, "mb_per_s": 2.0}}}
+    assert {k: v["path"] for k, v in pick_links(one, ("lan", "relay")).items()} == {"a -> b": "lan", "b -> a": "relay"}         # no common path: each its own
+
+
+def test_h4_two_directions_on_two_paths_are_printed_apart():
+    from types import SimpleNamespace
+    from nocturne.placement import paths
+    stages = [SimpleNamespace(hosts=["a"], shares=[1.0], layers=(0, 2), embed=True, head=False), SimpleNamespace(hosts=["b"], shares=[1.0], layers=(2, 4), embed=False, head=True)]
+    links = {"a -> b": {"rtt_ms": 1.0, "mb_per_s": 100.0, "path": "lan"}, "b -> a": {"rtt_ms": 41.0, "mb_per_s": 2.0, "path": "relay"}}
+    t = paths.pair_table(stages, "a", links)
+    assert t[0]["path"] == "mixed" and t[0]["paths"] == ["lan", "relay"] and t[0]["mb_per_s"] == [100.0, 2.0]
+    lines = paths.text(t, [])
+    assert lines[:2] == ["a -> b: lan, 100.00 MB/s, round trip 1.0 ms", "b -> a: relay, 2.00 MB/s, round trip 41.0 ms"]
+    assert any(x.startswith("warning: 1 of 1 pairs are relayed") for x in lines)
+    src = {"links": {"a -> b": {"source": "registry", "path": "lan", "age_s": 60, "stale": []}, "b -> a": {"source": "registry", "path": "relay", "age_s": 60, "stale": []}}}
+    assert freshness.source_lines(src) == ["a -> b: lan link from the registry, 60 s old", "b -> a: relay link from the registry, 60 s old"]
+    same = paths.pair_table(stages, "a", {k: dict(v, path="lan") for k, v in links.items()})
+    assert same[0]["path"] == "lan" and paths.text(same, []) == ["a - b: lan, 100.00 / 2.00 MB/s each way, round trip 1.0 ms"]
+
+
+def test_h4_a_probe_that_wrote_no_link_is_not_called_probed():
+    assert checks.probe_result(None) == {"probed": True}                                      # a LAN probe wrote its link, or raised
+    ok = checks.probe_result({"by_path": {"a -> b": {"relay": {}}}, "failed": {("a", "b", "lan"): "not in the same home"}})
+    assert ok == {"probed": True, "failed": {"lan": "not in the same home"}}
+    none = checks.probe_result({"by_path": {}, "failed": {("a", "b", "lan"): "timed out", ("a", "b", "relay"): "no relay"}})
+    assert none["probed"] is False and none["failed"] == {"lan": "timed out", "relay": "no relay"}
+    assert none["error"] == "no path gave a link: lan: timed out; relay: no relay"
+    assert checks.probe_result({"by_path": {}, "failed": {}})["error"] == "no path gave a link: the probe wrote nothing"

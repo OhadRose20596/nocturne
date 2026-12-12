@@ -307,7 +307,7 @@ def test_summarize_tells_the_card_and_the_device_states():
     s = runs.summarize(rec, files=["record.json", "run_card.html"])
     assert s["has_card"] and s["states"] == [{"device": "m5 mps", "ranks": ["s0/0"], "window_ms": 10.0, "exact": True,
                                               "ms": {"compute": 6.0, "transfer": 1.0, "idle": 1.0, "wait": 2.0},
-                                              "near_split_share_of_wait": None, "split_reliable": False, "bound_ms": 0.0}]
+                                              "near_split_share_of_wait": None, "split_reliable": False, "bound_ms": 0.0, "no_clock_ms": 0.0}]
     old = runs.summarize(record(), files=["record.json"])
     assert not old["has_card"] and old["states"] == []
 
@@ -731,7 +731,8 @@ def test_the_run_page_gets_two_lanes_per_device_the_table_and_every_color_from_p
     d = exp / "sess" / "runs" / "L1"
     d.mkdir(parents=True)
     reqs = [{"req": 1, "rid": "p1", "slot": 0, "t0_mono_ns": 0, "t1_mono_ns": 40 * ms, "first_token_mono_ns": None, "n_gen": 2, "prompt_n": 4}]
-    (d / "record.json").write_text(json.dumps(record(run_id="L1", requests=reqs)))
+    clock = {"s1/0": {"start": {"offset_mono_ns": 0, "offset_wall_ns": 0, "rtt_ns": 1000, "rtt_median_ns": 1000, "rounds": 16, "at_mono_ns": 0, "at_wall_ns": 0}}}
+    (d / "record.json").write_text(json.dumps(record(run_id="L1", requests=reqs, clock=clock)))       # the clock of the far rank was measured
     # kind, t0, t1, step, req, peer, bytes, tokens, slot, channel, start of the read
     timeline_file(d, "s0/0", 0, "m5", "mps", [["compute", 0, 10 * ms, 0, 1, None, 0, 1, 0, None, None], ["send", 10 * ms, 10.2 * ms, 0, 1, "s1/0", 64, 1, 0, "p", None],
                                               ["recv_wait", 10.2 * ms, 40 * ms, 0, 1, "s1/0", 16, 1, 0, "p", 39 * ms]])
@@ -758,6 +759,30 @@ def test_the_run_page_gets_two_lanes_per_device_the_table_and_every_color_from_p
         assert call(url + "/api/runs/sess/L1/lanes?req=x")[0] == 400 and call(url + "/api/runs/sess/nope/lanes")[0] == 404
         assert json.loads(call(url + "/api/runs/sess/L2/lanes")[1]) == {"error": "This run was recorded without a timeline."}
         assert "No request 7" in json.loads(call(url + "/api/runs/sess/L1/lanes?req=7")[1])["error"]
+        (d / "record.json").write_text(json.dumps(record(run_id="L1", requests=reqs)))       # M8: the same run with no clock measurement
+        blind = json.loads(call(url + "/api/runs/sess/L1/lanes")[1])["lanes"]
+        assert blind["flights"] == [] and [x["split"] for x in blind["devices"]] == [False, False] and any("no measured relation" in n for n in blind["notes"])
+        (d / "record.json").write_text(json.dumps(record(run_id="L1", requests=reqs, clock=clock)))
+        # M14: a file of a run folder that leads outside it is not read, not parsed and not served
+        away = tmp_path / "away"
+        away.mkdir()
+        (away / "record.json").write_text(json.dumps(record(run_id="L3", requests=reqs)))
+        (away / "coordinator.log").write_text("a line from outside\n")
+        timeline_file(away, "s9/9", 0, "m5", "mps", [["compute", 0, 10 * ms, 0, 1, None, 0, 1, 0, None, None]])
+        l3 = exp / "sess" / "runs" / "L3"
+        l3.mkdir()
+        (l3 / "record.json").symlink_to(away / "record.json")
+        assert call(url + "/api/runs/sess/L3/lanes")[0] == 404 and runs.RunIndex(exp).get("sess", "L3") is None
+        assert "leads outside its folder" in runs.lanes(l3)["error"]
+        for f in away.glob("timeline_*"):
+            (d / f.name).symlink_to(f)
+        (d / "coordinator.log").symlink_to(away / "coordinator.log")
+        app._lanes = []
+        assert "leads outside the run folder" in json.loads(call(url + "/api/runs/sess/L1/lanes")[1])["error"]
+        assert app.run_file("sess", "L1", "coordinator.log") is None and app.run_file("sess", "L1", "record.json") is not None
+        for f in list(d.glob("timeline_s9*")) + [d / "coordinator.log"]:
+            f.unlink()
+        app._lanes = []
         js = call(url + "/lanes.js")
         assert js[0] == 200 and b"const Lanes = " in js[1] and b"/lanes.js" in call(url + "/")[1]
         css = call(url + "/palette.css")[1].decode()

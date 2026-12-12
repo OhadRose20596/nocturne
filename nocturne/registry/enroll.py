@@ -63,17 +63,25 @@ def cheapest_first(items: list, summary: dict | None = None) -> list:
     return [i for _, i in sorted(zip(cost, items), key=lambda x: (x[0], x[1]["shape_key"], x[1]["mode"]))]
 
 
+def configured_device(peer: dict | None) -> str | None:
+    """The device a host is configured to run on: the backend of its peers.yaml entry. None: the entry names none, so
+    the fixed test takes the default device of the inventory."""
+    from ..placement.budget import DEVICE
+    return DEVICE.get(str((peer or {}).get("backend") or "").lower())
+
+
 def enroll_shell(reg: Registry, name: str, peer: dict, log=print, only=None, contend: bool = True, run=on_host,
-                 budget_s: float | None = None, clock=time.time) -> dict:
+                 budget_s: float | None = None, clock=time.time, new_machine: bool = False) -> dict:
     """The fixed test of a LAN host: the inventory, the device summary, then every owed profile, the cheapest first.
+    The benchmarks run on the device of the host's peers.yaml entry, with its thread count: what a run uses.
     With budget_s no benchmark starts after that many seconds; what is left stays owed (`left`) and an estimate serves
     it until a later enroll measures it. Returns the time of each part."""
     comp, t0 = compute_hash(), clock()
     peer = dict(peer, name=name)
     inv = dict(run(peer, "nocturne.net.hostside", ["inventory"], "HOSTSIDE_JSON ", 180.0), host=name)
-    reg.put_host(inv, source="enroll")
+    reg.put_host(inv, source="enroll", new_machine=new_machine)      # AliasConflict: the name is another machine's; nothing is written
     out = {"host": name, "how": "shell", "inventory_s": clock() - t0, "profiles": [], "summary_s": None, "left": []}
-    want = reg.wanted(name, comp, only=only)
+    want = reg.wanted(name, comp, only=only, device=configured_device(peer), threads=peer.get("threads"))
     out["skipped"] = want["skipped"]
     if want["summary"]:             # first: every estimate of this host rests on it
         t1 = clock()
@@ -103,12 +111,14 @@ def enroll_shell(reg: Registry, name: str, peer: dict, log=print, only=None, con
 
 
 def enroll_agent(tr, reg: Registry, name: str, log=print, only=None, contend: bool = True, timeout_s: float = 3600.0,
-                 budget_s: float | None = None, clock=time.time, batch_n: int = 4) -> dict:
+                 budget_s: float | None = None, clock=time.time, batch_n: int = 4, peer: dict | None = None) -> dict:
     """The fixed test of an agent host: the order fixed_test, a few items at a time, the device summary with the first.
     The agent posts every result to the tracker, which writes this same registry. `reg` must be the tracker's file.
-    With budget_s no order is given after that many seconds; what is left stays owed (`left`)."""
+    With budget_s no order is given after that many seconds; what is left stays owed (`left`). peer: the host's entry
+    of peers.yaml when it has one; its backend and thread count are what the benchmarks run with."""
     comp, t0 = compute_hash(), clock()
-    want = reg.wanted(name, comp, only=only)
+    device = configured_device(peer)
+    want = reg.wanted(name, comp, only=only, device=device, threads=(peer or {}).get("threads"))
     out = {"host": name, "how": "agent", "inventory_s": 0.0, "profiles": [], "summary_s": None, "skipped": want["skipped"], "left": []}
     items, summary = cheapest_first(want["items"], reg.device_summary(name)), want["summary"]
     while items or summary:
@@ -117,7 +127,7 @@ def enroll_agent(tr, reg: Registry, name: str, log=print, only=None, contend: bo
             log(f"[enroll] {name}: {len(items)} benchmarks left after {budget_s:.0f} s; they stay owed, an estimate serves them until then")
             break
         batch, items = items[:min(batch_n, BATCH)], items[min(batch_n, BATCH):]
-        res = tr.run(name, "fixed_test", {"items": batch, "contend": contend, "summary": summary}, timeout_s)
+        res = tr.run(name, "fixed_test", dict({"items": batch, "contend": contend, "summary": summary}, **({"device": device} if device else {})), timeout_s)
         out["profiles"] += res.get("items") or []
         if res.get("summary"):
             out["summary_s"] = res["summary"].get("s")
@@ -250,6 +260,12 @@ def import_cache(reg: Registry, cache_root: str = CACHE_ROOT, root: Path = ROOT,
             continue
         seen.add((host, f"{key}|{mode}", p.get("time")))
         why = freshness.record_stale(p, now, comp, reg.hosts().get(host))
+        have = reg.machine_of(host)
+        if have and p.get("host") and str(have).lower() != str(p["host"]).lower():       # never a readable row of another machine
+            reg.put_profile(host, key, mode, p, source=src, valid=False, note=f"measured on the machine {p['host']}, the name is the machine {have}",
+                            t=float(p.get("time") or now))
+            skipped.append({"host": host, "source": src, "why": f"measured on the machine {p['host']}, the name is the machine {have}"})
+            continue
         row = {"host": host, "shape_key": key, "mode": mode, "source": src, "stale": why}
         reg.put_profile(host, key, mode, p, source=src, valid=keep_stale or not why, note="; ".join(why) or None, t=float(p.get("time") or now))
         (stale if why else kept).append(row)

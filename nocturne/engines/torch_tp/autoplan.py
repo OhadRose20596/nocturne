@@ -344,35 +344,44 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         pj = json.loads(Path(profiles_file).read_text())
         raw_profiles = {h: pj["hosts"][h] for h in hosts}
         notes.append(f"Compute profiles from the file {profiles_file}: {pj.get('source', 'no source given')}.")
-        sources["hosts"] = {h: {"source": "file", "file": profiles_file, "age_s": None, "stale": []} for h in hosts}
+        from . import regplan           # the file wins over the registry and is held to the same identity rule
+        invs = reg.hosts() if reg is not None else {}
+        sources["hosts"] = {h: regplan.file_profile_source(raw_profiles[h], profiles_file, h, devices[h], shape, now, invs.get(h), known[h])
+                            for h in hosts}
     elif reg is not None:
 
         def measure_now(h):             # a host with nothing in the registry: as --fresh, for this host alone
             if known[h].get("agent"):
+                if tracker is None:
+                    raise RuntimeError(f"host {h} is behind an agent and has no record for this shape: give --tracker HOST:PORT so its agent can be asked")
                 from ...net.client import Tracker
                 from ...registry import enroll
-                enroll.enroll_agent(Tracker(*tracker), reg, h, log, only={prof.shape_key(shape)})
+                enroll.enroll_agent(Tracker(*tracker), reg, h, log, only={prof.shape_key(shape)}, peer=known[h])
                 got = reg.host_profiles(h).get((prof.shape_key(shape), "default"))
                 if got is None:
                     raise RuntimeError(f"the agent of {h} gave no profile")
                 return got
             return measure_profiles([h], peers, shape, devices, reprofile, log)[h]
 
-        raw_profiles, by_mode, sources["hosts"] = regplan.registry_profiles(reg, hosts, devices, shape, model, now, modes, measure_now, log)
+        # --no-checks plans from the registry alone (hosts that are off, a backtest): a missing record ends the plan, nothing is measured
+        raw_profiles, by_mode, sources["hosts"] = regplan.registry_profiles(reg, hosts, devices, shape, model, now, modes,
+                                                                            measure_now if checks else None, log, peers=peers)
     else:
         want = {h: host_modes(dims, shape["dtype"]) for h in hosts if shared_ram(devices[h])} if modes else {}
         raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log, modes=want)
         by_mode = {h: raw_profiles[h] for h in want}
         raw_profiles = {h: (p[want[h][0]] if h in want else p) for h, p in raw_profiles.items()}
-        sources["hosts"] = {h: {"source": "fresh", "age_s": max(0.0, now - float(raw_profiles[h].get("time") or now)), "stale": []} for h in hosts}
+        from . import regplan
+        sources["hosts"] = {h: regplan.measured_source(raw_profiles[h], now) for h in hosts}      # a cache hit is said as one, with its age
         _keep_fresh(registry, raw_profiles, by_mode, shape, model, log)
     if links_file:
         lj = json.loads(Path(links_file).read_text())
         raw_links = {"links": lj["links"], "file": links_file, "source": lj.get("source")}
         notes.append(f"Link profile from the file {links_file}: {lj.get('source', 'no source given')}.")
-        sources["links"] = {k: {"source": "file", "file": links_file, "age_s": None, "stale": [], "path": v.get("path")} for k, v in lj["links"].items()}
+        from . import regplan
+        sources["links"] = regplan.file_link_sources(lj["links"], links_file, steps, now)
     elif len(hosts) > 1 and reg is not None:
-        got, sources["links"] = regplan.registry_links(reg, hosts, peers, steps, time.time())
+        got, sources["links"] = regplan.registry_links(reg, hosts, peers, steps, time.time(), check)
         raw_links = {"links": got, "source": f"registry {reg.path}", "steps": steps}
     elif len(hosts) > 1:
         from . import linkprofile
@@ -421,6 +430,11 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                 expand_modes(c.placement)
         notes.append("Compute mode of the cpu and xpu hosts (session 13): " + "; ".join(
             f"{h} computes in {mode_name(v['chosen'])} ({v['why']})" for h, v in mode_note.items()) + ".")
+        if reg is not None:             # the source of a host is the record of the mode that won, not of the default mode
+            from ...registry import catalog as reg_catalog
+            from . import regplan
+            for h, v in mode_note.items():
+                sources["hosts"][h] = regplan.chosen_mode_source(sources["hosts"][h], reg_catalog.mode_key(v["chosen"], shape["dtype"]))
     else:
         res = search(host_list, requester, mb, w, opt, wl, verifier(dims, pair))
     rows = table.rows(res, dims.n_heads)
@@ -429,9 +443,10 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                "hosts": {h.name: h.budget_gb for h in host_list}, "budget_notes": budget_note, "notes": notes,
                "workload": wl_info, "constants": fit, "search_s": time.time() - t0,
                "candidates": len(rows), "feasible": sum(r["feasible"] for r in rows)}
-    if reg is not None or fresh:        # a plan from files alone keeps the summary it had before session 14
-        from . import regplan
-        summary.update(sources=sources, source_lines=regplan.source_lines(sources), inputs_s=inputs_s,
+    from . import regplan
+    summary.update(sources=sources, source_lines=regplan.source_lines(sources))      # also for a plan from two files: what each entry is
+    if reg is not None or fresh:
+        summary.update(inputs_s=inputs_s,
                        registry={"path": reg.path if reg is not None else None, "fresh": bool(fresh), "steps": steps,
                                  "checks": None if check is None else {"s": check["s"], "check_s": check["check_s"], "hosts": check["hosts"],
                                                                        "pairs": check["pairs"]}})
@@ -445,8 +460,7 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         summary["modes"] = {h: {"chosen": list(v["chosen"]), "why": v["why"], "ms_per_layer": v["ms_per_layer"]} for h, v in mode_note.items()}
     profile = {"hosts": {h: _profile_record(raw_profiles[h]) for h in hosts}, "links": raw_links.get("links"),
                "link_probe": {k_: v for k_, v in raw_links.items() if k_ not in ("links", "probes")}, "shape_key": prof.shape_key(shape)}
-    if reg is not None or fresh:
-        profile["sources"] = sources
+    profile["sources"] = sources
     return {"result": res, "summary": summary, "rows": rows, "profile": profile, "world": w, "mb": mb, "dims": dims}
 
 

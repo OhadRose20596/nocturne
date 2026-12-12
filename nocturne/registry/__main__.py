@@ -95,6 +95,9 @@ def main(argv=None) -> int:
     e.add_argument("--no-contend", action="store_true")
     e.add_argument("--budget-s", type=float, default=None, help="no benchmark starts after this many seconds (default 300); 0: the whole "
                    "catalog, however long it takes. What is left stays owed and an estimate serves it")
+    e.add_argument("--new-machine", action="store_true", help="the name moves to this machine: its old records are no longer read")
+    r = sub.add_parser("release", help="give a name away: the next inventory under it may be of another machine")
+    r.add_argument("host")
     c = sub.add_parser("check", help="the leave one out check of the estimate, per host")
     c.add_argument("--out", default=None)
     a = ap.parse_args(argv)
@@ -103,6 +106,11 @@ def main(argv=None) -> int:
     if a.cmd == "state":
         rows = state_rows(reg, [a.host] if a.host else None)
         print(json.dumps(rows, indent=1) if a.json else "\n".join(state_text(rows)) or "the registry is empty")
+        return 0
+    if a.cmd == "release":
+        was = reg.machine_of(a.host)
+        reg.release(a.host)
+        print(f"release: the name {a.host} " + (f"was the machine {was}; its next inventory may be of another machine" if was else "had no machine"))
         return 0
     if a.cmd == "import-cache":
         from . import enroll
@@ -150,9 +158,14 @@ def main(argv=None) -> int:
         from ..net.client import Tracker, parse
         tracker = parse(a.tracker)
     if a.host in known and not known[a.host].get("agent"):
-        res = enroll.enroll_shell(reg, a.host, known[a.host], log, only, not a.no_contend, budget_s=budget)
+        from .store import AliasConflict
+        try:
+            res = enroll.enroll_shell(reg, a.host, known[a.host], log, only, not a.no_contend, budget_s=budget, new_machine=a.new_machine)
+        except AliasConflict as why:
+            print(f"enroll: {why}; or enroll with --new-machine when the name moved to this machine")
+            return 2
     elif tracker is not None:
-        res = enroll.enroll_agent(Tracker(*tracker), reg, a.host, log, only, not a.no_contend, budget_s=budget)
+        res = enroll.enroll_agent(Tracker(*tracker), reg, a.host, log, only, not a.no_contend, budget_s=budget, peer=known.get(a.host))
     else:
         print(f"enroll: {a.host} is not a LAN host of {a.peers}; for a host behind an agent give --tracker HOST:PORT")
         return 2

@@ -17,6 +17,10 @@ CATALOG = "catalog"                 # the host name the shapes of the fixed test
 DEFAULT_PATH = "~/.nocturne/registry.sqlite"
 
 
+class AliasConflict(ValueError):
+    """A name of the registry belongs to one machine. A row of another machine under that name is refused."""
+
+
 def pair_key(a: str, b: str) -> str:
     return f"{a} -> {b}"
 
@@ -57,17 +61,41 @@ class Registry:
         finally:
             db.close()
 
-    def put_host(self, inventory: dict, source: str = "agent", **kw) -> int:
+    def machine_of(self, host: str) -> str | None:
+        """The machine a name belongs to: the hostname of its newest inventory. None: no inventory, or released."""
+        return (self.hosts().get(host) or {}).get("hostname") or None
+
+    def check_machine(self, host: str, machine, what: str = "inventory") -> None:
+        """One name, one machine, whichever way it enrolled (over ssh or through an agent). AliasConflict when the
+        registry holds the name for another machine. A value that is missing on either side makes no claim."""
+        have = self.machine_of(host)
+        if have and machine and str(have).lower() != str(machine).lower():
+            raise AliasConflict(f"the name {host} is the machine {have} in the registry; this {what} is of the machine {machine}. Enroll it under "
+                                f"another name, or release the name first (python -m nocturne.registry release {host})")
+
+    def put_host(self, inventory: dict, source: str = "agent", new_machine: bool = False, **kw) -> int:
+        if not new_machine and kw.get("valid", True):
+            self.check_machine(inventory["host"], inventory.get("hostname"))
         return self._put("host", inventory["host"], "", inventory, source, **kw)
 
+    def release(self, host: str, source: str = "operator") -> int:
+        """The operator gives a name away: the next inventory under it may be of another machine. The records of the old
+        machine stay as rows; no plan reads them once the new inventory names another machine (freshness.identity)."""
+        return self._put("host", host, "", {"host": host, "released": True, "was": self.machine_of(host)}, source)
+
     def put_profile(self, host: str, shape_key: str, mode: str, profile: dict, source: str = "agent", **kw) -> int:
+        if kw.get("valid", True):
+            self.check_machine(host, profile.get("host"), "profile")
         return self._put("profile", host, f"{shape_key}|{mode}", profile, source, **kw)
 
     def put_device_summary(self, host: str, summary: dict, source: str = "agent", **kw) -> int:
+        if kw.get("valid", True):
+            self.check_machine(host, summary.get("host"), "device summary")
         return self._put("device", host, "", summary, source, **kw)
 
     def put_link(self, a: str, b: str, link: dict, path: str = "lan", source: str = "agent", **kw) -> int:
-        """The link from a to b as measured on one path type. A pair has one newest row per path type."""
+        """The link from a to b as measured on one path type. A pair has one newest row per path type. A probe that
+        gave no link on a path writes {"failed": why, "time"}: the older record of that path is then no longer read."""
         if path not in PATHS:
             raise ValueError(f"registry: unknown path type {path!r}")
         return self._put("link", a, f"{b}|{path}", link, source, **kw)
@@ -133,7 +161,12 @@ class Registry:
                 all_.setdefault(pair_key(r["host"], b), {})[path] = dict(r["body"], path=path, _t=r["t"], _source=r["source"])
         if by_path:
             return all_
-        return {k: v[next(p for p in PATHS if p in v)] for k, v in all_.items()}
+        out = {}
+        for k, v in all_.items():           # a record of a failed probe says the path gave no link: it is not a link
+            p = next((p for p in PATHS if p in v and not v[p].get("failed")), None)
+            if p is not None:
+                out[k] = v[p]
+        return out
 
     def shapes(self, raw: bool = False) -> dict:
         """{shape key: shape} of the catalog. With raw: {shape key: {"shape", "models", "_t", "_id"}}."""
@@ -154,23 +187,32 @@ class Registry:
             out[(key, mode)] = dict(r["body"], _t=r["t"], _source=r["source"])
         return out
 
-    def wanted(self, host: str, compute_sha256: str | None = None, now: float | None = None, only=None) -> dict:
+    def wanted(self, host: str, compute_sha256: str | None = None, now: float | None = None, only=None, device: str | None = None,
+               threads: int | None = None) -> dict:
         """What the fixed test of a host still owes: {"items": [{"shape_key", "mode", "shape"}], "skipped": [...],
-        "summary": bool, "device"}. An item is owed when its record is missing or stale. `only`: shape keys to look at."""
+        "summary": bool, "device"}. An item is owed when its record is missing, stale, or not a record of this device
+        and thread count. `only`: shape keys to look at. device: the device the host is configured to run on (its
+        peers.yaml entry); without it the default device of the inventory. threads: the `threads` of a cpu entry."""
         from ..placement.budget import machine_budget
         from . import catalog
         inv = self.hosts().get(host) or {}
-        device = str(inv.get("device") or "cpu")
-        mem = inv.get("gpu_gb") if inv.get("backend") == "cuda" else inv.get("ram_gb")
-        budget = machine_budget({"backend": inv.get("backend") or "cpu", "mem_gb": mem})[0] if mem else None
+        device = str(device or inv.get("device") or "cpu")
+        kind = device.split(":")[0]
+        threads = int(threads) if threads and kind == "cpu" else None
+        mem = inv.get("gpu_gb") if kind == "cuda" else inv.get("ram_gb")
+        budget = machine_budget({"backend": {"mps": "metal"}.get(kind, kind), "mem_gb": mem})[0] if mem else None
         shapes = {k: v for k, v in self.shapes().items() if only is None or k in only}
-        items, skipped = catalog.items_for(shapes, device, budget)
+        items, skipped = catalog.items_for(shapes, device, budget, threads=threads)
         have, now = self.host_profiles(host), now or time.time()
-        owed = [i for i in items if (i["shape_key"], i["mode"]) not in have
-                or freshness.record_stale(have[(i["shape_key"], i["mode"])], now, compute_sha256, inv)]
+        runs_with = threads or (inv.get("torch_threads") if kind == "cpu" else None)
+
+        def bad(rec):
+            return freshness.identity(rec, device, None, inv, runs_with)[0] or freshness.record_stale(rec, now, compute_sha256, inv)
+
+        owed = [i for i in items if (i["shape_key"], i["mode"]) not in have or bad(have[(i["shape_key"], i["mode"])])]
         dev = self.device_summary(host)
         return {"items": owed, "skipped": skipped, "device": device,
-                "summary": dev is None or bool(freshness.record_stale(dev, now, compute_sha256, inv))}
+                "summary": dev is None or bool(freshness.identity(dev, device, None, inv)[0] or freshness.record_stale(dev, now, compute_sha256, inv))}
 
     def device_summary(self, host: str) -> dict | None:
         rows = self._newest("device", [host])
@@ -196,7 +238,7 @@ class Registry:
         return {"host": host, "inventory": body, "t": inv[0]["t"], "source": inv[0]["source"],
                 "profiles": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)),
                               "stale": self.stale_reasons(rec(r), now, compute_sha256=compute_sha256, inventory=body)} for r in prof],
-                "links": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)), "rtt_ms": r["body"].get("rtt_ms"), "mb_per_s": r["body"].get("mb_per_s"),
+                "links": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)), "rtt_ms": r["body"].get("rtt_ms"), "mb_per_s": r["body"].get("mb_per_s"), "failed": r["body"].get("failed"),
                            "stale": freshness.link_stale(rec(r), now)} for r in links],
                 "device_summary": bool(dev), "device_summary_t": dev[0]["t"] if dev else None,
                 "device_summary_stale": self.stale_reasons(rec(dev[0]), now, compute_sha256=compute_sha256, inventory=body) if dev else None}

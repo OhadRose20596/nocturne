@@ -589,7 +589,9 @@ def test_a_link_profile_per_path_type_puts_the_paths_into_the_plan(tmp_path):
     typed = dict(base, links={k: dict(v, path="relay" if "air" in k else "mapped", relay_local="m5" in k) for k, v in base["links"].items()})
     f = tmp_path / "links_paths.json"
     f.write_text(json.dumps(typed))
-    out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, links_file=str(f), **kw)
+    with pytest.raises(ValueError, match="which this run may not take"):       # a LAN plan does not take a relay link from a file
+        autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, links_file=str(f), **kw)
+    out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 2, links_file=str(f), steps=["lan", "mapped", "reverse", "relay"], **kw)
     s = out["summary"]
     assert [r["layout"] for r in out["rows"] if r["chosen"]] == [r["layout"] for r in plain["rows"] if r["chosen"]]      # the same rates: the same choice
     hosts = set(out["result"].chosen.hosts)

@@ -328,10 +328,11 @@ The cost in time per decode token (medians):
 What it says:
 
 - **One rank and a pipeline: no cost that three runs can show**, except about 1 percent on the 1.5B pipeline (0.37 ms per token, and all three runs with the recorder are below all three without). On one rank the two sets overlap. The first run of the series (`B4_15b_single_off_r1`, 27.89) is the low one of its cell; that is the spread of 5.4 percent in the table.
-- **A TP group pays.** 15 percent on 1.5B and 6 percent on 7B. In time it is the same on both models: 10.9 and 9.9 ms per decode token, which is 0.17 to 0.19 ms per all-reduce (57 per token). The cost is fixed per all-reduce. Its share is large here because an all-reduce on loopback takes only 1.1 ms on 1.5B and 1.75 ms on 7B (section 13.2).
+- **A TP group pays.** 15 percent on 1.5B and 6 percent on 7B. In time the two differences are close: 10.91 and 9.93 ms per decode token. Spread over the 57 all-reduces of a token that is about 0.19 and 0.17 ms per all-reduce for the whole change. The share is large here because an all-reduce on loopback takes only 1.1 ms on 1.5B and 1.75 ms on 7B (section 13.2).
+- **What these two numbers are, and are not** (review finding M12). They are aggregate differences between a run with the recorder and a run without, three repeats each, two model sizes, both ranks on one GPU. Turning the recorder on changes three things together: the wait for the device before an all-reduce, the clock readings, and the span records. No run changed one of them alone. So the runs do not give a cost of the device sync by itself, and they do not show that the cost per all-reduce is a constant. They show the size of the whole change in this setup.
 - This agrees with the one earlier number: 9.3 ms per step on 1.5B with three TP ranks on the M5 (session 10, `docs/MEASUREMENT.md` section 6).
-- What the recorder adds per all-reduce: a wait for the device at the end of the compute span, so that compute and copy can be told apart, and a clock reading and a record for each of about six spans. `docs/MEASUREMENT.md` section 3 said the sync "moves time, it does not add work". The runs say it also costs about 0.18 ms per all-reduce on MPS. Section 20 of MEASUREMENT now says so.
-- **What it means for the numbers of a TP run.** Tokens per second of a run with `--timeline` are lower than the same run without. On loopback the gap is 6 to 15 percent. Between hosts an all-reduce took 10 to 19 ms over Wi-Fi (section 13.1); if the cost per all-reduce is the same there, the gap is 1 to 2 percent. That is an expectation, not a measurement. The between-host half of B4 is part 2.
+- What the recorder adds per all-reduce: a wait for the device at the end of the compute span, so that compute and copy can be told apart, and a clock reading and a record for each of about six spans. `docs/MEASUREMENT.md` section 3 said the sync "moves time, it does not add work". The runs say the recorder as a whole costs about 0.18 ms per all-reduce on MPS in this setup. Which part of that is the sync is not measured. Section 20 of MEASUREMENT says so.
+- **What it means for the numbers of a TP run.** Tokens per second of a run with `--timeline` are lower than the same run without. On loopback the gap is 6 to 15 percent. Between hosts an all-reduce took 10 to 19 ms over Wi-Fi (section 13.1); if the whole change per all-reduce is the same there, the gap is 1 to 2 percent. That is an expectation built on an assumption the runs do not test, not a measurement. The between-host half of B4 is part 2.
 
 Limits and one repeated run:
 
@@ -494,7 +495,7 @@ What it says:
 
 ## 15. B7: the floor of the network, and gloo as a reference
 
-`python -m nocturne.engines.torch_tp.arfloor --peer 127.0.0.1 --hidden 3584 --count 56 --repeats 50`, M5, loopback, 2026-12-09, torch 2.14.1, with nothing else running. The result file is `experiments/session14_trust/arfloor_m5_loopback.json`. One round is 56 exchanges of one hidden state of 3584 values in bf16 (7192 bytes per frame), both directions. That is the all-reduces of one token of 7B in a group of two, with no compute. `docs/MEASUREMENT.md` section 22.
+`python -m nocturne.engines.torch_tp.arfloor --peer 127.0.0.1 --hidden 3584 --count 56 --repeats 50`, M5, loopback, 2026-12-09, torch 2.14.1, with nothing else running. The result file is `experiments/session14_trust/arfloor_m5_loopback.json`. One round is 56 exchanges of one hidden state of 3584 values in bf16 (7192 bytes per frame), both directions, with no compute. A recorded decode step of 7B in a group of two has 57 all-reduces, not 56 (review finding M10: `B4_7b_tp2_tl_r1`, every decode step of rank `s0/0`). So the number to carry is the time per exchange, and a floor per token is 57 times that. The tool now defaults to 57. `docs/MEASUREMENT.md` section 22.
 
 | transport | median of a round, ms | 10th percentile | 90th percentile | min | per exchange, µs |
 |---|---|---|---|---|---|
@@ -503,8 +504,9 @@ What it says:
 | `torch.distributed`, gloo | 27.927 | 27.683 | 28.200 | 27.307 | 498.7 |
 
 - The installed torch has gloo, and its all-reduce accepts bf16 tensors. Nothing was installed.
-- Our transport: 2.9 ms per token for the 56 exchanges, 52 µs each. Both ends agree within 1 percent.
-- gloo is 9.6 times slower on this link. I do not read this as "our transport is better". On loopback there is no wire, so both numbers are the cost of system calls, copies and wake-ups. The gloo half also does an all-reduce (an add on the CPU and its own algorithm), not two bare frames. What it does show: our exchange has no overhead that a library all-reduce avoids.
+- Our transport: 52 µs per exchange (2.9 ms for the 56 of a round). For the 57 all-reduces of a decode token that is 2.96 ms. Both ends agree within 1 percent.
+- The far side made its random payload inside its first round. That round is one of the five warm-up rounds, which are not counted, so no timed round held it. The tool now makes the payload once per side and the test checks it.
+- gloo is 9.6 times slower on this link. I do not read this as "our transport is better". On loopback there is no wire, so both numbers are the cost of system calls, copies and wake-ups. The gloo half also does an all-reduce (an add on the CPU and its own algorithm), not two bare frames. So the two rows are not the same work. What the gloo row shows is only this: a library collective for the same tensor, on the same link, is not faster than our exchange. It does not show that our exchange has no overhead that could be removed (review finding M10).
 - The use of the number is in part 2, between hosts: if the TP token time is close to compute plus this floor measured on the real link, the TP is network bound.
 - Ports: 50077 (our transport) and 50078 (the gloo rendezvous), both bound to 127.0.0.1. gloo opens further ports of its own choice on loopback. Security is deferred by ADR-009.
 
@@ -561,7 +563,7 @@ Smallest difference between neighbours:
 | device states, the two waits as one | 17.7 | 13.2 | 15.5 | 19.0 | transfer and wait: a cross hatch on the wait |
 | groups | 21.4 | 13.5 | 18.5 | 24.0 | communication and idle: table columns with a head, never stacked |
 | phases of a run | 17.2 | 9.6 | 4.4 | 15.7 | warm-up and prefill: a hatch on the warm-up request |
-| requests (Okabe and Ito, cyclic) | 20.4 | 11.4 | 19.7 | 18.9 | orange and bluish green: the request number on every block |
+| requests (Okabe and Ito, cyclic) | 20.4 | 11.4 | 19.7 | 18.9 | orange and bluish green: the request number, on a block wide enough for it, in the request row above the lanes, and in the tooltip of every block |
 | parts of an all-reduce | 0.0 | 0.0 | 0.0 | 0.0 | pairs share a color on purpose: dots, upright lines, a slanted hatch, a cross hatch |
 | dashboard series, light | 33.6 | 24.7 | 31.7 | 30.8 | none |
 | dashboard series, dark | 25.2 | 25.3 | 23.9 | 20.0 | none |
@@ -570,7 +572,7 @@ Smallest difference between neighbours:
 What this says, plainly:
 
 - The device states pass the bar with no second encoding. This is the palette of session 11, unchanged.
-- The request colors are the eight of Okabe and Ito. As a cycle they do not pass on color alone: orange next to bluish green is 11.4 under protanopia. Every request block carries its number, so a request can be followed in grayscale. That is the second encoding C3 asked for.
+- The request colors are the eight of Okabe and Ito. As a cycle they do not pass on color alone: orange next to bluish green is 11.4 under protanopia. A request is told by its number, so it can be followed in grayscale. That is the second encoding C3 asked for. Where the number is (review finding M13, checked on the canvas itself by `tests/bench/lanes_harness.js`): on every block that is wide enough for it, waits included; in the request row above the lanes, which has one row per slot, so two requests in flight never share a band; and in the tooltip of every block and of every band. A block narrower than its number has the strip of the request color only. At the zoom of the whole window that is most blocks of a long run, so there the request row and the tooltip carry the number. A warm-up request has a hatched band, and the legend says so.
 - The status colors (good, warn, serious, critical) do not pass on color alone under any view. They never appear without a text label.
 
 A second tool was run as a cross-check: the palette validator of the chart skill used in this session (`validate_palette.js`). It agrees on the numbers: 14.1 (deuteranopia) and 16.2 (full) for the states, 11.4 (protanopia) for the requests. It also applies rules that are not in our bar, and both palettes fail them: a lightness band and a chroma floor (our pale grays and light orange are pale on purpose; yellow and black are part of the Okabe and Ito set), and a contrast warning below 3 to 1 against the surface, which it says must be answered by labels or a table. Labels and the table are there. I did not change the colors to pass a bar that is not ours.
@@ -657,3 +659,86 @@ The compute code hash did not change through parts B and C, so the profiles of s
 - The NVLink reference was not run and nothing was rented.
 - Nothing was installed. torch was not touched.
 - The cost model of the planner was not changed.
+
+## 21. The Codex review of `0441b30..8ff99de`, and the state after the fixes
+
+2026-12-12, M5 alone, loopback, temporary registries and local files. No router was asked. No other machine was used. Part 2 was not started.
+
+The review is `experiments/session14_trust/REVIEW_CODEX.md`: 6 high, 16 medium and 4 low findings. The reviewer's text is unchanged. My answer to every finding is at the end of that file, with the tests by name. Sections 1 to 20 above describe the state at `8ff99de` and are left as they were, except three wordings the review found wrong (section 12 for M12, section 15 for M10, section 17.3 for M13).
+
+### 21.1 State per finding
+
+| finding | state | what changed, in one line |
+|---|---|---|
+| H1 | fixed | A record is read only when it is a record of this run: device kind, shape and mode, machine, thread count (`freshness.identity`). Enrollment runs on the configured device and threads. |
+| H2 | fixed | An estimate and its leave one out set rest only on records that are fresh and of this device. What was left out is named. |
+| H3 | fixed | Every mode is checked before it competes. The source of a host is the record of the mode that won. |
+| H4 | fixed | One path per pair, only a path the pair may take now, a failed probe is kept as a row and is not a link, two directions on two paths are printed apart. |
+| H5 | fixed | One name, one machine, for both enroll paths (`AliasConflict`, the tracker answers 409, `release`, `--new-machine`). |
+| H6 | fixed | Critical compute and its window hold the same timed requests. A partial trace is flagged (`incomplete`, `complete`) and the card says so. |
+| M1 | fixed | An explicit file is held to the identity rule and to the paths of the run, and every plan carries its sources. |
+| M2, M16 | fixed | A new shape joins the catalog before anything is asked. `--no-checks` measures nothing. |
+| M3 | fixed | A cache hit is source `cache` with its age, not "measured now". |
+| M4 | fixed | Every profile records its thread count. A cpu record of another count is not read. |
+| M5 | fixed | A time ahead of the clock, or not a number, makes a record stale. |
+| M6 | fixed | Prefill is told by the prompt length of the request list, so a prefill step of one token is prefill. |
+| M7 | fixed in part | The check compares tags and counts waits with no bytes, and it is set against the transport counters. A frame number from the sender is deferred: it changes the wire. |
+| M8 | fixed | A wait with a rank that has no clock relation is not split and has no flight. |
+| M9 | fixed | Every flight says whether the start of its read was recorded. The head reader thread now hands it over. |
+| M10 | fixed | The floor counts 57 exchanges, is read per exchange, and no timed round makes a payload. The gloo sentence is corrected. |
+| M11 | fixed | A gloo rank refuses every interface and an unnamed interface before a socket is opened. |
+| M12 | fixed by wording | The recorder cost is an aggregate difference. No cost of the sync alone is claimed. |
+| M13 | fixed | A hatched warm-up band, one request row per slot, the number on waits, and the claim corrected. Tested on the canvas calls under node. |
+| M14 | fixed | A timeline, sample, record, job or log file that leads outside the run folder is not opened. |
+| M15 | fixed | The loader refuses a row of the wrong types. The tooltip writes numbers and escaped text only. |
+| L1 to L4 | fixed | The recorder clock is scoped to live recorders. Page times keep whole ns. A run with no decode step keeps its table. The skip filter covers the unpaired tail. |
+
+Found in passing and closed: the dashboard route that serves a file of a run folder followed a link out of the folder and would have served the target (same class as M14).
+
+### 21.2 Checks after the fixes
+
+| check | command | result |
+|---|---|---|
+| repository Python (`.venv`) | `.venv/bin/python -m pytest tests -q -p no:cacheprovider` | 523 passed, 18 skipped, 1 warning |
+| engine Python (torch 2.14.1) | the command of section 20 | 953 passed, 11 skipped (913 and 11 at `8ff99de`) |
+| mutation check | `.venv/bin/python experiments/session14_trust/mutate.py experiments/session14_trust/mutation_review.json` | 62 of 62 caught (the 32 of section 7 and 30 for the rules of the review) |
+| the old gate | `gate_compare.py runs/G1_gate_endcode_r1 runs/G2_gate_rvwcode_r1` | tokens equal (79), 0 of 30 frame values differ, 74 decode steps, 2.0 frames and 3112 bytes per decode step, 0 of 60 link counters differ |
+| the new tests on a copy of `8ff99de` | the copy is `git archive 8ff99de` plus the new test files, in a temporary folder | 41 new tests fail there (40 under the engine Python, the tracker test of H5 under `.venv`), and so do the two dashboard tests that were extended |
+| frame counters, recorded runs | `timeline.counters_check` over the 123 completed runs with a timeline | the step frames equal the frames checked in every run; no tag differs |
+
+The gate run `G2_gate_rvwcode_r1` is the gate placement with none of the new options (`--subset 4 --tokens 16 --long 1 --fixed 64`, qwen2.5-1.5b-bf16, PP 2, both ranks on mps, loopback). Its folder is in `runs/`, without `first_logits.npz`. The sleep guard the run started was stopped after it.
+
+The first engine suite run after the fixes had 3 failures out of 964. All three were old tests whose expectation the review fixes change on purpose. They were updated, and the suite was run again in full:
+
+| old test | why it changed |
+|---|---|
+| `test_a_profile_of_the_default_mode_keeps_the_keys_of_before` (session 13) | A profile of the default mode now holds `torch_threads` (M4). It still holds no `compute_dtype` and no `resident`. |
+| `test_a_link_profile_per_path_type_puts_the_paths_into_the_plan` (part 0) | A link file with a relay link is refused by a plan with only the LAN step on (M1). The test now asserts the refusal, then plans with the steps on. |
+| `test_the_import_keeps_what_passes_the_rules_and_says_why_for_the_rest` (part 1) | The fixture's link file had the time of the test run, ahead of the fixed clock of the test. That is now stale (M5). The fixture sets the file time. |
+
+Other old tests changed with the fixes: the test of a plan from two files asserts the source labels (M1); the identity gate test for an agent host passes the relay step (M1); two tests of the head reader queue read five fields (M9); the exact rows of flights and of communication blocks gained a column (M9); the dashboard lanes fixture carries a clock record, and the case with no clock is asserted apart (M8).
+
+### 21.3 Hashes
+
+| | at `8ff99de` | after the fixes | why |
+|---|---|---|---|
+| engine hash | `93d6600e7a37...` | `1ef69edc03ea527154f0393023c53f50396a9a4276e7904eefda8340cc0ff0f5` | the recorder, the timeline, the planner side |
+| compute code hash | `6e604b4b28c4...` | `dad1580611c23309bbfaf20b867ff807eb30c7b92cabad3b97cd09fca884f555` | `profile.py` records the thread count (M4) |
+| networking code hash | `7486e4aed9ed...` | `d0e1b5bc67246fc254a4f2466931dc642160ef49dd380e62791a6207b815a1a3` | the inventory (H1), the failed probe row (H4) |
+
+What follows for the hosts:
+
+- Every host needs `git pull`. A rank of the old code is refused.
+- Every agent and every guest joins again.
+- Every LAN host enrolls again: `python -m nocturne.registry enroll HOST`. The compute code hash changed, so the profiles of 2026-12-09 are stale by rule 1. A plan still reads a stale record and says so; it never reads a record of another device, shape, machine or thread count.
+- The M5 was not enrolled again in this step. Its records of section 2 are in the registry and are stale by rule 1.
+
+### 21.4 Not done, and limits
+
+- M7: no frame number from the sender. Two frames of equal size and equal tags that change places, and a frame missing at both ends, are not seen by the check. It needs a field in the frame header, which changes the bytes of every frame and so breaks the old gate. It belongs in a step that may change the wire.
+- M12: no run that changes the device sync alone was made. The cost of the sync by itself is not known.
+- M13: no text alternative per block for a screen reader. The table under the timeline is the text form of the seconds.
+- The pages in a browser. Two pages were built with the new code from recorded runs and opened, with no console error: `timeline.html` of a copy of `A5_t3_15b_wifi_r1` (session 11, three hosts: the request row, the number on waits, dashed flights, since that run did not record the start of a read) and the explorer export of `B4_15b_tp2_tl_r1`, request 1 (the hatched warm-up band and its legend entry). Not opened: the dashboard run page, a run with several slots, and a run with no decode step (L3). For those the tests check the page data, the order of the calls in the template, and the drawing calls of `lanes.js` under node.
+- The identity rule compares what a record holds. A record from before the fix lacks some fields; it is read and marked "not verified".
+- A host that is not behind an agent counts as on the LAN of the tracker (ADR-010 as it stands). A LAN host in another home would be read with its LAN link.
+- Everything here ran on one machine. Section 3 of `03_INTERNET.md` is on hold. Part 2 was not started.

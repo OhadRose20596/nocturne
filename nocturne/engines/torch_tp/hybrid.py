@@ -1099,9 +1099,9 @@ class HeadReader:
                 for sock in got:
                     sp, link = self.links[sock]
                     frame = link.recv(decode=self.decode)
-                    self.q.put((sp, link.last_recv, frame, clock.now_ns() if self.stamp else 0))      # the time the frame was off the socket
+                    self.q.put((sp, link.last_recv, frame, clock.now_ns() if self.stamp else 0, link.last_head_ns))      # off the socket; header read
         except BaseException as e:      # noqa: BLE001 - raised by the scheduler when it takes this entry
-            self.q.put((None, 0, e, 0))
+            self.q.put((None, 0, e, 0, None))
 
     def stop(self) -> None:
         try:
@@ -1526,7 +1526,7 @@ class Coordinator:
             first = block
             while True:
                 try:
-                    sp, nbytes, frame, t_read = reader.q.get(first, CTL_TIMEOUT_S if first else None)
+                    sp, nbytes, frame, t_read, t_head = reader.q.get(first, CTL_TIMEOUT_S if first else None)
                 except queue.Empty:
                     if first:
                         raise TimeoutError(f"no head result in {CTL_TIMEOUT_S:.0f} s") from None
@@ -1545,7 +1545,7 @@ class Coordinator:
                     raise RuntimeError(f"head frame from {sp.name} for slot {s}, which waits for none")
                 if rec:
                     rec.use(st["ctx"])
-                    rec.lap_to("recv_wait", t_read, sp.name, nbytes, CH_CTL)      # the wait ended when the reader had the frame
+                    rec.lap_to("recv_wait", t_read, sp.name, nbytes, CH_CTL, t_head)      # the wait ended when the reader had the frame
                 st["cands"].append((bits_f32(aux1), aux0 & IDX_MASK))
                 if st["want_logits"]:
                     st["parts"].append((sp.head_rows[0], _from_wire(payload, shape, dtype).float()))

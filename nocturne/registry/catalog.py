@@ -71,14 +71,16 @@ def bench_bytes(shape: dict) -> float:
     return max(layer_bytes(shape, k) for k in shape["kinds"]) + side + BENCH_MARGIN_BYTES
 
 
-def items_for(shapes: dict, device: str, budget_gb: float | None = None, wire: str = WIRE) -> tuple:
+def items_for(shapes: dict, device: str, budget_gb: float | None = None, wire: str = WIRE, threads: int | None = None) -> tuple:
     """(items, skipped) for one host. shapes: {shape key: shape}. An item is {"shape_key", "mode", "shape"}: the shape
     key is the key of the default mode, the shape is the one of the mode. A shape whose benchmark does not fit the
-    budget is skipped with the reason."""
+    budget is skipped with the reason. threads: the thread count a cpu host is configured to run with; the benchmark
+    then runs with it, as the run does."""
     items, skipped = [], []
+    threads = threads if str(device).split(":")[0] == "cpu" else None
     for key in sorted(shapes):
         for mode in modes_for(shapes[key], device, wire):
-            ms = mode_shape(shapes[key], mode[0] if mode[0] != wire else None, mode[1])
+            ms = mode_shape(shapes[key], mode[0] if mode[0] != wire else None, mode[1], threads)
             need = bench_bytes(ms)
             if budget_gb is not None and need > budget_gb * 1e9:
                 skipped.append({"shape_key": key, "mode": mode_key(mode, wire),

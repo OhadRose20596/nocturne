@@ -37,6 +37,7 @@ const STATES = [
 // the server gives a device whose wait split cannot be read one "wait" in place of the two; null is "does not apply to this device"
 const stateParts = d => STATES.map(st => st.key in d.ms ? d.ms[st.key] : null);
 const splitWords = d => d.split_reliable !== false ? "kept" : d.near_split_share_of_wait == null ? "not separable (the record has no clock bound check)"
+  : d.no_clock_ms ? `not separable: ${d.no_clock_ms.toFixed(1)} ms of the two waits has a rank with no clock measurement at one end`
   : `not separable: ${Math.round(100 * d.near_split_share_of_wait)}% of the two waits is within one clock bound (up to ${d.bound_ms.toFixed(2)} ms) of their split point`;
 const PARTS = [
   { key: "compute", label: "Compute", color: "var(--s1)", get: m => (m.compute || 0) + (m.other || 0) },

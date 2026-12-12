@@ -34,7 +34,8 @@ const Lanes = (function () {
     opt = opt || {};
     style();
     const C = D.colors, R = D.ranks, DV = D.devices, dpr = window.devicePixelRatio || 1;
-    const LW = 176, RP = 14, TOP = 8, REQ_H = 16, AX = 48, GAP = 20;
+    const SLOTS = Math.min(6, Math.max(1, ...(D.requests || []).map(q => (Number.isInteger(q[4]) ? q[4] : 0) + 1)));      // one row of the request band per slot
+    const LW = 176, RP = 14, TOP = 8, REQ_ROW = 19, REQ_H = REQ_ROW * SLOTS - 3, AX = 48, GAP = 20;
     const FLIGHTS_MAX = 400;       // more frames in flight than this in one view: no line is drawn, a line of text says so
     let mode = opt.mode || "two", view = (opt.view || D.domain).slice(), W = 0, H = 0, rows = [], sub = {}, crowded = false;
     el.innerHTML = "";
@@ -52,8 +53,9 @@ const Lanes = (function () {
     const comp = R.map(mk), comm = R.map(() => KIND.map(mk)), fl = mk(), st = DV.map(() => [0, 1, 2, 3, 4, 5].map(mk));
     const put = (a, it) => { a.push(it); a.maxDur = Math.max(a.maxDur, it[1] - it[0]); };
     D.compute.forEach(c => put(comp[c[0]], [c[1], c[2], c[3], c[4], c[5]]));                       // t0, t1, req, step, sync
-    D.comm.forEach(c => put(comm[c[0]][c[1]], [c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]]));   // t0, t1, req, peer, bytes, far bytes, frame, step
-    D.flights.forEach(f => put(fl, [f[2], f[3], f[0], f[1], f[4], f[5], f[6], f[7]]));             // t0, t1, from, to, bytes, req, frame, far bytes
+    D.comm.forEach(c => put(comm[c[0]][c[1]], [c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]]));   // t0, t1, req, peer, bytes, far bytes, frame, step, holds the read
+    const blind = f => f[8] == null ? (D.has_read ? 0 : 1) : f[8];                                  // the end kind of a flight; pages from before it had one flag
+    D.flights.forEach(f => put(fl, [f[2], f[3], f[0], f[1], f[4], f[5], f[6], f[7], blind(f)]));   // t0, t1, from, to, bytes, req, frame, far bytes, end kind
     (D.states || []).forEach(s => put(st[s[0]][s[1]], [s[2], s[3], s[1]]));                         // t0, t1, state
     [fl].concat(comp, ...st, ...comm).forEach(a => a.sort((x, y) => x[0] - y[0]));
 
@@ -71,6 +73,8 @@ const Lanes = (function () {
     }
     const F = { compute: C.state.compute, transfer: C.state.transfer, net_wait: pattern(C.state.net_wait, false), peer_wait: pattern(C.state.peer_wait, false),
                 wait: pattern(C.wait, true), idle: C.state.idle };
+    const warmFill = {};         // a warm-up request: its color, hatched
+    const warm = r => { const k = r % C.request.length; return warmFill[k] || (warmFill[k] = pattern(C.request[k], false)); };
     const stateFill = C.order.map(k => C.hatched.includes(k) ? F[k] : C.state[k]).concat([F.wait]);
     const stateName = C.order.map(k => C.label[k]).concat([C.wait_label]);
 
@@ -91,6 +95,7 @@ const Lanes = (function () {
       });
       H = y - GAP + 8 + AX;
     }
+    const reqRow = q => (Number.isInteger(q[4]) ? q[4] : 0) % SLOTS;
     const X = t => LW + (t - view[0]) / (view[1] - view[0]) * (W - LW - RP);
     const Tm = x => view[0] + (x - LW) / (W - LW - RP) * (view[1] - view[0]);
 
@@ -110,12 +115,14 @@ const Lanes = (function () {
       }
       flush();
     }
-    function tag(ink) {          // the request of a block: a strip in its color and its number
+    function tag(ink, halo) {    // the request of a block: a strip in its color, and its number where the block is wide enough for it
       return (it, a, w, y, h) => {
-        if (it[2] == null || it[2] < 0) return;
+        if (!Number.isInteger(it[2]) || it[2] < 0) return;
         ctx.fillStyle = C.request[it[2] % C.request.length]; ctx.fillRect(a, y, w, 3);
         const s = String(it[2]);
-        if (w >= ctx.measureText(s).width + 6) { ctx.fillStyle = ink; ctx.fillText(s, a + 3, y + h - 3); }
+        if (w < ctx.measureText(s).width + 6) return;          // too narrow: the request row above and the tooltip name the request
+        if (halo) { ctx.lineWidth = 3; ctx.strokeStyle = C.surface; ctx.strokeText(s, a + 3, y + h - 3); ctx.lineWidth = 1; }
+        ctx.fillStyle = ink; ctx.fillText(s, a + 3, y + h - 3);
       };
     }
     function outline(it, a, w, y, h) {      // a copy: a box with the transfer color on its edge
@@ -135,13 +142,15 @@ const Lanes = (function () {
         ctx.fillText(sec ? (t / 1000).toFixed(step >= 1000 ? 0 : step >= 100 ? 1 : 2) : t.toFixed(step >= 1 ? 0 : step >= .1 ? 1 : 2), x, yb + 14); });
       ctx.fillText(`${D.origin || "time"} (${sec ? "s" : "ms"}), coordinator clock`, LW + (W - LW - RP) / 2, yb + 28);
       ctx.save(); ctx.beginPath(); ctx.rect(LW, 0, W - LW - RP, H); ctx.clip();
-      // requests: one band per request, hatched for a warm-up request
+      // requests: one band per request in the row of its slot, hatched for a warm-up request, with its number under it
       (D.requests || []).forEach(q => {
         const a = Math.max(X(q[1]), LW), b = Math.min(X(q[2]), W - RP);
-        if (b <= LW || a >= W - RP) return;
-        const y = TOP + (q[4] % 2) * 8, c = C.request[q[0] % C.request.length];
-        ctx.fillStyle = c; ctx.globalAlpha = q[3] ? .45 : 1; ctx.fillRect(a, y, Math.max(b - a, 1), 7); ctx.globalAlpha = 1;
-        if (b - a > 34) { ctx.textAlign = "left"; ctx.fillStyle = C.text; ctx.fillText((q[3] ? "warm-up " : "request ") + q[0], a + 3, TOP + REQ_H + 8); }
+        if (b <= LW || a >= W - RP || !Number.isInteger(q[0])) return;
+        const y = TOP + reqRow(q) * REQ_ROW, w = Math.max(b - a, 1);
+        ctx.fillStyle = q[3] ? warm(q[0]) : C.request[q[0] % C.request.length]; ctx.fillRect(a, y, w, 7);
+        const full = (q[3] ? "warm-up " : "request ") + q[0], brief = (q[3] ? "w" : "") + q[0];
+        const s = w >= ctx.measureText(full).width + 6 ? full : w >= ctx.measureText(brief).width + 2 ? brief : null;     // narrower still: the tooltip of the band
+        if (s) { ctx.textAlign = "left"; ctx.fillStyle = C.text; ctx.fillText(s, a + (s === full ? 3 : 1), y + 17); }
       });
       rows.forEach(row => row.lanes.forEach(L => {
         ctx.fillStyle = C.grid; ctx.fillRect(LW, L.y + L.h, W - LW - RP, 1);
@@ -151,7 +160,7 @@ const Lanes = (function () {
           const h2 = Math.floor(L.h / 2), M = comm[L.r];
           ctx.fillStyle = C.state.transfer; blocks(M[0], L.y, L.h, C.state.transfer, outline);
           blocks(M[1], L.y, h2, F.transfer, tag(C.surface));
-          blocks(M[3], L.y + h2, L.h - h2, F.wait); blocks(M[4], L.y + h2, L.h - h2, F.net_wait); blocks(M[5], L.y + h2, L.h - h2, F.peer_wait);
+          [[3, F.wait], [4, F.net_wait], [5, F.peer_wait]].forEach(([k, f]) => blocks(M[k], L.y + h2, L.h - h2, f, tag(C.text, true)));
           blocks(M[2], L.y + h2, L.h - h2, F.transfer, tag(C.surface));
         }
       }));
@@ -166,7 +175,8 @@ const Lanes = (function () {
         if (f[0] > view[1]) break;
         if (f[1] < view[0]) continue;
         const p = ends(f); if (!p) continue;
-        ctx.globalAlpha = .55; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.setLineDash(f[8] ? [4, 3] : []);       // dashed: the start of the read was not recorded, the line ends with the wait and read
+        ctx.globalAlpha = .55; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.stroke(); ctx.globalAlpha = 1; ctx.setLineDash([]);
         if (p[2] - p[0] >= 64) {
           const s = "in flight " + ms(f[1] - f[0]), w = ctx.measureText(s).width, mx = (p[0] + p[2]) / 2, my = (p[1] + p[3]) / 2 - 3;
           if (!seen.some(b => Math.abs(b[0] - mx) < (b[2] + w) / 2 + 6 && Math.abs(b[1] - my) < 12)) {
@@ -220,6 +230,10 @@ const Lanes = (function () {
         const ex = p[0] + u * dx - px, ey = p[1] + u * dy - py;
         if (ex * ex + ey * ey <= 9 && !(mode === "two" && u < .04) && !(mode === "two" && u > .96)) return { kind: "flight", it: f };
       }
+      if (py >= TOP && py < TOP + SLOTS * REQ_ROW) {
+        const k = Math.floor((py - TOP) / REQ_ROW), q = (D.requests || []).find(q => reqRow(q) === k && t >= q[1] - tol && t <= q[2] + tol);
+        return q ? { kind: "request", it: [q[1], q[2], q[0], q[3], q[4]] } : null;
+      }
       for (const row of rows) for (const L of row.lanes) {
         if (py < L.y || py > L.y + L.h) continue;
         if (L.kind === "state") { for (const list of st[row.di]) { const it = pick(list); if (it) return { kind: "state", it, di: row.di }; } return null; }
@@ -231,19 +245,22 @@ const Lanes = (function () {
       return null;
     }
     function words(h) {
-      const it = h.it, at = `<br>at ${it[0].toFixed(3)} ms, for ${ms(it[1] - it[0])}`;
-      const rq = q => q == null || q < 0 ? "" : ` · request ${q}`;
-      if (h.kind === "flight") return `<b>frame in flight</b>${rq(it[5])}<br>${esc(R[it[2]])} to ${esc(R[it[3]])}, frame ${it[6] == null ? "?" : it[6]} of its socket<br>` +
-        `bytes sent ${nb(it[4])}, bytes received ${nb(it[7])}<br>from the end of the send call to ${D.has_read ? "the start of the read" : "the end of the receiver's wait and read"}: ${ms(it[1] - it[0])}`;
+      // every field written here is a whole number, a number formatted by ms() or nb(), or text through esc()
+      const it = h.it, int = v => Number.isInteger(v) ? v : null, at = `<br>at ${Number(it[0]).toFixed(3)} ms, for ${ms(it[1] - it[0])}`;
+      const rq = q => int(q) == null || q < 0 ? "" : ` · request ${int(q)}`, stp = v => int(v) != null && v >= 0 ? " · step " + int(v) : "";
+      if (h.kind === "request") return `<b>${it[3] ? "warm-up request" : "request"} ${int(it[2])}</b>${it[3] ? " (not counted)" : ""} · slot ${int(it[4]) == null ? 0 : int(it[4])}${at}`;
+      if (h.kind === "flight") return `<b>frame in flight</b>${rq(it[5])}<br>${esc(R[it[2]])} to ${esc(R[it[3]])}, frame ${int(it[6]) == null ? "?" : int(it[6])} of its socket<br>` +
+        `bytes sent ${nb(it[4])}, bytes received ${nb(it[7])}<br>from the end of the send call to ` +
+        `${it[8] ? "the end of the receiver's wait and read (the start of this read was not recorded)" : "the start of the read"}: ${ms(it[1] - it[0])}`;
       if (h.kind === "state") return `<b>${esc(DV[h.di].name)}</b><br>${esc(stateName[it[2]])}${at}`;
       const who = `<b>${esc(R[h.r])}</b>`;
-      if (h.kind === "compute") return `${who}${rq(it[2])}${it[3] >= 0 ? " · step " + it[3] : ""}<br>compute${it[4] ? " (the wait for the device before an all-reduce)" : ""}${at}`;
-      const peer = it[3] >= 0 ? esc(R[it[3]]) : "the coordinator";
-      const fr = it[6] == null ? "" : `<br>frame ${it[6]} of its socket`;
-      if (h.kind === "send") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>send call to ${peer}${fr}<br>bytes sent ${nb(it[4])}, bytes received at the other end ${nb(it[5])}${at}`;
-      if (h.kind === "read") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>receive from ${peer}: the read${fr}<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}${at}`;
-      if (h.kind === "copy") return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>${WORDS.copy}${at}`;
-      return `${who}${rq(it[2])}${it[7] >= 0 ? " · step " + it[7] : ""}<br>${WORDS[h.kind]}, for a frame from ${peer}${fr}` +
+      if (h.kind === "compute") return `${who}${rq(it[2])}${stp(it[3])}<br>compute${it[4] ? " (the wait for the device before an all-reduce)" : ""}${at}`;
+      const peer = int(it[3]) != null && it[3] >= 0 && it[3] < R.length ? esc(R[it[3]]) : "the coordinator";
+      const fr = int(it[6]) == null ? "" : `<br>frame ${int(it[6])} of its socket`;
+      if (h.kind === "send") return `${who}${rq(it[2])}${stp(it[7])}<br>send call to ${peer}${fr}<br>bytes sent ${nb(it[4])}, bytes received at the other end ${nb(it[5])}${at}`;
+      if (h.kind === "read") return `${who}${rq(it[2])}${stp(it[7])}<br>receive from ${peer}: the read${fr}<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}${at}`;
+      if (h.kind === "copy") return `${who}${rq(it[2])}${stp(it[7])}<br>${WORDS.copy}${at}`;
+      return `${who}${rq(it[2])}${stp(it[7])}<br>${WORDS[h.kind]}${it[8] ? " and the read of the frame (the start of this read was not recorded)" : ""}, for a frame from ${peer}${fr}` +
         `${it[4] == null ? "" : `<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}`}${at}`;
     }
     let drag = null;
@@ -302,8 +319,11 @@ const Lanes = (function () {
         if (has(5)) sw(WORDS.peer_wait, fill(F.peer_wait, 7, 7));
         if (has(3)) sw(WORDS.wait, fill(F.wait, 7, 7));
       }
-      sw("frame in flight", g => { g.strokeStyle = C.flight; g.globalAlpha = .55; g.beginPath(); g.moveTo(1, 3); g.lineTo(21, 11); g.stroke(); });
-      if (mode === "two") sw("request: a strip in its color and its number", g => { g.fillStyle = F.compute; g.fillRect(0, 0, 22, 14); g.fillStyle = C.request[1]; g.fillRect(0, 0, 22, 3);
+      const line = dash => g => { g.strokeStyle = C.flight; g.globalAlpha = .55; g.setLineDash(dash); g.beginPath(); g.moveTo(1, 3); g.lineTo(21, 11); g.stroke(); };
+      if (fl.some(f => !f[8]) || !fl.length) sw("frame in flight", line([]));
+      if (fl.some(f => f[8])) sw("frame in flight, the start of its read not recorded (dashed)", line([4, 3]));
+      if ((D.requests || []).some(q => q[3])) sw("warm-up request (hatched, not counted)", g => { g.fillStyle = warm((D.requests.find(q => q[3]) || [0])[0]); g.fillRect(0, 3, 22, 7); });
+      if (mode === "two") sw("request: a strip in its color, its number where it fits", g => { g.fillStyle = F.compute; g.fillRect(0, 0, 22, 14); g.fillStyle = C.request[1]; g.fillRect(0, 0, 22, 3);
         g.fillStyle = C.surface; g.font = "10px sans-serif"; g.fillText("1", 3, 12); });
       def.textContent = mode === "one"
         ? "One lane per device: every instant has one state, and idle is a block. This is the view of the run card and of the pages before session 14."
@@ -311,7 +331,8 @@ const Lanes = (function () {
           "to the kernel and returns. A receive block is the read only. The hatched block before it is the wait: the receiver was ready and the frame had not arrived, " +
           "so the receive side is wider than the send side. The thin line between two rows is the frame in flight, from the end of the send call to the start of the " +
           "read, with its duration. Time in the buffer of a busy receiver counts as in flight. The bytes are the same at both ends: the sender records what it sent, " +
-          "the receiver what it read, and a tooltip shows both with the frame number." + (D.notes && D.notes.length ? " " + D.notes.join(" ") : "");
+          "the receiver what it read, and a tooltip shows both with the frame number. The row above the lanes has one band per request, with its number; " +
+          "a block too narrow for its number names its request in the tooltip." + (D.notes && D.notes.length ? " " + D.notes.join(" ") : "");
     }
 
     controls(); legend();

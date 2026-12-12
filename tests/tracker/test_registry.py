@@ -1,5 +1,6 @@
 """The registry store: append only, newest valid row, links per path type, two writers.
 Run: .venv/bin/python -m pytest tests/tracker/test_registry.py"""
+import os
 import threading
 import time
 
@@ -183,6 +184,7 @@ def old_cache(tmp_path, fresh: bool):
     (phase / "profile_x_r1.json").write_text(json.dumps({"shape": shape, "model": "qwen-x", "hosts": {
         "air": dict(prof, time=NOW - 7200), "gtx": {"kinds": [], "time": NOW}}}))
     (phase / "links_median.json").write_text(json.dumps({"links": {"m5 -> air": {"rtt_ms": 4.0, "mb_per_s": 30.0}}}))
+    os.utime(phase / "links_median.json", (NOW - 3600, NOW - 3600))       # the time of a link is the time of its file
     return str(tmp_path / "profile"), tmp_path / "repo", key
 
 
@@ -347,3 +349,55 @@ def test_the_refresher_probes_every_online_lan_pair_once(reg):
     res = enroll.refresh_links(reg, LAN, lambda *a: None, answers=lambda p: p["name"] != "gtx", pair=a_pair(calls))
     assert [(c[0], c[1]) for c in calls] == [("air", "m5"), ("air", "m5b")] and res["online"] == ["air", "m5", "m5b"] and not res["failed"]
     assert reg.get_links(["m5", "air"], by_path=True)["air -> m5"]["lan"]["_source"] == "refresh"
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md), H5: one name, one machine, whichever way it enrolled -------------------------------
+def test_h5_a_name_belongs_to_one_machine(reg):
+    from nocturne.registry.store import AliasConflict
+    reg.put_host({"host": "gtx", "hostname": "DESKTOP-A", "device": "cuda:0"}, source="enroll")          # enrolled over ssh
+    reg.put_profile("gtx", "k", "default", {"host": "DESKTOP-A", "decode_ms": 1.0})
+    with pytest.raises(AliasConflict, match="the name gtx is the machine DESKTOP-A in the registry; this inventory is of the machine LAPTOP-B"):
+        reg.put_host({"host": "gtx", "hostname": "LAPTOP-B", "device": "cpu"}, source="agent")           # another machine joins as an agent under the name
+    with pytest.raises(AliasConflict, match="this profile is of the machine LAPTOP-B"):
+        reg.put_profile("gtx", "k", "default", {"host": "LAPTOP-B", "decode_ms": 9.0})
+    with pytest.raises(AliasConflict, match="this device summary is of the machine LAPTOP-B"):
+        reg.put_device_summary("gtx", {"host": "LAPTOP-B", "types": {}})
+    assert reg.hosts()["gtx"]["hostname"] == "DESKTOP-A" and reg.host_profiles("gtx")[("k", "default")]["decode_ms"] == 1.0 and reg.count() == 2
+    reg.put_host({"host": "gtx", "hostname": "desktop-a", "device": "cuda:0", "agent_version": "1"}, source="agent")    # the same machine, through its agent
+    reg.put_profile("gtx", "k", "default", {"decode_ms": 2.0})                                # a record that names no machine makes no claim here
+    reg.put_profile("gtx", "k", "default", {"host": "LAPTOP-B", "decode_ms": 9.0}, valid=False, note="kept for the history")
+    assert reg.host_profiles("gtx")[("k", "default")]["decode_ms"] == 2.0
+    reg.release("gtx")                                                                        # the operator gives the name away
+    assert reg.machine_of("gtx") is None and reg.hosts()["gtx"]["was"] == "desktop-a"
+    reg.put_host({"host": "gtx", "hostname": "LAPTOP-B", "device": "cpu"}, source="agent")
+    with pytest.raises(AliasConflict):
+        reg.put_profile("gtx", "k", "default", {"host": "DESKTOP-A", "decode_ms": 1.0})
+    reg.put_host({"host": "gtx", "hostname": "DESKTOP-A"}, source="enroll", new_machine=True)                           # or says so at enroll
+
+
+def test_h5_lan_enroll_refuses_a_name_an_agent_of_another_machine_holds(reg):
+    from nocturne.registry import enroll
+    from nocturne.registry.store import AliasConflict
+    reg.put_shape("k", {"hidden": 8, "intermediate": 8, "n_heads": 1, "n_kv_heads": 1, "head_dim": 8, "vocab": 8, "dtype": "bfloat16", "kinds": [{"layers": [0], "qtypes": None}],
+                        "head_qtype": None, "embed_qtype": None})
+    reg.put_host({"host": "pc", "hostname": "FAR-PC", "device": "cuda:0", "observed": "203.0.113.9"}, source="agent")
+    calls = []
+
+    def run(peer, module, args, mark, timeout):
+        calls.append(module)
+        return {"hostname": "NEAR-PC", "device": "cuda:0", "backend": "cuda", "torch": "2.14.1"}
+
+    with pytest.raises(AliasConflict, match="the name pc is the machine FAR-PC"):
+        enroll.enroll_shell(reg, "pc", {"host": "near", "ssh": "near", "backend": "cuda"}, lambda *a: None, run=run)
+    assert calls == ["nocturne.net.hostside"] and reg.count() == 2 and reg.hosts()["pc"]["hostname"] == "FAR-PC"      # no benchmark ran, no row was written
+
+
+def test_h4_a_failed_probe_is_kept_and_is_not_a_link(reg):
+    reg.put_link("m5", "pc", {"rtt_ms": 1.0, "mb_per_s": 90.0, "time": time.time() - 60}, path="lan")
+    reg.put_link("m5", "pc", {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": time.time() - 60}, path="relay")
+    assert reg.get_links(["m5", "pc"])["m5 -> pc"]["path"] == "lan"
+    reg.put_link("m5", "pc", {"failed": "connection refused", "time": time.time()}, path="lan")
+    assert reg.get_links(["m5", "pc"])["m5 -> pc"]["path"] == "relay"
+    assert reg.get_links(["m5", "pc"], by_path=True)["m5 -> pc"]["lan"]["failed"] == "connection refused"
+    st = reg.host_state("m5")
+    assert [k["failed"] for k in st["links"]] == ["connection refused", None]

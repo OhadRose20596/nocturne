@@ -830,5 +830,6 @@ def test_a_profile_of_the_default_mode_keeps_the_keys_of_before():
     from nocturne.engines.torch_tp import profile as prof
     d = Dims(hidden=64, intermediate=128, n_layers=2, n_heads=4, n_kv_heads=2, vocab=512, tied=True)
     out = prof.bench(prof.shape_of(d), "cpu", repeats=2, contend=False)
-    assert not {"compute_dtype", "resident", "torch_threads"} & set(out)
+    assert not {"compute_dtype", "resident"} & set(out)
+    assert out["torch_threads"] == torch.get_num_threads()        # in every profile since the review of 8ff99de (M4)
     assert prof.bench(prof.mode_shape(prof.shape_of(d), None, None, 1), "cpu", repeats=2, contend=False)["torch_threads"] == 1

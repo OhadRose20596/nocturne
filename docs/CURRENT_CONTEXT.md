@@ -1,6 +1,33 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-09. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-12. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## State on 2026-12-12 (session 14, part 1: the Codex review of `8ff99de`, every high finding fixed; M5 only)
+
+1. The review is `experiments/session14_trust/REVIEW_CODEX.md`: 6 high, 16 medium and 4 low findings. **All six high findings are fixed, each with regression tests that fail on `8ff99de`.** Fifteen medium findings are fixed and M7 is fixed in part. The four low findings are fixed. The answers are at the end of the review file. The record of the checks is `VERIFY.md` section 21. **Part 2 (`02_VALIDATE.md`) has not started. Section 3 of `03_INTERNET.md` is still on hold until Ohad says start.** Nothing here touched a router or another machine.
+2. What the fixes change for whoever plans a run (`docs/PLANNER.md` section 13, new 13.9):
+   - Stale and wrong are two things. A stale record is read and marked. A record of another device kind, shape, machine or thread count is never read, also when nothing else exists. A field an old record does not hold is listed as "not verified".
+   - An estimate rests only on fresh records of the device the run uses.
+   - A pair has one path: the first of the ladder that the pair may take now and that is usable both ways. The LAN link is read only for two hosts in one home. A failed probe is a row of its own, so the older link of that path is no longer read.
+   - One name is one machine. A second machine under a name is refused (the tracker answers 409). To move a name: `python -m nocturne.registry release NAME`, or `enroll NAME --new-machine`.
+   - A `--profiles` or `--links` file still wins, and is now held to the same rules. A link file with relay or mapped links needs `--tracker` (and `--paths` when fewer steps are on); a LAN plan refuses it.
+   - `--no-checks` measures nothing.
+3. What the fixes change in the accounting and the pages (`docs/MEASUREMENT.md` sections 17 to 23):
+   - Critical compute and its window hold the same timed requests. A partial trace is flagged, and the card prints "trace not complete" with the reasons.
+   - Prefill is told by the prompt length, so a prefill step of one token is prefill.
+   - A wait with a rank that has no clock measurement is not split, and its frames have no line in flight.
+   - A flight whose read start was not recorded is dashed. New runs record it on every link.
+   - The loader refuses a row of the wrong types and a file that leads outside the run folder.
+4. Corrections to item 5 of the note of 2026-12-09 below (the note is left as it was):
+   - "0.18 ms per all-reduce" is the whole change of turning the recorder on, spread over the 57 all-reduces of a token (10.91 and 9.93 ms per decode token). It is not a measured cost of the device sync, and the runs do not show that it is a constant.
+   - A decode step of 7B in a group of two has 57 all-reduces, not 56. Carry the floor per exchange: 52 µs, so 2.96 ms per token. The gloo row is another amount of work; it shows only that a library collective is not faster on this link.
+5. Checks after the fixes: repository suite 523 passed and 18 skipped; engine suite 953 passed and 11 skipped; mutation check 62 of 62 caught; the old gate holds (`G2_gate_rvwcode_r1` against `G1_gate_endcode_r1`: same tokens, frames and bytes per decode step).
+6. **Before part 2:**
+   - Every host needs `git pull`. All three hashes changed: engine `1ef69edc03ea...`, compute code `dad1580611c2...`, networking code `d0e1b5bc6724...`.
+   - Every agent and every guest joins again.
+   - Every LAN host enrolls again (`python -m nocturne.registry enroll HOST`), the M5 too: the compute code hash changed because a profile now records its thread count.
+7. Deferred, with the reason: a frame number from the sender (M7). It changes the bytes of every frame, so it cannot go into a step that must keep the old gate.
+8. Still open from part 0: may the link probe map ports 50077 and 50078 on the two home routers. Until the answer, probe with `--paths lan,relay`.
 
 ## State on 2026-12-09, evening (session 14, part 1: the registry, the accounting, the timeline; built and run on the M5 only)
 

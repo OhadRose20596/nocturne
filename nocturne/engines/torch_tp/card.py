@@ -103,7 +103,7 @@ def zoom_decode(run: dict, requests: list | None, n: int = DECODE_STEPS) -> dict
     warm = timeline.warmup_reqs(requests)
     steps: dict[int, dict[int, list]] = {}
     for e in run["ranks"][0]["events"]:
-        if e["step"] >= 0 and e["tokens"] == 1 and e["req"] not in warm:
+        if e["step"] >= 0 and timeline.decode_step(e) and e["req"] not in warm:
             iv = steps.setdefault(e["req"], {}).setdefault(e["step"], [e["t0"], e["t1"]])
             iv[0], iv[1] = min(iv[0], e["t0"]), max(iv[1], e["t1"])
     if not steps:
@@ -586,7 +586,8 @@ def group_cells(r: dict, bound_ns: float = 0) -> list:
     w, ws = sh["net_wait"] + sh["peer_wait"], sec["net_wait"] + sec["peer_wait"]
     rng = lambda a, a_sh: f"{timeline.fmt_s(a)} to {timeline.fmt_s(a + ws)} ({num(a_sh)} to {num(a_sh + w, 1, '%')})"
     return [rng(sec["transfer"], sh["transfer"]), rng(sec["idle"], sh["idle"]),
-            "<b>not separable</b>" + (f" at a clock bound of {num(bound_ns / 1e6, 2)} ms" if bound_ns else "")]
+            "<b>not separable</b>" + (f": {timeline.fmt_s(r['no_clock_wait_ns'] / 1e9)} of the waits have a rank with no clock measurement at one end"
+                                      if r.get("no_clock_wait_ns") else f" at a clock bound of {num(bound_ns / 1e6, 2)} ms" if bound_ns else "")]
 
 
 def work_html(data: dict) -> str:

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import platform
+import socket
 import subprocess
 import sys
 
@@ -13,7 +14,7 @@ MARK = "HOSTSIDE_JSON "
 def inventory() -> dict:
     """The machine as the tracker lists it. No benchmark: the fixed test measures."""
     out = {"os": platform.system(), "os_release": platform.release(), "machine": platform.machine(), "python": platform.python_version(),
-           "cpus": os.cpu_count(), "hostname": platform.node().split(".")[0]}
+           "cpus": os.cpu_count(), "hostname": socket.gethostname().split(".")[0]}       # as profile.identity names the machine
     try:
         import psutil
         out["ram_gb"] = round(psutil.virtual_memory().total / 1e9, 1)
@@ -31,14 +32,23 @@ def inventory() -> dict:
         pass
     try:
         import torch
-        out["torch"] = torch.__version__
+        out["torch"], out["torch_threads"] = torch.__version__, torch.get_num_threads()
+        kinds = ["cpu"]
         if torch.cuda.is_available():
             out["backend"], out["device"], out["gpu"] = "cuda", "cuda:0", torch.cuda.get_device_name(0)
             out["gpu_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
-        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-            out["backend"], out["device"] = "metal", "mps"
-        else:
+            kinds.insert(0, "cuda")
+        if getattr(torch, "xpu", None) is not None and torch.xpu.is_available():
+            if "device" not in out:
+                out["backend"], out["device"] = "xpu", "xpu"
+            kinds.insert(0, "xpu")
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            if "device" not in out:
+                out["backend"], out["device"] = "metal", "mps"
+            kinds.insert(0, "mps")
+        if "device" not in out:
             out["backend"], out["device"] = "cpu", "cpu"
+        out["device_kinds"] = kinds          # every device kind torch can use here; `device` is the default of the fixed test
     except ImportError:
         out["torch"] = None
     if out.get("device"):

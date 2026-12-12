@@ -353,14 +353,20 @@ A commit that touches none of them leaves every profile fresh. Runs still record
 |---|---|---|
 | fresh | uses it | `registry` |
 | stale | uses it and names the rule. The host is enrolled again in the background | `registry`, stale |
-| missing, and the host has a device summary or profiles of other shapes | estimates the shape (below) and writes the shape to the catalog, so every host profiles it in the background | `estimated` |
-| nothing at all | measures the host now, as `--fresh` does, and writes the result | `fresh` |
+| not a record of this run (13.9) | never reads it, and names it under "not used" | none |
+| missing, and the host has a device summary or fresh profiles of other shapes on this device | estimates the shape (below) | `estimated` |
+| nothing to estimate from | measures the host now, as `--fresh` does, and writes the result. A profile that `profile.py` answered from its cache file is said as that, with the time of the file | `fresh`, or `cache` |
 
-Nothing blocks a request except the checks of 13.5.
+A shape the registry has not seen joins the catalog before anything is asked, so every host profiles it in the background and an agent can be asked for it.
+Nothing blocks a request except the checks of 13.5 and a host with no usable record under `--no-checks` (13.5).
 
 **The estimate.** Code: `nocturne/registry/estimate.py`, pure. The decode time of a layer is close to memory bound. So it is the number of weights of each stored type times a rate for that type, plus a fixed time per layer. The device summary measures both on two reference layers per stored type, with the engine's own layer code. Where the host has profiles of other shapes, the estimate is scaled by the median of measured over estimated on those shapes. A host with profiles and no device summary gets its rates from the profiles alone. The check: each shape of the host in turn is estimated from the others (leave one out). The gate: the median absolute error of `decode_ms` is 15 percent or less, over three estimates or more. Fewer than three are not a check. The gate is taken per family of shapes: unquantized (every layer kind stored as bf16 or f16) and quantized (some kind stored quantized). An estimate of a shape is trusted by the check of the shapes of its own family. The reason is measured: on the M5 the eight quantized shapes are estimated within 3 percent, and the three unquantized ones are off by 10, 38 and 56 percent, while the median over all eleven is 0.5 percent. One gate per host would hide that. The numbers are in `experiments/session14_trust/VERIFY.md` section 3; `python -m nocturne.registry check` prints them for the registry at hand. A plan that uses an estimate says so. When the gate is not met for the host and the family of the shape, it says "estimated, low confidence". An estimate is never stored as a profile.
 
-**Links.** The registry holds a link per pair and path type. The planner takes the link of the path the run will take: the LAN link for two hosts on one LAN, else the first direct path in ladder order that was measured (`mapped`, then `reverse`), else the relay link. Only the steps that are on for the run count (`--paths`; a run without `--tracker` has the LAN step alone). The table names the path of every pair, in the lines under "Where the numbers come from".
+**Links.** The registry holds a link per pair and path type. The planner takes the link of the path the run will take: the LAN link for two hosts in one home, else the first direct path in ladder order that was measured (`mapped`, then `reverse`), else the relay link. Only the steps that are on for the run count (`--paths`; a run without `--tracker` has the LAN step alone). The table names the path of every pair, in the lines under "Where the numbers come from".
+
+- **One path per pair.** A link of a run is one connection. So the pair takes the first path of the ladder that is usable in both directions. A pair with no such path keeps, per direction, its first usable path, and the table prints each direction on its own line.
+- **In one home.** The ladder of a run tries the LAN step only for two hosts in one home. The planner applies the same rule: a host of `peers.yaml` that is not behind an agent is on the LAN of the tracker, and a host behind an agent is in the home its announcement was seen from (`ladder.net_id` of the inventory). A LAN link record of a pair that is not in one home now is not read, and the line says so.
+- **A probe that failed.** A probe that gives no link on a path writes a row `{"failed": why}` for that path. The older link of that path is then no longer read, in this plan and in later ones, until a probe gives a link again. A pair counts as probed only when a link was written.
 
 **Hosts behind an agent.** `plan --auto --tracker HOST:PORT` and `hybrid_run --auto --tracker HOST:PORT` read their profiles and links from the registry as for a LAN host. The `--profiles` and `--links` files of session 14 part 0 are no longer needed. `--fresh` measures over ssh, so it refuses a host behind an agent unless both files are given. With `--no-checks` and no tracker, a host known only to the registry gets its entry from its inventory there.
 
@@ -373,7 +379,7 @@ Only cheap checks, in parallel over the hosts, with a target of 3 s for four hos
 - **Power.** A host on battery is planned. The plan says so, and the run record marks the run not valid, as before.
 - **One round trip per pair.** A single small frame, for the pairs of LAN hosts, each pair on its own port of 50070 to 50078. A pair whose round trip moved by more than 50 percent from the registry, or whose record is older than 6 hours or missing, is probed with 2 MiB and written before planning. A pair with a host behind an agent has no round trip check: it is probed again by the age of its record alone, on the steps `lan` and `relay` only, so no router is asked.
 
-`--no-checks` plans from the registry alone. It is for hosts that are off and for a backtest. `--fresh` profiles and probes now, as before this session, and writes what it measured. `--profiles FILE` and `--links FILE` win over both.
+`--no-checks` plans from the registry alone and measures nothing. It is for hosts that are off and for a backtest. A host with no usable record and nothing to estimate from ends the plan, with the host and the shape named. `--fresh` profiles and probes now, as before this session, and writes what it measured. `--profiles FILE` and `--links FILE` win over both, and they are held to the rules of 13.9: an entry measured on another device kind, for another shape, on another machine or with another thread count is refused, and so is a link on a path the run may not take. A hand entry and a link with no path are used and labeled as such. Every plan, also one from two files, carries its sources.
 
 ### 13.6 What the tracker serves and what an agent posts
 
@@ -391,6 +397,9 @@ At an announcement the tracker lists what the host lacks: every shape of the cat
 ~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air
 # the same with the whole catalog, however long it takes; a host behind an agent: add --tracker HOST:PORT
 ~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air --budget-s 0
+# a name that moved to another machine: free it, or enroll the new machine under it on purpose
+.venv/bin/python -m nocturne.registry release air
+~/dev/nocturne-torch/bin/python -m nocturne.registry enroll air --new-machine
 # what the registry holds, and the leave one out check of the estimate per host
 .venv/bin/python -m nocturne.registry state
 .venv/bin/python -m nocturne.registry check
@@ -404,11 +413,31 @@ The link probe of `enroll` and of the checks listens on the far host's own addre
 
 - The registry trusts what a host posts. A host can post a false profile for its own name (ADR-009).
 - A stale record is used. The table says so, and the choice may rest on an old number until the background enroll ends.
-- The thread count of a cpu host is part of its profile and not of the registry key. A host that changes its thread count keeps its old record until it is enrolled again.
+- The thread count of a cpu host is part of its profile and not of the registry key. A record with another thread count than the run uses is not read (13.9), and the host owes a new one.
+- A record from before the review of part 1 lacks some identity fields (the thread count, on older ones the machine or the shape key). It is read, and the table says what could not be compared.
 - The round trip check uses the run ports 50070 to 50078. A firewall that drops them makes the round trip fail; the age of the link record then decides alone.
 - A new shape is added to the catalog, so every host profiles it later, not only the hosts of the chosen group.
 - The prefill time of an estimate is weaker than its decode time. It is not gated (`VERIFY.md` section 3).
 - Between hosts, only the M5 loopback was run in part 1. The checks over ssh and through an agent are tested with stand-ins (`experiments/session14_trust/VERIFY.md`).
+
+### 13.9 A record of this run: the identity rule (the review of part 1)
+
+Stale and wrong are two things. A stale record is a record of this host and this run that is old, or was measured with other code. A wrong record was measured for something else. Code: `freshness.identity`, pure.
+
+| the record | what happens |
+|---|---|
+| was measured on another device kind than the run uses on the host (a `cpu` record, the run on `cuda`) | not read |
+| carries another shape key than the shape and mode it is filed under | not read |
+| was measured on another machine than the inventory of the host names | not read |
+| was measured with another thread count than the run uses (cpu) | not read |
+| does not say one of these, or the inventory does not | read, and the table says "not verified" with the field |
+
+- **The device of a run** is the device of the host's entry in `peers.yaml`, else the device the inventory found. The fixed test benchmarks on that device, with the `threads` of the entry. The inventory lists every device kind torch can use on the host, so a cpu record of a GPU host is not "the device changed".
+- **The thread count of a run** on a cpu host is `threads` of its entry, else the count torch starts with there (the inventory). Every benchmark records the count it ran with.
+- **The estimate** rests only on records that pass this rule and break no stale rule: the profiles of other shapes, the leave one out check, and the device summary. A record that was left out is named with its reason. With nothing left the host is measured, or the plan ends under `--no-checks`.
+- **Modes of a cpu or xpu host.** A stale record of another mode does not compete with a fresh record of the default mode. When the default is stale too, every mode competes. The source line of the host is the record of the mode the search chose, with its own age and stale rules.
+- **The clock of a host.** A record whose own time is later than the time of its row is cut to the row time. A time more than 5 minutes ahead of the clock that wrote the row, or a time that is not a number, makes the record stale.
+- **One name, one machine.** A name belongs to the machine whose inventory holds it, whichever way it enrolled. A LAN enroll, an agent announcement or a posted profile from another machine under the same name is refused (the tracker answers 409 before it gives the name a key). `python -m nocturne.registry release NAME` frees the name, `enroll NAME --new-machine` takes it on purpose, and a host that leaves through the tracker frees its name.
 
 ## 14. The share factor (session 14, B6)
 

@@ -16,7 +16,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-from ..engines.torch_tp import palette, report
+from ..engines.torch_tp import palette, report, timeline
 from . import autoplace, jobs, join, peers, planner, regview
 from .runs import RunIndex, brief
 from .runs import lanes as lanes_of
@@ -96,7 +96,7 @@ class App:
     def lanes(self, session: str, run_id: str, req: str | None):
         """The timeline of one run for the run page. Reading a long run takes seconds, so the last three answers are kept."""
         d = self.index.run_dir(session, run_id)
-        if not d or not (d / "record.json").is_file():
+        if not d or not (d / "record.json").is_file() or not timeline.contained(d / "record.json", d):
             return 404, {"error": "no such run"}
         if req is not None and not req.isdigit():
             return 400, {"error": "req must be a request number"}
@@ -194,7 +194,7 @@ class App:
     def run_file(self, session: str, run_id: str, name: str) -> Path | None:
         d = self.index.run_dir(session, run_id)
         f = d / name if d else None
-        return f if f and Path(name).name == name and f.suffix in FILE_TYPES and f.is_file() else None
+        return f if f and Path(name).name == name and f.suffix in FILE_TYPES and f.is_file() and timeline.contained(f, d) else None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

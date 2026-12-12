@@ -121,7 +121,7 @@ def test_every_recorded_run_of_session_11_has_a_critical_value_inside_its_window
     runs = recorded_runs()
     if not runs:
         pytest.skip("the session 11 run folders are not on this machine")
-    seen, failed = 0, []
+    seen, failed, counted = 0, [], 0
     for d in runs:
         rec = json.loads((d / "record.json").read_text())
         run = timeline.load(d, rec.get("clock"))
@@ -136,8 +136,15 @@ def test_every_recorded_run_of_session_11_has_a_critical_value_inside_its_window
         assert c["critical_compute_s"] <= c["window_s"], d.name
         assert c["critical_compute_s"] <= c["sum_over_requests_s"] <= c["compute_sum_s"] * (1 + 1e-9), d.name
         assert c["over_request"] == [] and c["unmatched_steps"] == 0 and c["uneven_requests"] == [], d.name
+        assert c["complete"] and c["incomplete"] == [] and c["untimed_requests"] == [] and c["missing_ranks"] == {} and not c["over_window"], d.name
         assert sum(c["per_rank_s"].values()) == pytest.approx(c["sum_over_requests_s"]), d.name
-    assert seen >= 100 and len(failed) <= 5, failed
+        f = timeline.frame_check(run)                    # the review of part 1: the tags agree too, and the count is the transports' own
+        assert f["ok"] and f["tags_differ"] == 0 and f["no_bytes"] == 0, d.name
+        k = timeline.counters_check(rec.get("link_counters"), f)
+        if k is not None:
+            counted += 1
+            assert k["ok"] and k["in_scope"] == f["checked"] and set(k["out_of_scope"]) <= {"hello", "plan", "weights", "clock", "probe", "metrics", "ready", "metrics_reply"}, d.name
+    assert seen >= 100 and len(failed) <= 5 and counted >= 100, failed
 
 
 # ---- B3: bytes at both ends of every frame ------------------------------------------------------------------------------------
@@ -286,3 +293,180 @@ def test_arfloor_exchanges_frames_of_one_hidden_state_over_a_real_link_and_times
     t.join(timeout=5)
     assert done == [arfloor.WARMUP + 3] and r["repeats"] == 3 and r["count"] == 4 and r["frame_bytes"] == transport.frame_bytes(128, 2)
     assert r["median_ms"] > 0 and r["far"]["repeats"] == 3
+
+
+# ---- the review of part 1 (REVIEW_CODEX.md) ------------------------------------------------------------------------------------
+def test_h6_a_partial_trace_is_flagged_and_its_untimed_request_is_left_out():
+    """The reviewer's case: s0/0 computes 5 ms for request 1 (the coordinator timed it, 0 to 10 ms); s0/1 computes 20 ms
+    for request 2, which has no span on the coordinator's rank and no stamp. Before: 25 ms critical in a 10 ms window,
+    every flag clear."""
+    a = [E("compute", 0, 5 * MS, req=1)]
+    b = [E("compute", 0, 20 * MS, req=2)]
+    c = timeline.critical_compute(mk(("s0/0", 0, "m5", "mps", a), ("s0/1", 1, "gtx", "cuda", b)), [REQ(1, 0, 10 * MS)])
+    assert c["critical_compute_s"] == pytest.approx(0.005) and c["window_s"] == pytest.approx(0.010) and c["share_of_window"] == pytest.approx(0.5)
+    assert c["untimed_requests"] == [2] and c["missing_ranks"] == {1: ["s0/1"], 2: ["s0/0"]} and not c["complete"] and not c["over_window"]
+    assert c["compute_sum_s"] == pytest.approx(0.005) and c["per_rank_s"] == {"s0/0": pytest.approx(0.005), "s0/1": 0.0}     # the same requests everywhere
+    assert [(r["req"], r["counted"]) for r in c["requests"]] == [(1, True), (2, False)]
+    assert c["incomplete"] == ["1 request with compute spans and no time of their own (2): left out of the value", "2 requests with no span from some rank (1, 2)"]
+    words = timeline.critical_words(c, 0.025)
+    assert "The trace is not complete, so this is not the value of the whole run: 1 request with compute spans" in words
+    part = timeline.partition(mk(("s0/0", 0, "m5", "mps", a), ("s0/1", 1, "gtx", "cuda", b)), [REQ(1, 0, 10 * MS)])
+    tab = timeline.device_table(part, c, None)
+    assert tab["critical"]["incomplete"] == c["incomplete"] and timeline.table_text(tab)[-1][-1].endswith("of the window, trace not complete")
+
+
+def test_h6_the_bound_is_checked_on_the_value_itself():
+    ev = [E("compute", 0, 30 * MS, req=1)]                       # 30 ms of compute, and a request list that says the request took 10 ms
+    c = timeline.critical_compute(mk(("s0/0", 0, "m5", "mps", ev)), [REQ(1, 0, 10 * MS)])
+    assert c["over_window"] and c["over_request"] == [1] and not c["complete"] and "the value is longer than the inference window" in c["incomplete"]
+    none = timeline.critical_compute(mk(("s0/0", 5, "m5", "mps", ev)), None)        # no request list, no coordinator rank: nothing is timed
+    assert none["untimed_requests"] == [1] and none["critical_compute_s"] == pytest.approx(0.030) and none["requests_in_flight_mean"] == 1.0
+    assert none["incomplete"] == ["1 request with compute spans and no time of their own (1): no request is timed, the value is the plain sum"]
+    ok = timeline.critical_compute(mk(("s0/0", 0, "m5", "mps", ev)), [REQ(1, 0, 40 * MS)])
+    assert ok["complete"] and ok["incomplete"] == [] and "not complete" not in timeline.critical_words(ok, 0.03)
+
+
+def test_h6_the_card_says_when_the_trace_is_not_complete():
+    from nocturne.engines.torch_tp import card
+    a, b = [E("compute", 0, 5 * MS, req=1)], [E("compute", 0, 20 * MS, req=2)]
+    run, reqs = mk(("s0/0", 0, "m5", "mps", a), ("s0/1", 1, "gtx", "cuda", b)), [REQ(1, 0, 10 * MS)]
+    tab = timeline.device_table(timeline.partition(run, reqs), timeline.critical_compute(run, reqs), timeline.frame_check(run))
+    src = Path(card.__file__).read_text()
+    assert "timeline.critical_words(c," in src                       # the card prints the sentence of critical_words
+    assert "The trace is not complete" in timeline.critical_words(tab["critical"], tab["totals"]["seconds"]["compute"])
+
+
+def test_m6_a_prefill_step_of_one_token_is_prefill():
+    one = [E("compute", 0, MS, req=1, tokens=1, step=0)]            # a prompt of one token and one generated token: no decode step at all
+    c = timeline.critical_compute(mk(("s0/0", 0, "m5", "mps", one)), [REQ(1, 0, 2 * MS, n_gen=1, prompt_n=1)])
+    assert c["prefill_s"] == pytest.approx(0.001) and c["decode_s"] == 0.0 and c["decode_steps"] == 0 and c["critical_compute_s_per_token"] is None
+    ev = [E("compute", 0, 4 * MS, req=1, tokens=4, step=0), E("compute", 4 * MS, 5 * MS, req=1, tokens=1, step=1),     # a prompt of 5 in chunks of 4 and 1
+          E("compute", 5 * MS, 7 * MS, req=1, tokens=1, step=2), E("compute", 7 * MS, 9 * MS, req=1, tokens=1, step=3)]
+    run = mk(("s0/0", 0, "m5", "mps", ev))
+    c = timeline.critical_compute(run, [REQ(1, 0, 9 * MS, n_gen=3, prompt_n=5)])
+    assert c["prefill_s"] == pytest.approx(0.005) and c["decode_steps"] == 2 and c["critical_compute_s_per_token"] == pytest.approx(0.002)
+    assert [r["phase"] for r in timeline.breakdown(run, [REQ(1, 0, 9 * MS, n_gen=3, prompt_n=5)])] == ["prefill", "prefill", "decode", "decode"]
+    iv = timeline.request_intervals(run, [REQ(1, 0, 9 * MS, n_gen=3, prompt_n=5)])[1]
+    assert iv == {"prefill": (0.0, 5.0 * MS), "decode": (5.0 * MS, 9.0 * MS)}
+    old = timeline.critical_compute(mk(("s0/0", 0, "m5", "mps", [{k: v for k, v in e.items() if k != "prefill"} for e in ev])), None)       # no request list: the token count decides, as before
+    assert old["decode_steps"] == 3
+    assert timeline.prefill_step_count([4, 1, 1, 1], 5) == 2 and timeline.prefill_step_count([1, 1], 4) is None and timeline.prefill_step_count([4, 4], 5) is None
+    assert timeline.prefill_step_count([4, 1], None) is None
+
+
+def test_m7_a_wait_with_no_bytes_or_another_request_at_the_far_end_is_not_ok():
+    run = pair()
+    assert timeline.frame_check(run)["ok"]
+    run["ranks"][1]["events"][2]["req"] = 2                       # the first frame s0/1 read names request 2; s0/0 sent it for request 1
+    f = timeline.frame_check(run)
+    assert f["checked"] == 6 and f["differ"] == 0 and f["tags_differ"] == 1 and not f["ok"]
+    assert f["links"]["s0/0 -> s0/1"]["first_differ"] == {"frame": 0, "channel": "g", "sent": 64, "received": 64, "req": 1, "req_received": 2, "slots": [0, 0]}
+    assert "with another request or slot at the two ends: 1" in timeline.frames_words(f)
+    run = pair()
+    run["ranks"][1]["events"][2]["slot"] = 3
+    assert timeline.frame_check(run)["tags_differ"] == 1
+    run = pair()
+    run["ranks"][0]["events"].append(E("recv_wait", 90 * MS, 91 * MS, "s0/1", 0, ch="g"))       # a wait that read something and recorded no bytes
+    f = timeline.frame_check(run)
+    assert f["no_bytes"] == 1 and not f["ok"] and "waits with no byte count: 1 (the check is not complete)" in timeline.frames_words(f)
+
+
+def test_m7_the_frames_of_the_check_are_the_step_frames_the_transports_counted():
+    f = timeline.frame_check(pair())
+    counters = {"s0/0": {"s0/1": {"by_kind_sent": {"allreduce": 3}}, "ctl:s0/1": {"by_kind_sent": {"hello": 1, "plan": 1, "weights": 2, "clock": 17}}},
+                "s0/1": {"s0/0": {"by_kind_sent": {"hello": 1, "allreduce": 3}}}}
+    k = timeline.counters_check(counters, f)
+    assert k == {"sent": 28, "in_scope": 6, "checked": 6, "out_of_scope": {"clock": 17, "hello": 2, "plan": 1, "weights": 2}, "ok": True}
+    counters["s0/1"]["s0/0"]["by_kind_sent"]["allreduce"] = 4      # the transport sent a frame no span recorded
+    assert timeline.counters_check(counters, f)["ok"] is False
+    assert timeline.counters_check({"s0/0": {"s0/1": {"sent_frames": 3}}}, f) is None and timeline.counters_check(None, f) is None
+    b4 = ROOT / "experiments" / "session14_trust" / "runs" / "B4_7b_tp2_tl_r1"
+    if (b4 / "record.json").exists() and list(b4.glob("timeline_*.jsonl.gz")):
+        rec = json.loads((b4 / "record.json").read_text())
+        k = timeline.counters_check(rec["link_counters"], timeline.frame_check(timeline.load(b4, rec["clock"])))
+        assert k["sent"] == 38091 and k["in_scope"] == k["checked"] == 38048 and sum(k["out_of_scope"].values()) == 43 and k["ok"]
+
+
+def test_l4_a_skipped_warm_up_request_leaves_no_unpaired_frame():
+    ev = [E("send", 0, 10, "s0/1", 64, req=0, ch="g")]            # one send of the warm-up request, never received
+    run = mk(("s0/0", 0, "m5", "mps", ev), ("s0/1", 1, "gtx", "cuda", []))
+    f = timeline.frame_check(run)
+    assert f["unpaired"] == 1 and f["bytes_sent"] == 64 and not f["ok"]                      # the whole run check counts it, by design
+    g = timeline.frame_check(run, skip_reqs={0})
+    assert g["unpaired"] == 0 and g["bytes_sent"] == 0 and g["checked"] == 0 and g["ok"]
+
+
+def test_l1_a_process_reads_the_clock_of_a_read_only_while_a_recorder_lives(tmp_path, monkeypatch):
+    """The reviewer's case, in one interpreter: a recorder is made and dropped, then a link with no recorder reads a frame."""
+    import gc
+    from nocturne.engines.torch_tp import recorder, transport
+    from .test_session11_measure import tcp_pair
+    monkeypatch.setattr(recorder, "_live", 0)                    # whatever earlier tests of this process left behind
+    monkeypatch.setattr(transport, "STAMP", None)
+    one, two = recorder.Recorder("s0/0", 0, "m5", "cpu"), recorder.Recorder("s0/1", 1, "m5", "cpu")
+    assert transport.STAMP is recorder._stamp
+    one.write(tmp_path)
+    one.close()                                                  # a second close of a written recorder counts nothing
+    assert transport.STAMP is recorder._stamp and recorder._live == 1, "the other recorder of this process still records"
+    del two
+    gc.collect()                                                 # a recorder that was dropped, never written
+    assert transport.STAMP is None and recorder._live == 0
+    a, b = tcp_pair()
+    try:
+        a.send(transport.KIND_HEAD, aux0=1)
+        b.recv()
+        assert b.last_head_ns is None, "a link of a process that does not record reads no clock"
+        rec = recorder.Recorder("s0/0", 0, "m5", "cpu")
+        a.send(transport.KIND_HEAD, aux0=2)
+        b.recv()
+        assert b.last_head_ns is not None
+        rec.close()
+    finally:
+        a.close()
+        b.close()
+    assert transport.STAMP is None
+
+
+def test_m10_the_floor_counts_the_exchanges_of_a_recorded_decode_step_and_times_no_payload_being_made(monkeypatch):
+    import threading
+    from nocturne.engines.torch_tp import arfloor, transport
+    from .test_hybrid import free_ports
+    assert arfloor.COUNT == 57 and "default=COUNT" in Path(arfloor.__file__).read_text()
+    run = ROOT / "experiments/session14_trust/runs/B4_7b_tp2_tl_r1"
+    if list(run.glob("timeline_s0_0.jsonl*")):                   # the run the count comes from: one decode step of a rank of the group
+        ev = timeline.load(run)["ranks"][0]["events"]
+        steps = {}
+        for e in ev:
+            if e["kind"] == "allreduce_wait" and e["tokens"] == 1:
+                steps[e["step"]] = steps.get(e["step"], 0) + 1
+        assert steps and set(steps.values()) == {arfloor.COUNT}
+    made = []
+    frame = arfloor.frame
+    monkeypatch.setattr(arfloor, "frame", lambda hidden: made.append(hidden) or frame(hidden))
+    port = free_ports(1)[0]
+    far = threading.Thread(target=arfloor.serve, args=("127.0.0.1", port), daemon=True)
+    far.start()
+    link = transport.Link(transport.connect("127.0.0.1", port, timeout_s=10.0))
+    r = arfloor.ours(link, hidden=64, count=4, repeats=3)
+    link.send(transport.KIND_SHUTDOWN)
+    far.join(timeout=10)
+    link.close()
+    assert r["repeats"] == 3 == r["far"]["repeats"] and made == [64, 64], "one payload per side for all eight rounds: none is made in a timed round"
+
+
+def test_m11_a_gloo_rank_refuses_every_interface_and_an_unnamed_interface_before_a_socket_is_opened(monkeypatch):
+    import socket
+    from nocturne.engines.torch_tp import arfloor
+
+    def opened(*a, **k):
+        raise AssertionError("a socket was opened")
+    monkeypatch.setattr(socket, "socket", opened)
+    for addr in ("0.0.0.0", "", None, "::", "0"):
+        with pytest.raises(ValueError, match="refusing a gloo store on 0.0.0.0 or on no address"):
+            arfloor.gloo_child(0, addr, 50078, 8, 1, 1, "float32", "lo0")
+    with pytest.raises(ValueError, match="no interface name"):
+        arfloor.gloo_child(0, "127.0.0.1", 50078, 8, 1, 1, "float32", None)
+    with pytest.raises(ValueError, match="no interface name"):
+        arfloor.gloo_child(1, "192.0.2.1", 50078, 8, 1, 1, "float32", None)
+    assert "no --gloo-ifname" in arfloor.gloo(None, "192.0.2.1", 50078, 8, 1, 1, None)["skipped"]       # the remote half is skipped, nothing is sent
+    assert arfloor.gloo_guard("127.0.0.1", "lo0") is None

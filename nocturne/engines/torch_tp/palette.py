@@ -12,7 +12,8 @@ Phases of a run use hues that no state uses. Checked with the validator of the c
 neighbours in the stack differ by 14 or more for the common color vision deficiencies and 16 or more for full color
 vision. The two grays and the light orange are pale on purpose (idle and waiting recede), so every chart that uses them
 carries a legend and stands next to a table of the same numbers.
-Session 14 (C3): requests take the eight colors of Okabe and Ito, and every block of a request also carries its number.
+Session 14 (C3): requests take the eight colors of Okabe and Ito. A block of a request also carries its number where it is
+wide enough; the request row above the lanes and the tooltip of a block name the request at any width.
 The page colors of the dashboard, the timeline page and the tracker page live here too (PAGE), so no other file holds a
 hex color; a test greps for one. palette_check.py checks every palette below for protanopia, deuteranopia and
 tritanopia and prints the smallest difference between neighbours."""
@@ -41,13 +42,13 @@ WARN_BG = "#fff4e5"         # the ground of a warning line in the run card
 # ---- requests (session 14, C3) -----------------------------------------------------------------------------------------------
 # The eight colors of Okabe and Ito (2008). The order is the one of the 5040 cyclic orders with the largest smallest
 # difference between neighbours (palette_check.py). No order of the eight meets the bar for every pair: orange and
-# bluish green stay at 11.4 for protanopia. So a request is never told by its color alone: every block carries the
-# request number, and the color is a thin strip.
+# bluish green stay at 11.4 for protanopia. So a request is never told by its color alone: a block carries the
+# request number where it fits, the request row and the tooltip name it at any width, and the color is a thin strip.
 OKABE_ITO = {"blue": "#0072b2", "orange": "#e69f00", "bluish green": "#009e73", "yellow": "#f0e442", "reddish purple": "#cc79a7",
              "black": "#000000", "vermillion": "#d55e00", "sky blue": "#56b4e9"}
 REQUEST_ORDER = ("blue", "orange", "bluish green", "yellow", "reddish purple", "black", "vermillion", "sky blue")
 REQUEST_COLORS = tuple(OKABE_ITO[n] for n in REQUEST_ORDER)
-REQUEST_SECOND = "the request number on every block"
+REQUEST_SECOND = "the request number: on a block wide enough for it, in the request row above the lanes, and in the tooltip of every block"
 
 
 def request_color(req: int) -> str:

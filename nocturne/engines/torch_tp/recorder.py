@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from . import clock as _clock
@@ -33,7 +34,8 @@ from .devices import SHARED_RAM
 
 COLS = ("kind", "t0_ns", "t1_ns", "step", "req", "peer", "bytes", "tokens", "slot", "ch", "r0_ns")
 # r0_ns (session 14): on a wait span, when the header of the awaited frame had been read: the wait ends there and the read
-# of the frame begins. None on every other span, and on a wait whose frame another thread read. Older files have ten columns.
+# of the frame begins. None on every other span. On a wait whose frame another thread read it is the time that thread read
+# the header, which can lie before the span (None in files of 2026-12-11 and before). Older files have ten columns.
 CH_GROUP, CH_PIPE, CH_CTL = "g", "p", "c"      # which socket to that peer: the group link, the pipeline link, the control link
 CH_SYNC = "y"                                  # on a compute span: the wait for the device before an all-reduce (session 14, tpcost)
 KINDS = ("compute", "host_copy", "send", "recv_wait", "allreduce_wait", "other")
@@ -54,10 +56,28 @@ def _stamp() -> int:
     return _clock.now_ns()
 
 
+_live = 0
+_live_lock = threading.Lock()
+
+
+def _release() -> None:
+    """One recorder less. With none left the links of this process read no clock again, as in a process that never recorded."""
+    global _live
+    from . import transport
+    with _live_lock:
+        _live = max(0, _live - 1)
+        if not _live and transport.STAMP is _stamp:
+            transport.STAMP = None
+
+
 class Recorder:
     def __init__(self, name: str, gid: int, host: str, device: str):
+        global _live
         from . import transport
-        transport.STAMP = _stamp            # this process records: its links keep when the header of each frame arrived
+        with _live_lock:
+            _live += 1
+            transport.STAMP = _stamp        # this process records: its links keep when the header of each frame arrived
+        self.close = weakref.finalize(self, _release)      # at write(), at close() or when the recorder is dropped; once
         self.meta = {"rank": name, "gid": gid, "host": host, "device": device, "pid": os.getpid(), "clock": "monotonic_raw_ns",
                      "cols": list(COLS)}
         self.ev: list[tuple] = []
@@ -98,13 +118,15 @@ class Recorder:
         self.ev.append((kind, self.t, t, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch, read0))
         self.t = t
 
-    def lap_to(self, kind: str, t1: int, peer: str | None = None, nbytes: int = 0, ch: str | None = None) -> None:
+    def lap_to(self, kind: str, t1: int, peer: str | None = None, nbytes: int = 0, ch: str | None = None,
+               read0: int | None = None) -> None:
         """A wait that ended at `t1` on another thread: the reader thread had the frame off the socket then, whenever this
         thread came to take it. The span runs from the cursor to t1 and the cursor moves there. A frame that was
-        complete before the cursor was not waited for: its span has no length, at t1."""
+        complete before the cursor was not waited for: its span has no length, at t1. `read0`: when that thread had
+        read the header of the frame; it can lie before the span."""
         t1 = min(int(t1), now_ns())
         t0 = min(self.t, t1)
-        self.ev.append((kind, t0, t1, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch, None))
+        self.ev.append((kind, t0, t1, self.step, self.req, peer, nbytes, self.tokens, self.slot, ch, read0))
         self.t = max(self.t, t1)
 
     def ctx(self) -> tuple:
@@ -129,6 +151,7 @@ class Recorder:
             f.write(json.dumps(dict(self.meta, events=len(self.ev), phases=self.phases)) + "\n")
             for e in self.ev:
                 f.write(json.dumps(e, separators=(",", ":")) + "\n")
+        self.close()
         return p
 
 

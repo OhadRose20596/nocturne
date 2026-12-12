@@ -175,6 +175,14 @@ class Prober:
                     line = cleanup_text(host, c)
                     self.log(f"[links] {job}: {line}")
 
+    def gave_no_link(self, a: str, b: str, step: str, why: str) -> None:
+        """The registry keeps that this path gave no link now, in both directions: a plan no longer reads its older record."""
+        for x, y in ((a, b), (b, a)):
+            try:
+                self.tr.call("POST", "/api/registry/link", json={"a": x, "b": y, "path": step, "link": {"failed": why[:200], "time": time.time()}})
+            except Exception as e:      # noqa: BLE001 - the answer of the probe still says it
+                self.log(f"[links] {x} -> {y} on {step}: the failed probe was not written ({type(e).__name__})")
+
     def run(self, steps: list, mib: int = 2) -> dict:
         from .linkprobe import directed
         by_path: dict = {}
@@ -187,9 +195,11 @@ class Prober:
                 except Exception as e:      # noqa: BLE001 - a step that gives no link is a result, not an error
                     failed[(a, b, step)] = why_text(str(e), step) or type(e).__name__
                     self.log(f"[links] {a} - {b} on {step}: no link ({failed[(a, b, step)]})")
+                    self.gave_no_link(a, b, step, failed[(a, b, step)])
                     continue
                 if res["path"] != step:
                     failed[(a, b, step)] = f"the ladder gave {res['path']}"
+                    self.gave_no_link(a, b, step, failed[(a, b, step)])
                     continue
                 for key, v in directed(a, b, res).items():
                     by_path.setdefault(key, {})[step] = v

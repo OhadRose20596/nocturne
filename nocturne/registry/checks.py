@@ -22,6 +22,21 @@ def link_action(rec: dict | None, rtt_now_ms: float | None, now: float) -> tuple
     return "keep", None
 
 
+def probe_result(res) -> dict:
+    """What the plan keeps of a link probe at request time. A prober of several steps answers {"by_path", "failed"}:
+    the pair counts as probed only when some step wrote a link, and every step that gave none is kept with its reason,
+    so the plan does not read an older record of that path. A probe that answers nothing wrote its link or raised."""
+    if not isinstance(res, dict) or "by_path" not in res:
+        return {"probed": True}
+    failed = {str(k[2] if isinstance(k, (tuple, list)) else k): str(why) for k, why in (res.get("failed") or {}).items()}
+    out = {"probed": bool(res["by_path"])}
+    if failed:
+        out["failed"] = failed
+    if not out["probed"]:
+        out["error"] = "no path gave a link: " + ("; ".join(f"{s}: {w}" for s, w in failed.items()) or "the probe wrote nothing")
+    return out
+
+
 def host_result(light: dict | None, error: str | None = None, seconds: float | None = None) -> dict:
     """What the plan keeps of one host's light probe: reachable, the power state, the free RAM."""
     if light is None:

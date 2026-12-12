@@ -86,7 +86,7 @@ def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",)
         [t.join(timeout_s + 10.0) for t in ts]
     out["check_s"] = time.time() - t0
     now = now or time.time()
-    picked = plan_paths.pick_links(reg.get_links(up, by_path=True), steps)
+    picked = plan_paths.pick_links(reg.get_links(up, by_path=True), steps, lan_ok(up, peers, reg))
     for a, b in every:
         action, why = checks.link_action(picked.get(f"{a} -> {b}"), rtt.get((a, b)), now)
         if action == "keep":                                 # the other direction decides too
@@ -95,13 +95,17 @@ def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",)
         if action == "probe":
             try:
                 if probe is not None:
-                    probe(a, b)
+                    res = probe(a, b)
                 elif (a, b) in lan:
+                    res = None
                     enroll.link_pair(reg, a, b, peers, log=log, source="request")
                 else:
                     from ...net.netlinks import Prober
-                    Prober(tracker, peers_path, [a, b], log=log).run([s for s in steps if s in agent_steps], 2)
-                row["probed"] = True
+                    res = Prober(tracker, peers_path, [a, b], log=log).run([s for s in steps if s in agent_steps], 2)
+                # a prober answers with what every step gave: probed means a link was written, and a step that gave none is kept
+                row.update(checks.probe_result(res))
+                if row.get("error"):
+                    log(f"[plan] link {a} - {b}: {row['error']}")
             except Exception as e:      # noqa: BLE001 - the plan then reads what the registry has, or says the pair has no link
                 row["error"] = f"{type(e).__name__}: {str(e)[-160:]}"
                 log(f"[plan] link {a} - {b}: {row['error']}")
@@ -116,50 +120,200 @@ def _source(rec: dict, source: str, stale: list, now: float, **extra) -> dict:
     return dict({"source": source, "age_s": None if t is None else max(0.0, now - t), "stale": stale, "row": rec.get("_source")}, **extra)
 
 
-def registry_profiles(reg, hosts: list, devices: dict, shape: dict, model: str, now: float, modes: bool = True, measure=None, log=print) -> tuple:
+def run_threads(peer: dict | None, inventory: dict | None, device: str) -> int | None:
+    """The thread count a run uses on a cpu host: the `threads` of its peers.yaml entry, else what torch starts with
+    there (the inventory). None on another device, or when neither says."""
+    if str(device).split(":")[0] != "cpu":
+        return None
+    n = (peer or {}).get("threads") or (inventory or {}).get("torch_threads")
+    return int(n) if n else None
+
+
+def payload_keys(shape: dict, mode: tuple, wire: str, threads: int | None = None) -> set:
+    """The shape keys a profile of this shape in this mode may carry: without a thread count (the fixed test of a host
+    with no `threads` entry) and with the thread count of the entry."""
+    cd, res = (mode[0] if mode[0] != wire else None), mode[1]
+    return {prof.shape_key(prof.mode_shape(shape, cd, res, t)) for t in {None, threads}}
+
+
+def registry_profiles(reg, hosts: list, devices: dict, shape: dict, model: str, now: float, modes: bool = True, measure=None, log=print,
+                      peers: dict | None = None) -> tuple:
     """({host: profile of the default mode}, {host: {mode: profile}} for cpu and xpu hosts, {host: source}).
-    A fresh or stale record is used as it is. A host without one gets an estimate; a host with nothing at all is
-    measured now by measure(host), and the result is written. The shape goes to the catalog when it is new."""
+    A record is read only when it is a record of this run: measured on the device kind the run uses on the host, for
+    this shape and mode, on the machine the inventory names, with the thread count of the run (freshness.identity).
+    A record of the run is used fresh or stale, and the source says which rules it breaks and what could not be
+    compared. A stale record of another mode does not compete with a fresh default. A host without a usable record
+    gets an estimate from its fresh records of other shapes; a host with nothing to estimate from is measured now by
+    measure(host), and the result is written. The shape goes to the catalog first, so an agent can be asked for it."""
     comp, key, wire = compute_hash(), prof.shape_key(shape), shape["dtype"]
+    known = (peers or {}).get("peers") or {}
     shapes = reg.shapes()
+    if key not in shapes:               # a new shape: every host profiles it in the background from now on
+        reg.put_shape(key, shape, models=[model], source="request")
     raw, by_mode, src = {}, {}, {}
     for h in hosts:
         inv, have = reg.hosts().get(h), reg.host_profiles(h)
+        conf = known.get(h, {}).get("threads") if devices[h].split(":")[0] == "cpu" else None
+        thr = run_threads(known.get(h), inv, devices[h])
         want = catalog.modes_for(shape, devices[h], wire) if modes else [(wire, None)]
-        got = {m: have[(key, catalog.mode_key(m, wire))] for m in want if (key, catalog.mode_key(m, wire)) in have}
+        got, info, not_used = {}, {}, []
+        for m in want:
+            rec = have.get((key, catalog.mode_key(m, wire)))
+            if rec is None:
+                continue
+            wrong, unknown = freshness.identity(rec, devices[h], payload_keys(shape, m, wire, conf), inv, thr)
+            if wrong:
+                not_used.append(f"the {catalog.mode_key(m, wire)} record ({'; '.join(wrong)})")
+                continue
+            got[m] = rec
+            info[m] = _source(rec, "registry", freshness.record_stale(rec, now, comp, inv), now, mode=catalog.mode_key(m, wire), unverified=unknown)
+        if want[0] in got and not info[want[0]]["stale"]:
+            for m in [m for m in got if info[m]["stale"]]:
+                not_used.append(f"the {catalog.mode_key(m, wire)} record (stale: {'; '.join(info.pop(m)['stale'])})")
+                del got[m]
         if want[0] in got:
             raw[h] = got[want[0]]
-            src[h] = _source(raw[h], "registry", freshness.record_stale(raw[h], now, comp, inv), now)
+            src[h] = dict(info[want[0]])
         else:
-            recorded = {k: (shapes[k], p) for (k, m), p in have.items() if m == catalog.DEFAULT_MODE and k in shapes and k != key}
+            recorded, left = {}, {}
+            for (k, mk), p in have.items():
+                if mk != catalog.DEFAULT_MODE or k not in shapes or k == key:
+                    continue
+                bad = freshness.identity(p, devices[h], payload_keys(shapes[k], (wire, None), wire, conf), inv, thr)[0] + freshness.record_stale(p, now, comp, inv)
+                if bad:
+                    left[k] = bad
+                else:
+                    recorded[k] = (shapes[k], p)
             summ = reg.device_summary(h)
+            if summ is not None:
+                bad = freshness.identity(summ, devices[h], None, inv, None)[0] + freshness.record_stale(summ, now, comp, inv)
+                if bad:
+                    left["the device summary"], summ = bad, None
+            out_text = (("; not used: " + "; ".join(not_used)) if not_used else "") + (
+                ("; left out: " + "; ".join(f"{k} ({', '.join(v)})" for k, v in left.items())) if left else "")
             try:
                 e = est.estimate(shape, summ, list(recorded.values()))
             except est.EstimateError as why:
+                reason = f"{why}{out_text}"
                 if measure is None:
-                    raise RuntimeError(f"host {h} has no record for this shape and nothing to estimate it from ({why}): enroll it "
-                                       f"(python -m nocturne.registry enroll {h}), or plan with --fresh") from why
-                log(f"[plan] {h}: no record and no estimate ({why}); measuring now")
+                    raise RuntimeError(f"host {h} has no record for the shape {key} on {devices[h]} and nothing to estimate it from ({reason}): "
+                                       f"enroll it (python -m nocturne.registry enroll {h}), or plan with --fresh") from why
+                log(f"[plan] {h}: no record and no estimate ({reason}); measuring now")
                 raw[h] = measure(h)
                 reg.put_profile(h, key, catalog.DEFAULT_MODE, {k: v for k, v in raw[h].items() if k != "cache"}, source="request")
-                src[h] = {"source": "fresh", "age_s": 0.0, "stale": [], "why": f"no record and no estimate: {why}"}
+                src[h] = measured_source(raw[h], now, f"no record and no estimate: {reason}")
             else:
                 g = est.gate(est.leave_one_out(recorded, summ), family=est.shape_family(shape))      # by the check of shapes of its kind
                 raw[h] = dict(e, time=now)
                 src[h] = {"source": "estimated", "confidence": est.confidence(g), "gate": g, "basis": e["estimate"]["basis"], "age_s": None, "stale": []}
+                if left:
+                    src[h]["left_out"] = left
             got = {want[0]: raw[h]}
+            info = {}
+        if not_used:
+            src[h]["not_used"] = not_used
         if modes and shared_ram(devices[h]):
             by_mode[h] = {m: got[m] for m in want if m in got}
-    if key not in shapes:               # a new shape: every host profiles it in the background from now on
-        reg.put_shape(key, shape, models=[model], source="request")
+            if info:
+                src[h]["modes"] = {catalog.mode_key(m, wire): info[m] for m in want if m in info}
     return raw, by_mode, src
 
 
-def registry_links(reg, hosts: list, peers: dict, steps, now: float) -> tuple:
+def file_profile_source(entry: dict, file: str, host: str, device: str, shape: dict, now: float, inventory: dict | None = None,
+                        peer: dict | None = None) -> dict:
+    """The source of a profile that came from a --profiles file. The file wins over the registry, and it is held to the
+    same identity rule: an entry measured on another device kind, for another shape, on another machine or with
+    another thread count is refused (ValueError). What it does not say is listed as not verified, and its stale rules
+    are named. A hand entry (no kinds) says nothing that can be compared: it is labeled as one."""
+    src = {"source": "file", "file": file, "age_s": None, "stale": []}
+    if "kinds" not in entry:
+        return dict(src, legacy=True, unverified=["a hand entry, nothing in it can be compared with the run"])
+    conf = (peer or {}).get("threads") if device.split(":")[0] == "cpu" else None
+    wrong, unknown = freshness.identity(entry, device, payload_keys(shape, (shape["dtype"], None), shape["dtype"], conf), inventory,
+                                        run_threads(peer, inventory, device))
+    if wrong:
+        raise ValueError(f"the profile of {host} in the file {file} is not a profile of this run ({'; '.join(wrong)}): "
+                         f"give a file measured for this run, or leave --profiles out and plan from the registry")
+    t = freshness.measured_at(entry)
+    return dict(src, age_s=None if t is None else max(0.0, now - t), stale=freshness.record_stale(entry, now, compute_hash(), inventory),
+                unverified=unknown)
+
+
+def file_link_sources(links: dict, file: str, steps, now: float) -> dict:
+    """The sources of the links of a --links file. An entry on a path the run may not take is refused (ValueError). An
+    entry with no path is from before the paths: it is labeled, and it is priced as the LAN link it was."""
+    out = {}
+    for k, v in links.items():
+        path = v.get("path")
+        if path is not None and path not in steps:
+            raise ValueError(f"the link {k} in the file {file} was measured on the path {path}, which this run may not take "
+                             f"(its paths: {', '.join(steps)}): give --paths with it, or a file measured on a path of the run")
+        t = freshness.measured_at(v) if v.get("time") is not None else None
+        src = {"source": "file", "file": file, "age_s": None if t is None else max(0.0, now - t), "path": path,
+               "stale": freshness.link_stale(v, now) if t is not None else []}
+        if path is None:
+            src.update(legacy=True, unverified=["the path"])
+        if t is None:
+            src["unverified"] = src.get("unverified", []) + ["the time it was measured"]
+        out[k] = src
+    return out
+
+
+def measured_source(profile: dict, now: float, why: str | None = None) -> dict:
+    """The source of a profile that was asked for now. profile.cached answers from its file when the file is still
+    good: that is a cache hit with the time of the file, never "measured now"."""
+    cache = profile.get("cache") or {}
+    out = {"source": "fresh", "age_s": 0.0, "stale": []}
+    if cache.get("used"):
+        t = freshness.measured_at(profile)
+        out = {"source": "cache", "age_s": None if t is None else max(0.0, now - t), "stale": [], "file": cache.get("path")}
+    if why:
+        out["why"] = why
+    return out
+
+
+def chosen_mode_source(source: dict, mode_key: str) -> dict:
+    """The source of a cpu or xpu host after the search picked its compute mode: the record of that mode, with its own
+    age, stale rules and what could not be compared."""
+    by = source.get("modes") or {}
+    if mode_key not in by:
+        return source
+    return dict({k: v for k, v in source.items() if k in ("not_used", "modes")}, **by[mode_key])
+
+
+def homes(hosts: list, peers: dict, reg) -> dict:
+    """{host: its home as the ladder of a run sees it (nocturne.net.ladder.net_id)}. A LAN host of peers.yaml is in the
+    operator's home: the operator runs on the tracker host. A host behind an agent is where the tracker saw it at its
+    last announcement (the inventory). None: not known, so no LAN path is planned for it."""
+    from ...net.ladder import net_id
+    known, inv = peers.get("peers") or {}, reg.hosts()
+    return {h: ("tracker-lan" if not (known.get(h) or {}).get("agent") else net_id({"observed": (inv.get(h) or {}).get("observed")})) for h in hosts}
+
+
+def lan_ok(hosts: list, peers: dict, reg):
+    """lan_ok(a, b): may this pair take the LAN step now. The rule of the run's ladder (same_home), on what the plan knows."""
+    home = homes(hosts, peers, reg)
+    return lambda a, b: home.get(a) is not None and home.get(a) == home.get(b)
+
+
+def failed_steps(check: dict | None) -> dict:
+    """{(a, b): steps a probe of this plan just failed on} out of the result of request_checks."""
+    out = {}
+    for k, row in ((check or {}).get("pairs") or {}).items():
+        if row.get("failed"):
+            a, b = (x.strip() for x in k.split(" - "))
+            out[(a, b)] = set(row["failed"])
+    return out
+
+
+def registry_links(reg, hosts: list, peers: dict, steps, now: float, check: dict | None = None) -> tuple:
     """({"a -> b": link with its path}, {"a -> b": source}) for every ordered pair of different machines, on the path
-    a run with these steps takes. RuntimeError names the pairs that have no record."""
+    a run with these steps takes now (paths.pick_links): a pair that is not in one home has no LAN path, and a path a
+    probe of this plan just failed on is not read. RuntimeError names the pairs that have no record."""
     known = peers.get("peers") or {}
-    picked = plan_paths.pick_links(reg.get_links(hosts, by_path=True), steps)
+    by_path = reg.get_links(hosts, by_path=True)
+    ok, skip = lan_ok(hosts, peers, reg), failed_steps(check)
+    picked = plan_paths.pick_links(by_path, steps, ok, skip)
     links, src, missing = {}, {}, []
     lan_only = tuple(steps) == ("lan",)         # a LAN plan reads link numbers alone, as a link file of a LAN probe gives them
     for a in hosts:
@@ -173,10 +327,32 @@ def registry_links(reg, hosts: list, peers: dict, steps, now: float) -> tuple:
                 continue
             links[f"{a} -> {b}"] = {k: x for k, x in v.items() if not k.startswith("_") and (k != "path" or not lan_only)}
             src[f"{a} -> {b}"] = _source(v, "registry", freshness.link_stale(v, now), now, path=v["path"])
+            passed = [f"{s}: {why}" for s, why in path_notes(by_path.get(f"{a} -> {b}") or {}, v["path"], steps, ok(a, b), skip.get((a, b)) or skip.get((b, a)) or ())]
+            if passed:
+                src[f"{a} -> {b}"]["note"] = "not on " + "; ".join(passed)
     if missing:
         raise RuntimeError(f"no link record on the paths {','.join(steps)} for {', '.join(missing)}: enroll the hosts "
                            f"(python -m nocturne.registry enroll HOST), or give --links FILE")
     return links, src
+
+
+def path_notes(paths: dict, taken: str, steps, same_home: bool, failed) -> list:
+    """Why a pair is not planned on a path that comes before the one it takes and has a link record."""
+    out = []
+    for s in plan_paths.LADDER:
+        if s == taken:
+            break
+        if s not in steps or s not in paths:
+            continue
+        if s == "lan" and not same_home:
+            out.append((s, "the two hosts are not in one home now"))
+        elif s in failed:
+            out.append((s, "a probe just now gave no link"))
+        elif paths[s].get("failed"):
+            out.append((s, f"the last probe gave no link ({paths[s]['failed']})"))
+        else:
+            out.append((s, "measured in one direction only"))
+    return out
 
 
 source_lines = freshness.source_lines
