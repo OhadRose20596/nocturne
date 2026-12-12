@@ -86,3 +86,38 @@ Other predictions:
 
 The equal shares failed at shipping: the Air's disk has 5.6 GB free and its half needs 7.6 GB of new slices (`PRE_r3_tp2_m5_air`, `V3_r3_tp2_m5_air_tl_r1` and `_tl_r2`, all ended before the ranks were ready). So the disk forces the shares: the M5 holds 21 of 28 and the Air 7 of 28, which is the slice the Air already holds from session 11. Run ids `V3_r3_tp2_m5_air_21_7_*`.
 The prediction of the row stays: decode step 600 to 1300 ms, 0.64 to 1.45 tokens per second. The rank on the critical path is now the M5 (three quarters of every layer, about 116 ms per step back to back) and not the Air.
+
+## V2, V4 and V5, written 2026-12-12 20:46, before any planner run or run of these steps
+
+Known when writing: two runs of rung 3 of the ladder are done (0.57 tokens per second, slower than predicted). No planner command has run tonight. gtx is in the registry as a host that only joined, with no profile. The planner command is that of session 12: hosts `m5,air,gtx`, model `qwen2.5-7b-bf16`, budgets m5 7.0, gtx 6.5, air 6.0 GB, the workload W1.
+
+### V2
+
+| step | number | prediction | why |
+|---|---|---|---|
+| 1 | the choice from the registry and with `--fresh` | the same form (a pipeline over the three hosts) and the same order of hosts; cuts within 2 layers | the profiles moved by under 2 percent since session 12; the links moved more, and a pipeline feels them little |
+| 1 | workload rate of the chosen row, registry against `--fresh` | within 10 percent | same reason |
+| 1 | wall time of the first plan from the registry | 30 to 150 s | gtx has no profile, so the planner measures the 7B bf16 shape on it now |
+| 1 | wall time of the next plan from the registry | 3 to 20 s | the checks: one round trip per pair and one probe per host over ssh |
+| 1 | wall time with `--fresh` | 60 to 300 s, at least 5 times the second registry plan | a profile on three hosts and three link probes |
+| 2 | predicted against measured workload rate of the one `--auto` run | measured 12 to 19 tokens per second; error 21 percent or less | session 12: 17.5 measured against 15.9 predicted |
+| 3 | the estimate for the Air with its 7B bf16 profile removed from a copy of the registry | estimated decode within 25 percent of the measured 5.30 ms per layer; the choice does not change | the estimate scales the device summary of the same family |
+| 4 | request to first token, registry against `--fresh` | `--fresh` is later by its own planning time, 60 to 300 s | nothing else differs |
+
+### V4 (no cable, so step 2: the hybrid with the TP group on the pair with the best link)
+
+| number | prediction | why |
+|---|---|---|
+| the pair | a pair with gtx (4.7 to 4.8 ms per exchange tonight against 8 to 18 ms for the two Macs) | section 23.5 of VERIFY |
+| the hybrid, K 1 | 1.8 to 2.8 tokens per second | sessions 11 and 12: 2.2 to 2.7 for the two hybrids of this kind |
+| the pipeline of three against the hybrid at the same K | the pipeline is 2 to 4 times faster at K 1 | 5.7 against 2.2 in session 12 |
+| the planner | lists the hybrid and does not choose it: a pipeline fits | its rule |
+
+### V5 (the planner's pipeline, K 1 to 6)
+
+| K | prediction, tokens per second | why |
+|---|---|---|
+| 1 | 5.0 to 6.3 | session 12: 5.7 |
+| 2 | 8.5 to 12.5 | |
+| 3 | 13 to 19 | session 12: 15.2 to 18.8 |
+| 4, 5, 6 | each within 10 percent of K 3, no gain | three stages hold three requests; the planner's R(K) is flat from K 3, limited by the compute per token of the slowest stage |
