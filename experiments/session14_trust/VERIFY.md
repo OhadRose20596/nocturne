@@ -848,3 +848,121 @@ Links, measured three times in a row with `enroll --refresh-links`, no host busy
 | M5 and Surface | 9.96, 9.94, 6.07 | 13.2, 14.9, 16.5 | 15.7, 17.3, 19.8 |
 
 The registry holds the third of each. One probe of 2 MiB on this Wi-Fi moves by a factor of up to 2.7 between two runs a few seconds apart (Air to M5: 3.7 and 10.0 MB/s). A plan that reads one such number reads noise of that size.
+
+## 23. Part 2 (`02_VALIDATE.md`), started 2026-12-12 evening on Ohad's word: section 0 and V1
+
+Ohad, 2026-12-12 about 19:25: start without gtx, with the Air and the Surface. At about 19:47: gtx is on. Later: test every open thing on the four computers through the night, then send all of them to sleep. So part 2 runs on the M5 (coordinator), the Air and gtx as the file says, and the Surface is an extra host. The pc is not here (rung 4 of V3 is not run). No Thunderbolt cable (rung 2 and V4 step 1 are not run).
+Predictions: `PREDICTIONS.md`, committed before the runs of each step (`60b8390` 19:33, `50bc6dc` 19:49, `f686593` 20:15, and the rung 3 note). Files of V1: `v1/`.
+
+### 23.1 Section 0, before any run
+
+| host | commit | engine hash | compute hash | networking hash | clock against `time.apple.com` (bound 30 ms) |
+|---|---|---|---|---|---|
+| M5 | `07dcb00` | `1ef69edc03ea` | `dad1580611c2` | `d0e1b5bc6724` | +102 ms |
+| Air | `07dcb00` (the ref file, through iCloud) | `1ef69edc03ea` | `dad1580611c2` | `d0e1b5bc6724` | +8 ms |
+| gtx | `07dcb00` | `1ef69edc03ea` | `dad1580611c2` | `d0e1b5bc6724` | +124 ms |
+| Surface | `9d9df1e`, then `git pull --ff-only` to `07dcb00` | `1ef69edc03ea` | `dad1580611c2` | `d0e1b5bc6724` | +304 ms |
+
+- The hashes agree on all four. The Surface was one commit behind; that commit touches no hashed file.
+- No clock was stepped: `17_timesync.sh --set` needs sudo. The offsets are far under a second, which is what the OS level check is for (`docs/MEASUREMENT.md` section 2.1). Every run aligns its ranks with the engine level exchange.
+- AWDL was up on the M5 and on the Air for the whole night. In sessions 11 and 12 it was up on the M5 and held down on the Air. The hold-down loop needs sudo on the Air. Ohad was given the line at about 19:55 and answered "done", but no loop ran on the Air or on the M5 afterwards and `awdl0` stayed up on both. Every number of this part with the Air in it is with AWDL up.
+- The Air fell asleep once at about 19:45 (I had stopped its keep-awake earlier that day). One floor measurement broke on it (connection reset). I started `caffeinate -dimsu` on the Air again at 19:48.
+- A try of the floor tool hung for ten minutes because of my wrapper script (it waited for the wrong first line of the far side). No number came from it. The wrapper is `arpair.py`, fixed.
+
+### 23.2 V1 step 1: the hosts in the registry
+
+`import-cache`: 0 fresh, 63 skipped (all already held or stale). The join is cold since `07dcb00`, so the fixed test (the benchmarks) is the `bench` command.
+
+| host | what ran | time |
+|---|---|---|
+| M5 | the fixed test, whole catalog (section 21.5) | 1161 s |
+| Air | join and the fixed test (section 22.1) | inventory 77.8 s, device summary 104.0 s, 12 profiles 128.6 s and 1950.2 s |
+| Surface | cold join | inventory 10.2 s, total 15.1 s |
+| gtx | cold join, 2026-12-12 19:54 | inventory 5.6 s, links to the Air and the M5 13.4 s, total 22.5 s; 7.6 of 8.3 GB RAM free |
+
+The fixed test of gtx is in section 26.
+
+### 23.3 V1 step 2: the 7B bf16 profile against session 12 phase A
+
+Milliseconds per layer. Session 12 is the median of three profiles. The M5 and Air values of tonight are the profiles in the registry (the fixed test of 2026-12-12). The gtx value is the median of four `profile bench` runs of tonight (2.947, 2.998, 2.813, 2.903).
+
+| host | number | session 12 | 2026-12-12 | change | spread in session 12 |
+|---|---|---|---|---|---|
+| M5 | decode | 4.173 | 4.243 | +1.7 percent | 8.4 percent |
+| M5 | prefill per token | 0.0277 | 0.0324 | +16.7 percent | |
+| M5 | per step | 0.366 | 0.321 | -12.2 percent | |
+| M5 | output head | 9.631 | 9.573 | -0.6 percent | |
+| Air | decode | 5.325 | 5.298 | -0.5 percent | 4.9 percent |
+| Air | prefill per token | 0.0939 | 0.0943 | +0.4 percent | |
+| Air | per step | 0.759 | 0.731 | -3.8 percent | |
+| Air | output head | 12.146 | 12.235 | +0.7 percent | |
+| gtx | decode | 2.917 | 2.925 (2.813 to 2.998) | +0.3 percent (-3.6 to +2.8) | 3.0 percent |
+| gtx | prefill per token | 0.1424 | 0.139 to 0.143 | -2 to +1 percent | |
+
+- Decode per layer is inside the session 12 spread on the M5 and on the Air. On gtx the median is, and one of four runs is 0.6 points outside.
+- The prefill and the per step numbers of the M5 moved by 12 to 17 percent. The M5 had apps open and 2 GB of swap in use. The decode number, which the planner's decode rate uses, did not move.
+
+### 23.4 V1 step 3: B6, a slice of a layer against its share
+
+`profile bench --shape <7B bf16> --device D --share 1,0.5,0.33 --no-contend`, 20 repeats, KV length 256, milliseconds per layer per decode step. The factor is the time over (the share of the weights times the time at share 1). The M5 rows are those of part 1 (section 14, 2026-12-09).
+
+| host | share | with the all-reduce work | factor | matrix products only | factor |
+|---|---|---|---|---|---|
+| M5, mps | 1 | 5.146 | 1.00 | 4.046 | 1.00 |
+| M5, mps | 0.5 | 3.158 | 1.23 | 2.077 | 1.03 |
+| M5, mps | 0.33 | 2.580 | 1.51 | 1.495 | 1.11 |
+| Air, mps | 1 | 6.684 | 1.00 | 5.312 | 1.00 |
+| Air, mps | 0.5 | 4.718 | 1.41 | 2.726 | 1.03 |
+| Air, mps | 0.33 | 3.296 | 1.48 | 1.873 | 1.06 |
+| Surface, cpu | 1 | 28.70 | 1.00 | 29.40 | 1.00 |
+| Surface, cpu | 0.5 | 15.45 | 1.08 | 16.53 | 1.12 |
+| Surface, cpu | 0.33 | 12.99 | 1.36 | 15.01 | 1.53 |
+| gtx, cuda, four runs | 1 | 7.258, 4.240, 3.829, 3.968 | 1.00 | 3.597, 2.924, 2.932, 2.921 | 1.00 |
+| gtx, cuda, four runs | 0.5 | 2.733, 2.550, 3.231, 3.110 | 0.75, 1.20, 1.69, 1.57 | 1.604, 0.605, 1.330, 1.704 | 0.89, 0.41, 0.91, 1.17 |
+| gtx, cuda, three runs | 0.33 | 1.700, 2.499, 2.557 | 0.70, 1.77, 2.01 | 1.370, 1.407, 1.355 | 1.14, 1.45, 1.39 |
+
+Against the predictions:
+
+- The Air: every number is inside its range. The work around an all-reduce is 1.4 to 2.0 ms per layer on the Air (1.1 on the M5). One run; the middle row (2.0 ms at share 0.5) is higher than its neighbours, so the factor 1.41 carries about 0.15 of doubt.
+- The Surface: share 1 and 0.5 are inside the range. At 0.33 the factor is 1.36, outside my range (0.95 to 1.15). A third of a layer on this CPU does not cost a third. I do not know why; the thread count is 4 on 8 logical cores and the slice is small.
+- gtx: a miss. The matrix products alone at share 1 are 2.9 ms, under my range (I used the wrong session 12 number, 4.45 ms is its two process test). The rows of gtx do not repeat: the same share gives 0.6 to 1.7 ms without the all-reduce work and 2.5 to 3.2 with it, and the first run of all had 7.3 ms at share 1. Twenty repeats on this card are too few to give one number. What holds across the runs: with the all-reduce work, a half share costs 2.6 to 3.2 ms, so 1.2 to 1.7 times its share, and a third costs about 2.5 ms, so 1.8 to 2.0 times its share (the first run aside).
+- So on every GPU host a TP rank pays a fixed 1 to 2 ms per layer for the work around the two all-reduces, and a slice costs more than its share. With 28 layers that is 30 to 55 ms per token that the cost model of the planner does not hold.
+
+The dtype on gtx (the question of `02_VALIDATE.md` V1 step 3). The profile builds the layer in the dtype of the shape and computes in it; nothing is converted on the device. One layer of 7B on the GTX 1070, same code, three dtypes:
+
+| dtype | decode per layer, ms | prefill per token per layer, ms | with the all-reduce work, share 1 | share 0.5 |
+|---|---|---|---|---|
+| bfloat16 (four runs) | 2.81 to 3.00 | 0.139 to 0.143 | 3.83 to 7.26 | 2.55 to 3.23 |
+| float32 | 4.748 | 0.139 | 5.923 | 3.005 |
+| float16 | 3.887 | 0.085 | 4.748 | 4.898 |
+
+- bfloat16 is not emulated slowly on this card. One decode step in bfloat16 is 1.6 times faster than in float32 (it reads half the bytes), and the prefill is equal to float32. float16 is the fastest in prefill and slower than bfloat16 in decode.
+- My prediction that the prefill in bfloat16 is 2 to 20 times slower than in float32 was wrong. The decode prediction (float32 takes 0.8 to 1.6 times) holds at its edge.
+- So "bf16 on gtx" explains none of the TP compute of gtx. That part of Q3 is zero.
+
+### 23.5 V1 step 4: B7, the floor of the all-reduces of one token between hosts
+
+`arfloor`, hidden 3584, 57 exchanges per round, 50 rounds after 5 warm-up rounds, our transport, port 50077 bound to the LAN address of the far side for the time of the measurement (security deferred by ADR-009). One exchange: both sides send one hidden state (7192 bytes) and read the other's. Home Wi-Fi, AWDL up on both Macs.
+
+| pair | time | per exchange, ms | a round of 57: median (10th to 90th percentile), ms |
+|---|---|---|---|
+| M5 and Air | 19:47, the Air just woken | 16.9 | 962 (851 to 1251) |
+| M5 and Air | 19:52 | 16.6 | 945 (861 to 1186) |
+| M5 and Air | 19:57 | 7.6 | 434 (350 to 443) |
+| M5 and gtx | 20:12 | 4.8 | 274 (246 to 290) |
+| Air and gtx | 20:12 | 4.7 | 270 (252 to 298) |
+| M5 and Air | 20:12 | 18.1 | 1029 (931 to 1219) |
+
+The floors measured beside every rung of the ladder are in section 24. On loopback on the M5 the same exchange takes 0.052 ms (section 15).
+
+- Against the predictions: the pairs with gtx are inside (2.5 to 7 and 3 to 8 ms). The M5 and Air pair is outside in three of four takes (3 to 8 ms predicted, 16.6 to 18.1 measured), and it moves between 7.6 and 18 ms within minutes with nothing changed by us.
+- A Mac reaches gtx in 4.7 ms and the other Mac in 8 to 18 ms. Both Macs are Wi-Fi stations of one access point, so a frame between them crosses the air twice. The two states of 7.6 and about 17 ms differ by close to one AWDL period (16 ms). I did not establish the cause; holding AWDL down on both Macs is the test, and it needs sudo.
+- The 90th percentile against the median: 1.02 to 1.30. My prediction of "at least 1.3" does not hold; inside one state the link is steady, and the spread is between states.
+- The floor per token on the Mac pair is 0.43 to 1.03 s with no compute at all. On a pair with gtx it is 0.27 s.
+
+The gloo reference between hosts: not obtained.
+
+- The tool's own gloo half between the M5 and the Air did not end in 180 s, twice. Run by hand with 3 rounds of 2 all-reduces it still did not end in 150 s.
+- On the Air the gloo rank listened for its pair on an IPv6 link local address of `en0` (seen with `lsof`), not on the IPv4 address of the LAN. `GLOO_SOCKET_IFNAME=en0` makes gloo take the first address of the interface. The M5 rank never completes that connection. This is how gloo picks its address on macOS, not a fault of the link: our transport ran on the same pair before and after.
+- The tool takes one interface name for both sides, so a Mac and a WSL host (whose interface has another name) cannot run the gloo half through it. The hidden rank options allow a name per side; see section 26 for the try between gtx and the Surface.
+- So the gloo row exists on loopback only (section 15: our exchange 0.052 ms, gloo 0.50 ms). The Q1 criterion "our transport within 20 percent of gloo on the same link" is not checked on a real link. Fixing the address choice is an engine change, not made during a run series.
