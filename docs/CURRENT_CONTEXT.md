@@ -1,6 +1,27 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-12. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-13. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## State on 2026-12-13, 00:30 (session 14 part 2, `02_VALIDATE.md`: V1 to V5 run on the M5, the Air, gtx and the Surface)
+
+1. **Part 2 ran in one evening, 2026-12-12 19:30 to 00:30, on Ohad's word, without the pc and without a cable.** One page for the supervisor: `experiments/session14_trust/FOR_CHEN.md`. Tables: `experiments/RESULTS.md`, the section "Session 14 part 2". The record with every miss: `experiments/session14_trust/VERIFY.md` sections 23 to 28. Predictions before each step: `PREDICTIONS.md` in that folder. Nothing was pushed.
+2. The model is qwen2.5-7b-bf16 and the workload is W1 on every row. Engine hash `1ef69edc03ea` on the four hosts, commit `07dcb00`. No engine file changed.
+3. The TP ladder (V3), tokens per second: one rank on the M5 7.9; TP2 on the M5 over loopback 6.0; TP2 M5 and gtx 1.8; TP2 M5 and Air 0.57 to 0.67; TP3 0.53 to 0.64. All 20 runs pass the token check. 57 all-reduces per decode token. The floor of the link alone is 52 to 79 percent of the decode step on Wi-Fi. Mixing CUDA and MPS shows no cost; the link separates the rungs. A device that waits between all-reduces computes 2 to 4 times slower than back to back; that is the largest part of the extra compute of TP.
+4. The planner from the registry (V2): a plan takes 6 to 13 s and chooses PP `m5 0-10, air 10-18, gtx 18-28`. Five runs of that choice at K 3 gave 13.9 to 18.6 tokens per second against 19.3 predicted; three of five are over the 21 percent gate.
+5. The hybrid (V4) `m5 0-11, TP(air + gtx) 11-28`: 1.9 to 2.3 at K 1, 2.6 to 2.7 at K 2, as the planner predicted. The pipeline is 2.5 to 3.0 times faster at K 1. No fast domain exists here.
+6. Requests in flight (V5): 5.9 at K 1, 7.0 to 9.0 at K 2, 14.6 to 15.2 at K 3, 17.3 to 19.6 at K 4, 16.0 to 19.0 at K 5, 15.2 to 16.7 at K 6. It saturates at K 3 to 4; the model says the M5's compute is the limit from K 4. Chart: `experiments/session14_trust/v5/k_curve.png`.
+7. gtx is in the registry with the whole catalog (fixed test 1036 s). **One of its rows is wrong: 32B q6_k says 50.9 ms per layer, two repeats by hand say 137 and 145.** Run `registry bench gtx` again for that shape, or decide how a profile is checked against its own `alone_ms`.
+8. Open, for Ohad and Lior to decide (details in `VERIFY.md` sections 25 and 28):
+   - The check at request time gives a host 4.0 s to answer a probe that takes 3.5 to 4.2 s on gtx under WSL. Five of eleven requests from the registry were refused with "no group holds the model". Raise `checks.TARGET_S`, make the probe lighter, or keep the last answer for some seconds.
+   - `--fresh` cannot finish with gtx: its link probe uses port 50068, gtx opens 50070 to 50079.
+   - The planner is 4 to 39 percent high. The profiles are back to back numbers; in a run gtx is 20 percent slower and every device is slower when it waits for its turn. A calibration from the run observations (they are written to the registry already) is the natural next step.
+   - The Air has 5 GB of free disk and a slice cache of 38 GB. Rung 3 with equal shares, the estimated layout and the planner's layouts for K 1, 2 and 6 could not run. Deleting cached slices on the Air needs Ohad.
+   - The device summary of the Surface takes 1071 s; the limit is 900 s. The Surface stays "joined, no benchmark".
+   - gloo did not connect on any real pair, so "our transport within 20 percent of gloo" is checked on loopback only. Between the Macs it listens on an IPv6 link-local address; on WSL the firewall stops its ports.
+   - AWDL was up on both Macs all evening. The M5 to Air link has two states, 7.5 and 16 to 18 ms per exchange. Holding AWDL down needs sudo on both.
+   - In two of five automatic runs the Air's first preflight answer came 55 s late. Not explained.
+   - Not measured at all: the cable rung, the CUDA pair (gtx and pc), section 3 of `03_INTERNET.md` (on hold until Ohad says start), the probe port question of part 0.
+9. Traps of the evening: `registry bench` and `registry enroll` need the engine Python on the operator's side, not the repo's `.venv`. A hybrid run needs 3.5 minutes before its first line when the Air checks 20 GB of cached slices; it is not a hang. The explorer export shows one request when a run has more than 400,000 spans; for two runs at one time scale use `experiments/session14_trust/timeline_shots.py`. K 6 on the K 3 layout is 0.03 GB over gtx's budget.
 
 ## State on 2026-12-12, evening (a join is cold; the M5, the Air and the Surface in the registry)
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Session 14 part 2, V2: the planner from the registry against --fresh (three plans each), then one --auto run of each with the time from the request to the ranks being ready.
-# Usage: bash experiments/session14_trust/v2_series.sh [plans|runs|all]   (from the repository root; a plan or a run that exists is skipped)
+# Usage: bash experiments/session14_trust/v2_series.sh [plans|plans2|runs|runs2|all]   (from the repository root; a plan or a run that exists is skipped)
 set -u
 export PATH="/opt/homebrew/bin:$PATH"
 PY="$HOME/dev/nocturne-torch/bin/python"
@@ -36,8 +36,18 @@ case "${1:-all}" in plans|all)
   plan fresh_1 --fresh; plan fresh_2 --fresh
   plan reg_4 ;;
 esac
+case "${1:-all}" in plans2|all)
+  plan reg_5; plan fresh_links_1 --fresh --links "$T/v2/links_2242.json"; plan reg_6; plan fresh_links_2 --fresh --links "$T/v2/links_2242.json"; plan reg_7 ;;
+esac
 case "${1:-all}" in runs|all)
   run V2_auto_reg_r1
-  run V2_auto_fresh_r1 --fresh ;;
+  run V2_auto_fresh_r1 --fresh --links "$T/v2/links_2242.json" ;;
+esac
+case "${1:-all}" in runs2|all)
+  run V2_auto_reg_r2
+  run V2_auto_fresh_r2 --fresh --links "$T/v2/links_2242.json"
+  run V2_auto_reg_r3
+  run V2_auto_reprofile_r1 --fresh --reprofile --links "$T/v2/links_2242.json"
+  run V2_auto_reg_r4 ;;
 esac
 echo "== v2 series done $(date +%H:%M:%S)"

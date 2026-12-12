@@ -1111,3 +1111,181 @@ Between machines the cost of the recorder cannot be told from one run without it
 | Q2: rung 5 has the lower time per all-reduce | holds |
 | Q4: the floor is more than half of the step on every Wi-Fi rung | holds except the disturbed run of rung 5 (31 percent) |
 | floor share: rung 3 65 to 85, rung 5 50 to 70, rung 6 70 to 90 percent | rung 3 63 to 74, rung 5 52 to 53 (and 31), rung 6 63 to 79 |
+
+## 25. V2: the planner from the registry (2026-12-12, 22:37 to 22:55, and the two plans of step 3 at 23:13)
+
+Hosts `m5,air,gtx`, model `qwen2.5-7b-bf16`, K 3, budgets m5 7.0, gtx 6.5, air 6.0 GB, workload W1. The command is that of session 12. Scripts: `v2_series.sh`. Plans are in `v2/`, runs in `runs/V2_auto_*`. The predictions are in `PREDICTIONS.md` (commit `2d979ef`, before any planner run).
+
+### 25.1 Step 1: the plans
+
+Eleven plan commands, in this order.
+
+| plan | source | wall s | result |
+|---|---|---|---|
+| `reg_1` | registry | 6 | no group: the light probe of the Air and of gtx gave no answer in 4.0 s, so both were left out |
+| `reg_2` | registry | 30 | PP `m5 0-10, air 10-18, gtx 18-28`. gtx had no profile and no device summary, so the planner measured the shape on gtx now |
+| `reg_3` | registry | 13 | the same choice, 19.15 tokens per second predicted |
+| `fresh_1` | `--fresh` | 178 | failed: profiles of the M5 and the Air measured, then the link probe M5 to gtx timed out |
+| `fresh_2` | `--fresh` | 70 | failed at the same probe |
+| `reg_4` | registry | 6 | no group: gtx gave no answer in 4.0 s |
+| `reg_5` | registry, links 20 s old | 7 | the same choice, 19.31 |
+| `fresh_links_1` | `--fresh --links FILE` | 9 | the same choice, 19.31 |
+| `reg_6` | registry | 13 | the same choice, 19.31 |
+| `fresh_links_2` | `--fresh --links FILE` | 5 | the same choice, 19.31 |
+| `reg_7` | registry | 7 | no group: the Air gave no answer in 4.0 s |
+
+The choice is the same in every plan that planned: a pipeline over the three hosts, cuts at 10 and 18, K 3. The second row is `m5 0-10, gtx 10-22, air 22-28` at 18.99 to 19.01. The hybrids are listed and not chosen (2.48 to 2.51 for `m5 0-11, TP(air 10h + gtx 18h) 11-28`). `R(K)` of the chosen row is 7.3, 14.6, 21.9, 23.2 for K 1 to 4.
+
+Three things did not go as the step assumes.
+
+1. `--fresh` as built cannot finish with gtx in the group. It probes the link on port 50068 and gtx's firewall opens 50070 to 50079 only. This is the session 12 limit, still there. I measured the links with `registry enroll --refresh-links` (port 50078) at 22:42, wrote them to `v2/links_2242.json`, and gave `--fresh` that file. With the file, `--fresh` takes each host's profile from the cache file, so it measures nothing and takes 5 to 9 s. The only `--fresh` plan that measured compute is the one inside `V2_auto_reprofile_r1` (`--fresh --reprofile --links FILE`): 66 s.
+2. `fresh_1` wrote new 7B bf16 profiles of the M5 and the Air into the registry too. From `reg_5` on, the registry and the `--fresh` plans read the same numbers, so their tables are identical. The comparison of "old registry against measured now" is `reg_3` (profiles 4 and 10 hours old, links 3 hours old) against `reg_5`: the same layout, 19.15 against 19.31, under 1 percent.
+3. Three of seven registry plans, and two of four registry runs below, ended with "no group holds the model". The cause is the check at request time, not the registry: the light probe of a host over ssh has a limit of 4.0 s (`checks.TARGET_S`, 3 s plus 1 s). I timed the probe by hand: the Air 0.32 to 0.41 s, gtx 3.53 to 4.23 s, the Surface 3.58 to 6.34 s. A bare ssh round trip to the same hosts is 0.2 to 0.4 s, so the time is the start of Python and the probe under WSL. On gtx the probe sits at the limit. The Air's two timeouts are of another kind (see 25.2). A plan that leaves a host out says so, but the first line says "no group holds the model", which reads as a memory problem.
+
+The message of a host left out prints the ssh command of the probe, with the target of `peers.yaml`, into the plan table. Run records have always held the command line of each rank (161 committed records of earlier sessions do); what is new is that the text lands in a table meant for reading. In the `.out` files and tables of `v2/` I replaced it by `<target>`. The two refused run folders (`V2_auto_reg_r2`, `_r4`) hold it in their tables and are left uncommitted.
+
+### 25.2 Step 2: `hybrid_run --auto`
+
+| run | plan | plan written after s | ranks ready after s | predicted tok/s | measured tok/s | error |
+|---|---|---|---|---|---|---|
+| `V2_auto_reg_r1` | registry | 10.6 | 110 | 19.31 | 15.51 | +24.5 percent |
+| `V2_auto_fresh_r1` | `--fresh --links` | 5.9 | 25 | 19.31 | 13.91 | +38.8 percent |
+| `V2_auto_reg_r2` | registry | | | | | exit 3, no group (probe timeout) |
+| `V2_auto_fresh_r2` | `--fresh --links` | 5.8 | 101 | 19.31 | 13.97 | +38.2 percent |
+| `V2_auto_reg_r3` | registry | 8.1 | 28 | 19.31 | 18.60 | +3.8 percent |
+| `V2_auto_reprofile_r1` | `--fresh --reprofile --links` | 66.3 | 83 | 19.02 | 17.94 | +6.0 percent |
+| `V2_auto_reg_r4` | registry | | | | | exit 3, no group (probe timeout) |
+
+The error is predicted over measured, minus one. Three of five runs are over the planner's own gate of 21 percent. The five runs have the same placement and the same weights. The counted window is 17 to 23 s (320 tokens), so one slow stretch of the Wi-Fi link moves the rate. Compute on the critical path is 14.0 to 14.9 s in all five (121 to 130 ms per decode step); the measured step is 146 to 199 ms. So the spread is outside compute. The token check passes in all five (8 of 8 identical to the reference).
+
+The time to "ranks ready" has two values: 25 to 28 s, or 101 to 110 s. The extra time is not planning and not loading (rank load is 1 to 2 s in all, 11 s once on gtx). In the two slow starts the first answer of the preflight, which is the Air's, came 55 and 57 s after the plan was written; in the fast starts it came after 2 to 3 s. The cause is not established. The Air had `caffeinate` on. The same wait would explain the Air's two probe timeouts in 25.1.
+
+The run writes its observation back to the registry: m5 4.21, air 5.37, gtx 3.56 ms per layer in `V2_auto_reg_r3`. gtx in a run is 22 percent slower than its profile (2.92).
+
+### 25.3 Step 3: the estimate path
+
+A copy of the registry with the Air's 7B bf16 profile rows removed (the registry itself was not changed), planned with `--registry COPY --no-checks`, beside the same command on the full registry (`v2/est_nochecks`, `v2/reg_nochecks`).
+
+| | full registry | copy without the Air's profile |
+|---|---|---|
+| the Air's source | profile, 21 minutes old | "estimated, low confidence, from the device summary and the host's profiles of 11 other shapes" |
+| the Air's decode, ms per layer | 5.27 measured | 3.19 estimated, 39.4 percent low (`registry check`) |
+| choice | `m5 0-10, air 10-18, gtx 18-28` | `m5 0-7, air 7-18, gtx 18-28` |
+| predicted workload rate | 19.02 | 21.59 |
+| the Air's planned memory | 4.3 of 6.0 GB | 5.7 of 6.0 GB |
+
+The form and the order of hosts hold. The cut moves by three layers toward the Air, because the estimate makes the Air faster than it is. The estimate is marked low confidence, which is right: `registry check` gives a median error of 39.4 percent over the Air's three unquantized shapes (it fails the gate of 15 percent), against 1.1 percent over its eight quantized shapes. On the M5 the same shape is estimated within 0.3 percent. The estimated layout was not run: its slice for the Air is not in the Air's cache, and the Air has 5 GB of free disk.
+
+### 25.4 Step 4: request to first token
+
+The first counted token comes 4 to 6 s after "ranks ready" (the warm-up request is 2 to 5 s). So the request to first token is the ready column of 25.2 plus about 5 s: 33 and 115 s from the registry, 30 and 106 s with `--fresh --links`, 88 s with `--reprofile`. Planning from the registry costs 8 to 11 s of that. Measuring compute now costs 66 s. The unexplained wait of 55 s before the Air's first answer is as large as the whole difference, and it fell on both kinds of run.
+
+### 25.5 Against the predictions
+
+| prediction | result |
+|---|---|
+| the same form and order of hosts from the registry and `--fresh`, cuts within 2 layers | holds: identical |
+| workload rate of the chosen row within 10 percent | holds: 19.15 against 19.31. After `fresh_1` the two read the same profiles, so the later tables are equal by construction |
+| first plan from the registry 30 to 150 s | the first was a rejection after 6 s; the first that planned took 30 s (it measured gtx) |
+| the next registry plan 3 to 20 s | holds: 6 to 13 s |
+| `--fresh` 60 to 300 s, at least 5 times a registry plan | `--fresh` alone failed after 70 and 178 s. With the links from a file and `--reprofile`: 66 s, 5 to 10 times a registry plan |
+| the `--auto` run: 12 to 19 tokens per second, error 21 percent or less | the rate holds (13.9 to 18.6). The error misses in three of five runs (24.5, 38.8, 38.2 percent) |
+| the Air's estimate within 25 percent, the choice does not change | miss: 39.4 percent low, and the cut moves by three layers |
+| `--fresh` is later to the first token by its own planning time, 60 to 300 s | holds only for the `--reprofile` run (58 s more planning). A wait of 55 s of unknown cause is as large |
+
+## 26. V4: the hybrid as Megatron places it (2026-12-12, 23:05 to 23:31)
+
+No cable exists, so this is step 2 of V4: the hybrid with the TP group on the pair with the best measured link, against the pipeline of three. Megatron-LM is in `docs/LEARNING_RESOURCES.md` already (Shoeybi et al. 2019, the split our engine uses).
+
+The pair. Tonight's floors per exchange: M5 to gtx 4.4 to 4.8 ms (7.6 once, at 23:03), Air to gtx 4.6 to 4.7 ms (7.9 once), M5 to Air 7.5 to 18.6 ms. Both pairs with gtx are the best. The placement is the planner's own best hybrid, row 3 of every table of section 25: `m5 0-11, TP(air 10 heads + gtx 18 heads) 11-28` (`placements/V4_hybrid_m5_tp_air_gtx.yaml`, the session 12 placement `C1_r3_k1.yaml`, so its slices were in the Air's cache and nothing was shipped). Script `v45_series.sh`.
+
+One run before the series is not a result: I read the slow start of the cache check as a hang and ended it at 23:02 (`runs/PRE_v4_hybrid_stopped_by_me`, with a note). It was healthy. The check ran again and passed.
+
+| run | K | tokens per second | ms per decode step of a request | compute on the path, ms per decode step | one all-reduce, mean ms (air, gtx) |
+|---|---|---|---|---|---|
+| `V4_hybrid_k1_r1` | 1 | 2.30 | 384 | 164 | 8.4, 8.5 |
+| `V4_hybrid_k1_r2` | 1 | 1.94 | 459 | 170 | 10.3, 10.7 |
+| `V4_hybrid_k1_r3` | 1 | 2.05 | 433 | 167 | 9.5, 9.8 |
+| `V4_hybrid_k2_r1` | 2 | 2.61 | 577 | 163 | 8.9, 9.0 |
+| `V4_hybrid_k2_r2` | 2 | 2.74 | 561 | 162 | 8.5, 8.6 |
+| `V4_hybrid_k2_r3` | 2 | 2.74 | 551 | 164 | 8.3, 8.4 |
+
+All six completed. The token check passes in all six (8 of 8 identical to the reference). A decode step has 34 all-reduces (17 layers in the group, two each) and 503,472 bytes. The floor of 34 exchanges between the Air and gtx is 157 to 161 ms (4.62 ms per exchange before the series, 4.74 after). That is 34 to 42 percent of the step at K 1.
+
+The planner's prediction for this row: `tau1` 421 to 423 ms, so `R(1)` 2.36 to 2.38 and `R(2)` 2.74 to 2.75, limited by "the TP group of air, gtx is held 364 ms per token". Measured at K 1: 2.30, 1.94, 2.05 (the prediction is 3, 22 and 16 percent high). Measured at K 2: 2.61, 2.74, 2.74 (5, 0 and 0 percent). The second request in flight fills the time the M5 stage waits for the group, and nothing more: the group is the limit, as the planner says.
+
+Against the pipeline of three on the same hosts, the same night (section 27): at K 1 the pipeline gives 5.85 and 5.90 tokens per second, 2.5 to 3.0 times the hybrid. At K 2 it gives 7.03 and 8.99, 2.6 to 3.4 times. From K 3 the pipeline gives 14 to 20 and the hybrid cannot pass 2.75.
+
+The planner's rule would not choose the hybrid. Its note on the row: "not chosen: a pipeline fits on these hosts, so no TP group is needed". It lists it third, behind two pipelines.
+
+Said plainly: no fast domain exists in our setting. Megatron puts TP inside a node because the link there costs almost nothing. Our best link costs 4.6 ms per exchange, about 90 times the 0.052 ms of loopback on the M5, and 34 exchanges per token is 160 ms before any compute. That is the condition under which Megatron itself would not use TP. The cable (step 1) was not tested: there is none.
+
+Against the predictions: the pair is a pair with gtx (holds). The hybrid at K 1 is 1.8 to 2.8 tokens per second (holds: 1.94 to 2.30). The pipeline is 2 to 4 times faster at K 1 (holds: 2.5 to 3.0). The planner lists the hybrid and does not choose it (holds).
+
+## 27. V5: requests in flight, K 1 to 6 (2026-12-12, 23:31 to 23:55)
+
+The planner's choice for `m5,air,gtx` at K 3 (`placements/V5_pp3_choice.yaml`: `m5 0-10, air 10-18, gtx 18-28`), run at every K from 1 to 6 with `--slots K`. One layout for all K, so only K changes. The planner asked for another K moves a cut or swaps two hosts (`v5/plan_k1` to `plan_k6`); those layouts were not run, their slices are not in the Air's cache.
+
+K 6 on this layout is refused: it plans 6.528 GB on gtx against a budget of 6.5 GB (`V5_k6_r1`, `_r2`, exit 3 after 5 s). The two K 6 runs of the table ran with the budget of gtx at 6.6 GB, noted in `PREDICTIONS.md` before they ran (commit `187c811`). They are outside the budget the planner was given.
+
+| K | runs | tokens per second | planner `R(K)` | planner, simulated workload | compute on the path, ms per decode step | sum of the times to first token of the 11 requests, s |
+|---|---|---|---|---|---|---|
+| 1 | 2 | 5.85, 5.90 | 7.18 | 6.83 | 141 to 144 | 4.8, 4.9 |
+| 2 | 2 | 8.99, 7.03 | 14.36 | 10.52 | 134 to 135 | 5.3, 5.9 |
+| 3 | 3 | 14.63, 15.19, 14.59 | 21.54 | 19.02 | 129 to 132 | 6.0 to 6.9 |
+| 4 | 2 | 19.65, 17.28 | 22.95 | 19.97 | 121 to 133 | 6.0, 6.1 |
+| 5 | 2 | 18.97, 15.99 | 22.95 | 20.12 | 123 to 130 | 7.7, 7.6 |
+| 6, gtx budget 6.6 | 2 | 16.69, 15.25 | 22.95 | 20.41 | 125 to 128 | 10.6, 13.6 |
+
+All 13 completed runs pass the token check (8 of 8). The five `--auto` runs of section 25 are the same layout at K 3: 13.91, 13.97, 15.51, 17.94, 18.60. So K 3 has eight runs between 13.9 and 18.6. The chart is `v5/k_curve.png` (`v5_curve.py`, `v5_plot.py`); `R(K)` and the simulated rate are computed with the planner's own functions from the inputs of `v5/plan_k3` and the requests as the run served them (the planner's table says 19.02, 19.97, 20.12 at K 3, 4, 5).
+
+Where it saturates. In the model at K 4: up to K 3 the limit is the number of requests (`K / tau1`, 139 ms per token each), from K 4 it is the compute of one host (the M5, 44 ms per token, 22.9 tokens per second). The step from K 3 to K 4 is 6.5 percent in `R(K)` and 5 percent in the simulated workload rate. Measured, the rate rises to K 3 or K 4 and does not rise after: K 5 and K 6 give no more than K 4. At K 4 the devices compute 79 to 88 percent of the window (`V5_k4_r1`: m5 85.5, air 88.1, gtx 78.9 percent), so there is no room left.
+
+Does K above the number of hosts help? One step, K 4, may: the two K 4 runs (19.65, 17.28) are above the three K 3 runs made in the same quarter of an hour (14.59 to 15.19). But K 3 runs an hour earlier reached 17.94 and 18.60, so the gain is inside the spread between runs on this Wi-Fi. Above K 4 nothing is gained, and the time to the first token grows (the sum over the 11 requests goes from 6 s to 11 to 14 s at K 6).
+
+The planner is high at every K: the simulated workload rate over the median of the runs is +16 percent at K 1, +31 at K 2, +28 at K 3 (eight runs), +8 at K 4, +15 at K 5, +28 at K 6. Part of it is compute: at K 1 the run's own observation is m5 4.83, air 6.52, gtx 4.38 ms per layer, against 4.28, 5.27 and 2.98 in the profiles. At K 4 it is 4.24, 5.35 and 3.58. A device that waits for its turn computes slower per layer than one kept busy (the idle gap of section 24.4, here in a pipeline), and gtx in a run is about 20 percent slower than its profile even when it is kept busy (3.56 to 3.58 against 2.98).
+
+Against the predictions: K 1 5.0 to 6.3 (holds). K 2 8.5 to 12.5 (one run holds, 8.99; one is below, 7.03). K 3 13 to 19 (holds). K 4, 5, 6 within 10 percent of K 3 with no gain (miss for K 4 against the K 3 runs of this series: +18 and +34 percent over their median; K 5 +9 and +30; K 6 +4 and +14. Five of the six runs lie inside the range of all eight K 3 runs, 13.9 to 18.6; the 10 percent of the prediction is tighter than the spread at K 3 itself).
+
+## 28. What else was tested on the four hosts that night (2026-12-12 23:23 to 2026-12-13 00:25)
+
+Ohad's word for the night: test every open thing on the four hosts, then send them to sleep. Sections 23.4 and 23.5 point to a "section 26" for the fixed test of gtx and the gloo try; it is this section.
+
+### 28.1 The fixed test of gtx (`registry bench gtx --budget-s 1800`)
+
+gtx had only joined (section 23.2). The fixed test ran after the last run of V5, so nothing else used gtx: inventory 5.8 s, device summary 37.8 s, 11 profiles 992.4 s, total 1036.0 s (`v1/bench_gtx.out`). The first start failed at once: the command needs the engine Python on the operator's side, and I gave it the repo's `.venv` (`v1/bench_gtx_wrong_python.out`). Per shape: 12.8 s for the smallest, 353.8 s for 32B q5_k.
+
+`registry check` on gtx after it: the estimate has a median error of 17.5 percent over 11 shapes and fails the gate of 15 percent on both families. So an estimate on gtx stays "low confidence". The M5 meets the gate (2.5 percent), the Air meets it on quantized shapes only (1.1 percent, against 39.4 on unquantized).
+
+One profile of the fixed test is wrong. For 32B q6_k the registry now holds a decode of 50.9 ms per layer on gtx. The same record holds `alone_ms` 178.5 for the same layer, and the neighbours are 160.5 (q4_k), 237.9 (q5_k) and 92.9 (q8_0). I ran the same benchmark twice more by hand: 137.0 and 145.0 ms (`v1/profile_gtx_32b_q6k_repeat1.json`, `_repeat2.json`). The registry row is 2.7 times too fast. I did not change the registry: a row is written by the tools only. The fixed test measures each shape once and has no check of a profile against its own `alone_ms`.
+
+### 28.2 The device summary of the Surface, timed with no limit
+
+`registry bench surface` fails because the device summary runs past the 900 s limit of that step (section 22.1). I ran the summary on the Surface by hand, detached, while the Surface was in no run: 1071 s by the wall clock, 1067.5 s by its own count, exit 0 (`v1/summary_surface_1071s.json`). So the limit is 19 percent too short for this host. The result was not written to the registry (the tool that writes it is the one that times out). The Surface stays "joined, no benchmark".
+
+### 28.3 gloo between gtx and the Surface
+
+The one pair with the same system on both sides (WSL2, Linux), each side with its own interface name (`eth0` on gtx, `eth1` on the Surface), by hand, because `arfloor` takes one name for both.
+
+- Our transport, 57 exchanges of 7B: 4.35 ms per exchange with the Surface serving, 4.44 with gtx serving (`v1/arfloor_gtx_surface.json`, `v1/arfloor_surface_gtx.json`).
+- gloo with the store on the Surface: "Gloo connectFullMesh failed ... timed out connecting" to a port of its own choice on the Surface. With the store on gtx: no result in 150 s. gloo opens ports of its own choice for the pairs, and both hosts open only the ports we asked for (50070 to 50079 on gtx).
+
+So the criterion "our transport within 20 percent of gloo on the same link" (Q1) is not checked on any real link: gloo hangs between the two Macs (section 23.5), a Mac to WSL pair cannot be named, and between the two WSL hosts the firewalls stop it. On loopback it was checked in part 1 (section 15).
+
+### 28.4 B6 on the Air, two repeats
+
+Section 23.4 lists one run. Two more (`v1/b6_air_7b_bf16_r2.json`, `_r3.json`), ms per layer with the all-reduce work at share 1, 0.5, 0.33: 6.73, 4.13, 3.16 and 6.60, 4.26, 3.46 (the first run: 6.68, 4.72, 3.30). The factor of half a layer over half the cost of a layer is 1.41, 1.23, 1.29; of a third, 1.48, 1.41, 1.58.
+
+### 28.5 Small things found on the way
+
+- The explorer export with `--req N` prints "(4,594 spans in the run, more than 400,000)" for a run that is under the limit. The heading text is wrong for that case; the data is right.
+- `V5` at K 6 is 28 MB over the budget of gtx on the layout the planner chose for K 3. The planner knows (it moves to another layout at K 6); the run refuses, with a clear message.
+- The clock of gtx (WSL) moved from +124 ms at the start of the evening to +217 ms at 22:46. The runs align on the offsets measured at their own start, so the timelines hold.
+- Two processes of mine were left on the Surface after the gloo try; both were ended by their process id. Nothing of mine runs on any host at the end.
+
+### 28.6 Not done, and why
+
+- Rung 2 (no cable), rung 4 (the pc was not there), one rank on gtx (does not fit), rung 3 with equal shares (the Air's disk).
+- The estimated layout of section 25.3 and the planner's own layouts at K 1, 2 and 6 were not run: each needs a slice that is not in the Air's cache, and the Air has 5 GB free.
+- No clock was stepped (it needs sudo). AWDL stayed up on both Macs: the line Ohad ran did not take effect (no loop process on either Mac), and it needs sudo too.
+- Section 3 of `03_INTERNET.md` did not start. No router was touched. Nothing was pushed.

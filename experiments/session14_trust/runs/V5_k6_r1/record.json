@@ -1,0 +1,86 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "V5_k6_r1",
+ "date": "2026-12-12T23:40:10+0200",
+ "placement": {
+  "file": "experiments/session14_trust/placements/V5_pp3_choice.yaml",
+  "sha256": "6b06d0c6e83ab570ae17cd91dc28e30b5bd5b18c5291b7dd937a2120f90fe7b6",
+  "yaml": "# Session 14 part 2, V5 and V4: the pipeline the planner chose from the registry on 2026-12-12 (v2/reg_3): m5 0-10, air 10-18, gtx 18-28\n# the smallest group that holds the model has 3 hosts with the requester m5; PP over m5, air, gtx has the highest predicted workload rate at K = 3.\nmodel: qwen2.5-7b-bf16\ncoordinator: {host: m5}\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nhost_budget_gb: {air: 6.0, gtx: 6.5, m5: 7.0}\nstages:\n- name: s0\n  layers: [0, 10]\n  ranks:\n  - {host: m5, device: mps, port: 50070}\n  embed: true\n- name: s1\n  layers: [10, 18]\n  ranks:\n  - {host: air, device: mps, port: 50070}\n- name: s2\n  layers: [18, 28]\n  ranks:\n  - {host: gtx, device: cuda, port: 50070}\n  lm_head: true\n"
+ },
+ "git": {
+  "sha": "c034a1505a00787f30e114216ae67a3e9708ae9c",
+  "dirty": false
+ },
+ "args": {
+  "placement": "experiments/session14_trust/placements/V5_pp3_choice.yaml",
+  "session_dir": "experiments/session14_trust",
+  "run_id": "V5_k6_r1",
+  "peers": "~/.nocturne/peers.yaml",
+  "subset": 8,
+  "tokens": 32,
+  "long": 1,
+  "fixed": 256,
+  "reduce_dtype": null,
+  "reference": [
+   "experiments/session11_measure/runs/S1_off_r1"
+  ],
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": true,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 300.0,
+  "slots": 6,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": "experiments/session11_measure/workload_w1.json",
+  "warmup": 1,
+  "link_probe": true,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": "wifi",
+  "dtype": null
+ },
+ "outcome": "plan_rejected",
+ "workload": {
+  "file": "experiments/session11_measure/workload_w1.json",
+  "sha256": "4c2ae640f7cd918e93d10c621a64b0d17d6c0f05fcf4745217c8b8f0722ef5e6",
+  "name": "w1",
+  "prompts": 11,
+  "replaces": "--subset --tokens --long --fixed",
+  "id": "dd028760ce08489ffab8ee445807b8a9ebcaec9cee5ccc0b426623047e568b51",
+  "tokens_asked": 544
+ },
+ "model": {
+  "key": "qwen2.5-7b-bf16",
+  "dir": "~/models/hf/Qwen2.5-7B-Instruct"
+ },
+ "coordinator": {
+  "host": "m5",
+  "hostname": "MMF4FWRG4R",
+  "operator_hostname": "MMF4FWRG4R",
+  "remote": false,
+  "run_dir": "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/V5_k6_r1"
+ },
+ "error": "over budget: host gtx: its 1 rank processes (s2/0) plan 6.528 GB together (6.370 GB of ranks plus 0.157 GB for the processes) > host budget 6.500 GB",
+ "commands": [
+  {
+   "host": "m5",
+   "cmd": "hostname"
+  },
+  {
+   "host": "m5",
+   "cmd": "mkdir -p '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/V5_k6_r1' && cat > '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/V5_k6_r1'/job.json"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/V5_k6_r1/job.json' --tag V5_k6_r1 --plan-only"
+  }
+ ]
+}

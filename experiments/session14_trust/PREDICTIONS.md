@@ -122,7 +122,7 @@ Known when writing: two runs of rung 3 of the ladder are done (0.57 tokens per s
 | 3 | 13 to 19 | session 12: 15.2 to 18.8 |
 | 4, 5, 6 | each within 10 percent of K 3, no gain | three stages hold three requests; the planner's R(K) is flat from K 3, limited by the compute per token of the slowest stage |
 
-### V5, K 6: a note written 2026-12-12 23:53, before any K 6 token
+### V5, K 6: a note written 2026-12-12 23:51 (commit `187c811` at 23:51:26, the same second the series script started, so before any token; I first wrote 23:53 by guess), before any K 6 token
 
 Both K 6 runs of the series were refused at the start: on the chosen layout K 6 plans 6.528 GB on gtx against its budget of 6.5 GB (the KV cache of six slots). The planner itself, asked for K 6, moves to another layout (`m5 0-10, gtx 10-22, air 22-28`), whose slice is not in the Air's cache; the Air has 5 GB of free disk. So K 6 runs on the same layout with the budget of gtx raised to 6.6 GB for these runs only (`placements/V5_pp3_choice_gtx66.yaml`, runs `V5_k6_b66_r1`, `_r2`). This is outside the budget the planner was given, and is said so wherever the K 6 point appears. The prediction for K 6 stays: within 10 percent of K 3.
 

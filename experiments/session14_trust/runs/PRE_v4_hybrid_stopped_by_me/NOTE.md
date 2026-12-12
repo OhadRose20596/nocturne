@@ -1,0 +1,1 @@
+This cache check was running normally (three ranks ready at 23:00:52, 3.5 minutes after the start). I read the slow start as a hang and ended it at 23:02. Nothing is wrong with the placement. The check ran again as PRE_v4_hybrid.

@@ -1070,3 +1070,77 @@ No row above is edited. These notes correct how two numbers of the block of 2026
 1. The cost of the recorder (review finding M12). The 10.91 and 9.93 ms per decode token of a TP group of two are aggregate differences between runs with `--timeline` and runs without. Spread over the 57 all-reduces of a token they are about 0.19 and 0.17 ms per all-reduce for the whole change. The recorder changes the wait for the device, the clock readings and the span records together, and both ranks share one GPU. The runs give no cost of the device sync alone and do not show that the cost per all-reduce is a constant. No new run was made for this note.
 2. The floor (review finding M10). A recorded decode step of qwen2.5-7b-bf16 in a group of two has 57 all-reduces (`B4_7b_tp2_tl_r1`), not the 56 the tool was run with. The number to carry is per exchange: 52 µs over our transport, so 2.96 ms for the 57 of a token. The recorded file `arfloor_m5_loopback.json` keeps its 56. The gloo row (27.93 ms for 56) is an all-reduce with its own add and algorithm, so it is not the same work. It shows only that a library collective is not faster than our exchange on this link. No new run was made for this note.
 3. The old gate after the review fixes (a function check). Run `G2_gate_rvwcode_r1`: qwen2.5-1.5b-bf16, PP 2, both ranks on mps, `--subset 4 --tokens 16 --long 1 --fixed 64`, none of the new options. Against `G1_gate_endcode_r1`: tokens equal (79), 0 of 30 frame values differ, 74 decode steps, 2.0 frames and 3112 bytes per decode step, 0 of 60 link counters differ.
+
+## Session 14 part 2 (2026-12-12, evening): profiles, the TP ladder, the planner from the registry, the hybrid, requests in flight
+
+Protocol `experiments/session14_trust/02_VALIDATE.md`, steps V1 to V5. Predictions were committed before each step (`experiments/session14_trust/PREDICTIONS.md`). The full record, with every miss, is `experiments/session14_trust/VERIFY.md` sections 23 to 28.
+
+Hosts: the M5 (MMF4FWRG4R, Apple M5, mps, 24 GB, torch 2.14.1), the Air (Apple M3, mps, 16 GB, torch 2.15.0), gtx (GTX 1070 8 GB, cuda, WSL2, torch 2.14.1+cu126), the Surface (i5-8250U, cpu, WSL2, torch 2.15.0+cpu, V1 only). One home LAN over Wi-Fi. Our torch engine, commit `07dcb00`, engine hash `1ef69edc03ea`, compute hash `dad1580611c2`, the same on the four hosts. Model qwen2.5-7b-bf16 (28 layers, 15.58 GB planned). Workload W1 (`experiments/session11_measure/workload_w1.json`: 11 requests, 636 prompt tokens, 320 generated tokens). Flags of every run: `--timeline --link-probe --warmup 1 --network wifi`, reference `experiments/session11_measure/runs/S1_off_r1`. Runs: `experiments/session14_trust/runs/`. Clocks against `time.apple.com` at the start: M5 +102 ms, Air +8 ms, gtx +124 ms, Surface +304 ms, none stepped. AWDL was up on both Macs the whole evening. Tokens per second are for the whole workload, prefill included.
+
+### V1: profiles and floors
+
+| host | 7B bf16 decode, ms per layer, tonight | session 12 | a slice of a layer at share 1, 0.5, 0.33, ms per layer (B6) |
+|---|---|---|---|
+| M5 | 4.243 | 4.173 | not measured tonight |
+| Air | 5.298 | 5.325 | 6.68, 4.72, 3.30 (two repeats: 6.73, 4.13, 3.16 and 6.60, 4.26, 3.46) |
+| gtx | 2.925 (median of four: 2.813 to 2.998) | 2.917 | 7.26, 2.73, 1.70 (three repeats at share 1: 3.83 to 4.24; noisy) |
+| Surface | not in the series | | 28.70, 15.45, 12.99 |
+
+A slice of half a layer costs 1.2 to 1.4 times half the layer on the Air and 1.1 times on the Surface. On gtx bf16 is not emulated slowly: decode per layer is 2.81 to 3.00 ms in bf16, 3.89 in float16, 4.75 in float32.
+
+The floor of one all-reduce exchange of 7B with no model (`arfloor`, hidden 3584, 57 exchanges per token, our transport), ms per exchange: M5 to Air 7.5 to 18.6 (twelve measurements; two were 7.5 and 7.6, ten were 16.1 to 18.6), M5 to gtx 4.4 to 4.8 (7.6 once), Air to gtx 4.6 to 4.7 (7.9 once). Loopback on the M5: 0.052. The same exchange over `torch.distributed` with gloo was not obtained between hosts (it hangs between the two Macs; the tool takes one interface name for both sides, so a Mac to WSL pair cannot be tried).
+
+### V3: the TP ladder
+
+Three runs with the recorder per rung, in run order, and one without. All 20 runs completed and pass the token check (8 of 8 short prompts identical to the one rank reference).
+
+| rung | config | tokens per second | without the recorder | decode step, ms | all-reduces per decode token | bytes per decode step | compute, sum over devices, s | compute on the critical path, s | one all-reduce, mean ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | one rank on the M5 | 7.85, 7.90, 7.89 | 7.87 | 125, 124, 124 | 0 | 0 | 40.8, 40.5, 40.6 | 40.8, 40.5, 40.6 | |
+| 1 | TP2 on the M5, loopback (two ranks share one GPU) | 6.03, 6.04, 6.02 | 6.44 | 162, 162, 162 | 57 | 819,932 | 83.7, 83.8, 84.0 | 42.7, 42.8, 42.9 | 2.7 |
+| 3 | TP2 M5 and Air, shares 21 and 7 | 0.571, 0.673, 0.672 | 0.666 | 1676, 1426, 1436 | 57 | 819,932 | 201.3, 178.6, 180.2 | 148.5, 127.0, 128.2 | 24.4 to 28.7 |
+| 5 | TP2 M5 and gtx, shares 17 and 11 | 1.773, 1.832, 1.071 | 1.137 | 505, 497, 847 | 57 | 819,932 | 113.4, 110.0, 159.9 | 76.4, 75.2, 99.7 | 8.5, 8.6, 14.4 |
+| 6 | TP3 M5, gtx, Air, shares 10, 11, 7 | 0.533, 0.644, 0.586 | 0.628 | 1628, 1308, 1441 | 57 | 2,459,752 | 265.3, 218.4, 238.5 | 152.7, 116.9, 131.2 | 22.3 to 27.9 |
+
+Not run: rung 2 (no cable), rung 4 (the pc was not there), one rank on gtx (7B bf16 does not fit in 8 GB), rung 3 with equal shares (the Air refused the slice: 5.6 GB of free disk, 7.6 GB needed; it ran with the shares of its cached slice). In rung 5 gtx slowed for about 12 minutes from 21:21 (the third run and the run without the recorder); the cause is not established.
+
+Q1, is our TP right: the token check passes and the counts are the Megatron counts (57 all-reduces per token, two per layer and one for the output). Rung 1 over rung 0 is 0.77 with the recorder and 0.82 without. The comparison with gloo on a real link was not obtained. Q2, does mixing CUDA and MPS cost: no cost is seen; rung 5 has 8.5 ms per all-reduce against 24 to 29 in rung 3, and the link separates them (4.7 against 16 to 18 ms per exchange). Rung 4 is missing, so the comparison is with rung 3 only. Q3, why TP shows more compute than the pipeline: in rung 6 the sum over devices is 101.5 to 112.6 s above the critical path; a slice against its share is about 12.4 s, the recorder at most 3.2 s, bf16 on gtx 0, and what is left, 73.9 to 110.5 s, is compute that runs slower per layer on a device that waits between all-reduces. Q4, is TP network bound here: the floor of the link is 52 to 79 percent of the decode step in the undisturbed Wi-Fi runs. The simple model (compute on the path per step plus 57 times the floor of one exchange) is within 5 percent of the measured step in six of nine Wi-Fi runs and within 11 percent in eight.
+
+### V2: the planner from the registry
+
+Command of session 12: hosts `m5,air,gtx`, K 3, budgets m5 7.0, gtx 6.5, air 6.0 GB. Every plan that planned chose the same placement: PP `m5 0-10, air 10-18, gtx 18-28`, predicted 19.15 to 19.31 tokens per second.
+
+| | result |
+|---|---|
+| plan from the registry, wall time | 6 to 13 s; 30 s once, when it measured gtx (which had only joined) |
+| `--fresh` | failed twice (after 70 and 178 s): the link probe uses port 50068 and gtx opens 50070 to 50079 only. With the links from a file it takes 5 to 9 s and measures nothing; with `--reprofile` too, 66 s |
+| registry requests refused | 5 of 11 ended with "no group holds the model": the light probe of a host at request time has a limit of 4.0 s; on gtx it takes 3.5 to 4.2 s (WSL), on the Air it failed twice |
+| `hybrid_run --auto`, five runs of the choice | 15.51, 13.91, 13.97, 18.60, 17.94 tokens per second against 19.31 (19.02 after `--reprofile`); error +24.5, +38.8, +38.2, +3.8, +6.0 percent |
+| request to "ranks ready" | 25 to 28 s, or 101 to 110 s when the Air's first preflight answer came 55 s late (cause not established); 83 s with `--reprofile` |
+| the estimate path (the Air's profile removed from a copy of the registry) | the Air's decode is estimated 39.4 percent low (3.19 against 5.27 ms per layer), marked low confidence; the cuts move to `m5 0-7, air 7-18, gtx 18-28` |
+
+### V4: the hybrid with the TP group on the best link
+
+`m5 0-11, TP(air 10 heads + gtx 18 heads) 11-28`, the planner's best hybrid. 34 all-reduces and 503,472 bytes per decode step. All six runs pass the token check.
+
+| K | tokens per second | planner `R(K)` for this row | the pipeline of three at the same K (V5) |
+|---|---|---|---|
+| 1 | 2.30, 1.94, 2.05 | 2.36 to 2.38 | 5.85, 5.90 |
+| 2 | 2.61, 2.74, 2.74 | 2.74 to 2.75 | 8.99, 7.03 |
+
+The floor of 34 exchanges between the Air and gtx is 157 to 161 ms, 34 to 42 percent of the step at K 1. The planner lists the hybrid third and does not choose it ("a pipeline fits on these hosts, so no TP group is needed"). No fast domain exists in this setting: the best link costs about 90 times loopback per exchange.
+
+### V5: requests in flight on the chosen pipeline
+
+PP `m5 0-10, air 10-18, gtx 18-28`, the same layout at every K. All 13 completed runs pass the token check. Chart: `experiments/session14_trust/v5/k_curve.png`.
+
+| K | tokens per second | planner `R(K)` | planner, simulated workload rate |
+|---|---|---|---|
+| 1 | 5.85, 5.90 | 7.18 | 6.83 |
+| 2 | 8.99, 7.03 | 14.36 | 10.52 |
+| 3 | 14.63, 15.19, 14.59 (and the five V2 runs above) | 21.54 | 19.02 |
+| 4 | 19.65, 17.28 | 22.95 | 19.97 |
+| 5 | 18.97, 15.99 | 22.95 | 20.12 |
+| 6 | 16.69, 15.25, with the budget of gtx at 6.6 GB; at 6.5 GB the run is refused (6.528 GB planned) | 22.95 | 20.41 |
+
+The rate rises to K 3 or 4 and not after. The model says the same: from K 4 the compute of the M5 (44 ms per token) is the limit. The step from K 3 to K 4 is inside the spread between runs at K 3 (13.9 to 18.6 over eight runs). The planner is 8 to 31 percent above the median of the runs at every K.
