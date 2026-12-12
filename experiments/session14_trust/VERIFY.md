@@ -1289,3 +1289,11 @@ Section 23.4 lists one run. Two more (`v1/b6_air_7b_bf16_r2.json`, `_r3.json`), 
 - The estimated layout of section 25.3 and the planner's own layouts at K 1, 2 and 6 were not run: each needs a slice that is not in the Air's cache, and the Air has 5 GB free.
 - No clock was stepped (it needs sudo). AWDL stayed up on both Macs: the line Ohad ran did not take effect (no loop process on either Mac), and it needs sudo too.
 - Section 3 of `03_INTERNET.md` did not start. No router was touched. Nothing was pushed.
+
+### 28.7 The hosts at the end (2026-12-13, 00:27 to 00:32)
+
+On Ohad's word the four hosts were sent to sleep after the last commit.
+
+- The Surface and gtx: from inside WSL, PowerShell `[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`, started detached with a delay of 4 s. Both stopped answering on their ssh port within 40 s.
+- The Air: the `caffeinate` I had started was ended by its process id, then `pmset sleepnow`. Its power log shows "Entering Sleep state due to 'Software Sleep'" at 00:27:06. On AC a sleeping Mac still answers ping and ssh for a moment (it wakes in the dark and sleeps again), so the log is the check, not ssh.
+- The M5: the `caffeinate` of the runs was ended by its process id, then `pmset sleepnow` with a delay, as the last action of the session.
