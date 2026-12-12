@@ -731,7 +731,7 @@ What follows for the hosts:
 - Every host needs `git pull`. A rank of the old code is refused.
 - Every agent and every guest joins again.
 - Every LAN host enrolls again: `python -m nocturne.registry enroll HOST`. The compute code hash changed, so the profiles of 2026-12-09 are stale by rule 1. A plan still reads a stale record and says so; it never reads a record of another device, shape, machine or thread count.
-- The M5 was not enrolled again in this step. Its records of section 2 are in the registry and are stale by rule 1.
+- The M5 was enrolled again later the same day, on Ohad's word (section 21.5).
 
 ### 21.4 Not done, and limits
 
@@ -742,3 +742,20 @@ What follows for the hosts:
 - The identity rule compares what a record holds. A record from before the fix lacks some fields; it is read and marked "not verified".
 - A host that is not behind an agent counts as on the LAN of the tracker (ADR-010 as it stands). A LAN host in another home would be read with its LAN link.
 - Everything here ran on one machine. Section 3 of `03_INTERNET.md` is on hold. Part 2 was not started.
+
+### 21.5 The M5 enrolled again (2026-12-12, on Ohad's word)
+
+`~/dev/nocturne-torch/bin/python -m nocturne.registry enroll m5 --links none --budget-s 0`, on the M5, in a local shell, on commit `a0ed2c3`. `--links none`: no other host was reached. The command needs the engine Python; with `.venv` it stops at the torch import and writes nothing.
+
+| part | time |
+|---|---|
+| inventory | 1.0 s |
+| device summary | 69.8 s |
+| 12 profiles | 1090.2 s |
+| total | 1161.0 s |
+
+Per benchmark, in the order they ran: 0.5B bf16 8.2 s, 1.5B bf16 8.2 s, 32B Q6_K 92.4 s, 0.5B Q4_K_M 13.1 s, 1.5B Q4_K_M 20.6 s, 32B Q8_0 38.7 s, 7B bf16 10.0 s, Qwen3 8B Q4_K_M 60.1 s, 7B Q4_K_M 124.5 s, 14B Q4_K_M 144.7 s, 32B Q4_K_M 247.7 s, 32B Q5_K_M 322.0 s. Each is within 6 percent of its time in section 2 (the largest gaps: 32B Q8_0 36.8 to 38.7 s, 7B bf16 9.5 to 10.0 s).
+
+State after it: `python -m nocturne.registry state` says `m5: fresh`, 12 profiles, the device summary, 0 owed. Every new record holds the compute code hash `dad1580611c2`, the device `mps` and the thread count 4 (the count torch reports on this machine).
+
+Found while it ran, not fixed: the order of the benchmarks is still the order by bytes, with the 92 s benchmark third. Section 2 says the order was changed to the rates of the device summary. The code does that only when the summary holds every stored type of every shape. The 0.5B Q4_K_M shape holds a Q5_0 tensor, the summary has no Q5_0 rate, and `enroll.cheapest_first` then orders the whole catalog by bytes. With the whole catalog (`--budget-s 0`) the order changes nothing. With the default budget of 300 s it decides which benchmarks stay owed.

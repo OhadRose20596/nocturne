@@ -25,7 +25,8 @@ Updated: 2026-12-12. This is a handoff note. It is not an ADR and not an experim
 6. **Before part 2:**
    - Every host needs `git pull`. All three hashes changed: engine `1ef69edc03ea...`, compute code `dad1580611c2...`, networking code `d0e1b5bc6724...`.
    - Every agent and every guest joins again.
-   - Every LAN host enrolls again (`python -m nocturne.registry enroll HOST`), the M5 too: the compute code hash changed because a profile now records its thread count.
+   - Every LAN host enrolls again (`~/dev/nocturne-torch/bin/python -m nocturne.registry enroll HOST`; it needs the engine Python): the compute code hash changed because a profile now records its thread count. **The M5 is done** (2026-12-12, the whole catalog, 1161 s, `m5: fresh`, `VERIFY.md` section 21.5). The Air, gtx and the Surface are not.
+   - Known and not fixed: the fixed test still runs its benchmarks in the order of bytes, because the device summary has no rate for the Q5_0 tensor of 0.5B Q4_K_M. It matters only with the default budget of 300 s (`VERIFY.md` section 21.5).
 7. Deferred, with the reason: a frame number from the sender (M7). It changes the bytes of every frame, so it cannot go into a step that must keep the old gate.
 8. Still open from part 0: may the link probe map ports 50077 and 50078 on the two home routers. Until the answer, probe with `--paths lan,relay`.
 

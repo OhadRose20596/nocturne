@@ -218,7 +218,7 @@ The reviewer's text above is unchanged. Every finding has an answer here, by its
 | compute code | `6e604b4b28c4` | `dad1580611c2` | `profile.py` records the thread count (M4) |
 | networking code | `7486e4aed9ed` | `d0e1b5bc6724` | the inventory (H1), the failed probe row (H4) |
 
-Every host needs `git pull`. Every agent joins again. Every LAN host enrolls again, because the compute code hash changed: the records of 2026-12-09 are now stale by rule 1 and are used with that said. The M5 was not enrolled again in this step.
+Every host needs `git pull`. Every agent joins again. Every LAN host enrolls again, because the compute code hash changed: the records of 2026-12-09 are now stale by rule 1 and are used with that said. The M5 was not enrolled again in this step. (Added later on 2026-12-12: Ohad asked for it and it is done, `VERIFY.md` section 21.5.)
 
 ### Decisions I took, for Ohad to read
 
