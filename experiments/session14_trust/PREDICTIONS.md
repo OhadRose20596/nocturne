@@ -3,7 +3,9 @@
 Written before the first run of each step and committed then (`02_VALIDATE.md` section 0, item 4). A prediction written after a run is marked and does not count.
 Hosts on 2026-12-12: the M5 (coordinator), the Air, the Surface. gtx does not answer. Ohad's word of that evening: start without gtx, with the Air and the Surface. Every row that needs gtx or the pc waits.
 
-## V1, written 2026-12-12 19:45, before B6 and B7 on these hosts
+## V1, written 2026-12-12 19:33, before B6 and B7 on these hosts
+
+The heading first said 19:45, which was my guess of the time. The commit `60b8390` is from 19:33:47, and the first B6 run (the Air) ended at 19:35:42. Corrected after the run; nothing else in this section was changed.
 
 ### Step 2: the 7B bf16 profiles against session 12 phase A
 
@@ -35,3 +37,21 @@ The Air's device summary of today already holds a share factor. I did not read i
 | pairs with the Air | AWDL on the Air down against up | the median moves by less than 20 percent, the 90th percentile drops by 20 percent or more with AWDL down | AWDL makes the radio leave the channel for short times, which hits the tail |
 
 AWDL on the Air is up tonight and was down in sessions 11 and 12. It takes sudo on the Air to hold it down. Rows measured with AWDL up say so.
+
+## V1, the gtx rows, written 2026-12-12 19:49, before any run on gtx
+
+gtx came on at about 19:47 (Ohad). Its hashes agree with the other hosts and it is on `07dcb00`. Nothing was run on it before this section.
+Known when writing: B6 on the Air and on the Surface is done (the Air inside every range; the Surface missed at share 0.33 with 1.36). No B7 number exists yet (the first try on the M5 and the Air broke when the Air fell asleep).
+
+| host or pair | number | prediction | why |
+|---|---|---|---|
+| gtx, cuda | B6, matrix products only, share 1 | 4.0 to 4.9 ms per layer | 4.45 ms alone in session 12 |
+| gtx, cuda | B6, factor, matrix products only | 1.00 to 1.15 at share 0.5, 1.05 to 1.35 at 0.33 | as the Macs |
+| gtx, cuda | B6, with the all-reduce work, share 1 | 4.8 to 6.0 ms per layer | the copies around an all-reduce cost less on CUDA than on MPS in session 11 (0.2 against 0.7 ms to the host) |
+| gtx, cuda | B6, factor with the all-reduce work | 1.08 to 1.30 at share 0.5, 1.15 to 1.60 at 0.33 | a smaller fixed part than on the Macs |
+| gtx, cuda | the dtype of the layer | the tensors are bfloat16 on the device, nothing is converted | the engine sets no other compute dtype for cuda |
+| gtx, cuda | one decode step of a 7B layer in float32 against bfloat16 | float32 takes 0.8 to 1.6 times the bfloat16 time | one token is bound by reading the weights; float32 reads twice the bytes, bf16 pays for arithmetic the card has no fast path for |
+| gtx, cuda | prefill of 64 tokens of a 7B layer in float32 against bfloat16 | bfloat16 is 2 to 20 times slower | prefill is bound by arithmetic, and a Pascal card has no fast half precision |
+| M5 and gtx | B7, our transport, per exchange, median | 2.5 to 7 ms | idle round trip 6.0 ms in session 12 |
+| Air and gtx | B7, our transport, per exchange, median | 3 to 8 ms | idle round trip 6.2 ms in session 12 |
+| pairs with gtx | gloo against ours | 0.8 to 2.5 times ours | as the other pairs |
