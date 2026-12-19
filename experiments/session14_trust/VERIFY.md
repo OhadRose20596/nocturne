@@ -1423,3 +1423,86 @@ One rank of 7B on the M5 today: 7.95 to 8.08 tok/s, 121.3 to 123.5 ms a step.
 - `lior2`: `~/tp_close` from the pasted line of S1.
 - The M5: no engine process, warmer or listener of mine is left. The registry got the run observations of the runs, as every run writes them.
 - The Air: untouched by this part.
+
+## 30. Part 6, added in the afternoon: TP2 kept awake between the homes, and the CUDA pair try (2026-12-19, 13:45 to 15:45)
+
+Section 29 closed with the kept awake runs not done. Ohad then had Lior join `lior` and `lior2` again, with the M5 back at Ohad's home. The tables are in `experiments/RESULTS.md`, block "added in the afternoon". Predictions: `PREDICTIONS.md` block T, "S3 between the homes", commit `b7bbf53` at 13:49:37, before the first run.
+
+### 30.1 What differs from the prompt, said before the runs
+
+- The link is not the shortest link at Lior's home. It is M5 to the Air on Ohad's Wi-Fi, the relay on the Air, the internet, Lior's Wi-Fi. So these rows do not fill the missing rows of section 29.5; they are rows of their own.
+- The Air is used, as the tracker and the relay. It is not a rank. The prompt said the Air is not used in these runs.
+- Two runs per state, not three, and one for the warmer alone: a run takes 10 minutes on this link.
+- No router was asked: `--paths lan,relay`. The relay is the tracker's port 50080, open since the morning. Security is deferred by ADR-009.
+- No hashed file changed. The three hashes are equal on the M5, `lior` and `lior2` (preflight of 13:46).
+- Power. At 13:47 both laptops said "battery", and Ohad said to go on. The host probe at the start and the end of every run says AC for `lior` and for the M5, so the counted runs are on power after all. `lior2` was on AC in its tries.
+
+### 30.2 The link
+
+Both links of the pair (control and data) took the relay in every run. The link probe: round trip 20 to 22 ms on the control link and 39 to 46 ms on the data link (24 ms once), 10 to 21 MB/s. One all-reduce waits 24 to 29 ms, against 3.6 to 4.8 ms on Lior's Wi-Fi in the morning. A relayed link with neither end on the tracker's machine had never run before today; it held for 9 runs of 10 minutes.
+
+### 30.3 The four states
+
+1.5B bf16, TP2 of the M5 and `lior`, equal shares, W1, identical tokens 8 of 8 in all eight runs. Per step, ms:
+
+| state | runs | decode step | m5 compute | lior compute | compute summed | m5 piece against back to back | lior piece against back to back |
+|---|---|---|---|---|---|---|---|
+| plain | 2 | 1791 to 1805 | 75.4, 127.1 | 213.7, 217.4 | 289 to 345 | 2.8 to 4.8 times | about 5 times |
+| the warmer on the M5 only | 1 | 1782 | 37.6 | 214.1 | 252 | 1.4 times | about 5 times |
+| `lior`'s clock locked | 2 (and the trial) | 1712 to 1730 | 95.4 to 128.9 | 112.7 to 121.8 | 217 to 242 | 3.6 to 4.8 times | 3.7 to 4.0 times |
+| both kept awake | 2 | 1560 to 1580 | 34.0, 37.1 | 108.9, 117.0 | 143 to 154 | 1.3 to 1.4 times | 3.6 to 3.9 times |
+
+Back to back: 0.47 ms a piece on the M5, 0.6 to 0.8 ms on `lior` and 0.53 ms with its clock locked (section 29.3). One rank of 1.5B on the M5 is 36.5 ms a step.
+
+- The warmer works inside a real run. The M5's compute falls to 34 to 38 ms a step, against 27 ms for the same 57 pieces back to back. The warmer ran 4,674 kernels a second and used 0.24 of one core (`tp_close/s3/warmer/run_net_awake/warmer.json`).
+- The lock halves `lior`'s compute, and no more. At a wait of 24 to 29 ms a locked piece still costs 3.6 to 4.0 times its back to back time. This fits the locked series of section 29.3, where the device part stayed flat and the host's issue time rose with the wait (2.67 times at 20 ms). So on `lior` the GPU clock is about half of the slowdown at this wait, and the host side is the other half. A warmer for the host side was not built.
+- Both together bring the compute summed over the devices from 289 to 345 ms to 143 to 154 ms, about 4 times one machine in place of 8 to 9.5 times.
+- The decode step is 13 percent shorter (1570 against 1798 ms, medians). The wait for the other side is 1.35 to 1.67 s of every step.
+- The chart's model at 26 ms per exchange says 1522 ms for two devices kept awake and 1627 ms plain; measured 1570 and 1798. The kept awake line is 3 percent under its runs, the plain line 10 percent under.
+- The M5 without the warmer is not steady between runs: 75.4, 95.4, 125.7, 127.1, 128.9 ms. Not looked into.
+- The clock state of `lior` was never read during these runs (the tracker has no order for it). It rests on Ohad's word for the lock and the reset, and on the step in `lior`'s compute right after the reset (109 to 122 ms, then 214 to 217 ms).
+
+### 30.4 Predictions against results
+
+| prediction | result | |
+|---|---|---|
+| the pair's path: relay, data and control | relay, both | held |
+| all-reduce wait 10 to 25 ms; step 650 to 1500 ms; 0.65 to 1.5 tok/s | 24 to 29 ms; 1560 to 1805 ms; 0.54 to 0.62 | missed, the link is slower than I assumed |
+| identical tokens | 8 of 8, eight runs | held |
+| locked: m5 110 to 150 ms, lior 60 to 95 ms | 95 to 129; 113 to 122 | lior above |
+| both kept awake: m5 28 to 50 ms, lior 60 to 95 ms | 34 to 37; 109 to 117 | m5 held, lior above |
+| both kept awake: compute summed 90 to 145 ms, 2.5 to 4 times one machine | 143 to 154 ms, 3.9 to 4.2 times | at the edge |
+| plain: m5 110 to 150 ms, lior 150 to 240 ms, summed 260 to 390 ms | 75 and 127; 214 to 217; 289 to 345 | held but for one M5 run |
+| the warmer alone: m5 28 to 50 ms, lior 150 to 240 ms | 37.6; 214.1 | held |
+| kept awake against plain: step shorter by 5 to 20 percent | 13 percent | held |
+| kept awake against plain: compute summed lower by 55 to 75 percent | 53 percent | just under |
+| the warmer lowers the M5's compute in a real run, 7 in 10 | it does | |
+| the CUDA pair connects and runs, 5 in 10 | it connects, it does not run | |
+| the path of `lior` with `lior2`: lan | lan, 0.85 s | held |
+
+The miss on `lior` under the lock has one cause: I took the S1 factor of the locked series at 20 ms (2.4 to 2.7 times) and the wait here is longer and the piece in a run costs more than in the series, as in section 29.5.
+
+### 30.5 The CUDA pair behind one stage on the M5
+
+Placement `T6N_15b_hyb_m5_tp_lior_lior2.yaml`: the M5 holds layer 0, then TP2 of `lior` and `lior2` on layers 1 to 28. Five folders, no tokens:
+
+- Three refusals at setup (15:15 to 15:18): `lior2` had no agent online. The tracker saw it last at 14:44; the laptop slept. One of the three is my mistake: I started the script without waiting for the agent after Ohad wrote that it joined.
+- 15:19: every link came up. The M5 to each laptop on the relay, and `lior2` to `lior` on the `lan` path in 0.85 s, so the laptop in NAT mode dials the other one on the LAN as hoped. 1.497 GB went to each laptop (189 s on `lior2`). Then the rank on `lior2` failed at load with "CUDA error: unknown error" and "Sticky error detected".
+- 15:31, after `wsl --shutdown` and a new join on `lior2`: its rank died at start with "Found no NVIDIA driver on your system". The coordinator was not told and waited 600 s for the link that rank never dialed.
+- A restart of Windows on `lior2` was not tried. Ohad stopped the try here.
+
+To fix, found here: a rank that dies before it dials leaves the coordinator waiting for the full link timeout. The agent knows the rank process ended and could say so.
+
+### 30.6 Misses and traps of mine
+
+- I told Ohad the series would take about 40 minutes before I had a run on this link. A run takes 10 minutes, not 3. The plan was cut to two runs per state and took 85 minutes.
+- My check "the trial exists" for the counted pair run looked for the record file, which a refused run also writes. So one more refused folder exists (`T6N_15b_hyb_m5_tp_lior_lior2_r1`).
+- `s3_table.py` run while a run was in flight wrote a row of that run with no numbers into `s3/table.json`. The table was rebuilt after the runs.
+- The raw `record.json`, `job.json` and the rank logs of the agent hosts hold the public addresses of both homes. They are not committed. Masked copies of the records and the sha256 of the raw files are in `tp_close/s3/net_records/`.
+
+### 30.7 The hosts at the end
+
+- `lior`: the clock was reset by Lior at 14:42 (Ohad's word). Left there: `~/tp_close` with the locked series of the morning (`out_lgc`, still not fetched), the slices in its cache, the agent joined.
+- `lior2`: joined, its GPU not visible inside WSL. Left there: `~/tp_close`, 1.5 GB of slices in its cache.
+- The M5: no engine process or warmer of mine is left; the `caffeinate` of the runs was ended by its process id.
+- The Air: the tracker and the agent run as before. The forward of port 50080, the operator key and the Air's automatic update are still as in the morning (Ohad's steps).

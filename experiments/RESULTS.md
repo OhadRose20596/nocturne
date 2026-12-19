@@ -1265,3 +1265,44 @@ Not result rows: `T6_15b_tp2_m5_lior_lgc_r2` (outcome error, LinkLost: the Wi-Fi
 The warmer (`tp_close/warmer.py`, a separate process, a 64 by 64 matmul and a sync in a loop) beside `t1_gap.py` in `block` on the M5, `tp_close/s3/warmer/`: without it a piece after a wait of 5 ms costs 4.3 times (1.5B slice) and 2.9 times (7B slice); with no pause between kernels 1.1 and 1.1 times (5000 kernels per second, 0.28 of one core); with a pause of 0.1 ms 1.2 and 1.3 times; with 0.3 ms 2.0 and 1.1 to 1.2 times; with 1 and 3 ms it does not hold. The first take of this check (`none`, `p0`, `p0.3`, `p1`, `p3`) had a disturbed run without a warmer and is kept as it is; the second take (`*_b`, `none_c`) is the one to read.
 
 What it shows. A wait between two pieces makes the next piece 3 to 5 times slower on every device, with no network, and the GPU clock is the first cause. TP2 on a link of 4.2 ms per exchange gives 2.2 tokens per second against 27 to 29 for one machine, with 6.5 times the device seconds. With the laptop's clock locked, one run: 3.07 tokens per second, its compute a third. The numbers per token and the model for other links are in `FOR_CHEN.md`, section "Work against latency", and `tp_close/s4/`.
+
+## 2026-12-19: session 14 part 6, added in the afternoon: TP2 kept awake, between the homes through the relay; the CUDA pair behind one stage on the M5
+
+Date 2026-12-19, 13:49 to 15:45. Our torch engine, no llama.cpp. Engine hash `1ef69edc03ea`, compute hash `dad1580611c2`, networking hash `80afab2f2052`; no hashed file changed. Commit `b7bbf53` (clean tree in every record). Predictions: `PREDICTIONS.md` block T, "S3 between the homes", committed at 13:49:37, before the first run. The record: `VERIFY.md` section 30.
+
+**Not the link of the prompt.** The M5 was back at Ohad's home. `lior` and `lior2` joined the tracker again at Lior's home. Every link of the M5 goes M5 to the Air on Ohad's Wi-Fi, the relay on the Air, the internet, Lior's Wi-Fi. The Air is the tracker and the relay, not a rank. `--paths lan,relay`: no router was asked. The relay is the tracker's port 50080, forwarded by hand since the morning; security is deferred by ADR-009.
+
+Hosts: the M5 (mps, torch 2.14.1), operator and coordinator, on power. `lior` (RTX 2000 Ada, cuda, WSL2), an agent host, on power in every run (host probe at the start and the end of each run). `lior2` (RTX 2050, cuda, WSL2 in NAT mode), an agent host, on power in its runs.
+
+### TP2 of 1.5B bf16, the M5 and `lior`, equal shares, four states
+
+Placement `T6_15b_tp2_m5_lior.yaml`, workload W1, `--warmup 1 --link-probe --network wifi --timeline --host-probe`, script `tp_close/s3_net_series.sh`. Both links of the pair (control and data) took the relay path in every run. 0 bytes shipped (the slices were in `lior`'s cache from the morning). The clock of `lior` was locked at 2100 MHz from the morning (`nvidia-smi -lgc 2100,2100`, given again by Lior before the runs) and reset by Lior (`nvidia-smi -rgc`) at 14:42; neither can be read through the tracker. The warmer is `tp_close/warmer.py --device mps --period-ms 0`, a separate process on the M5 (4,674 kernels per second, 0.24 of one core in the first pair of runs).
+
+| run | state | start | round trip m5 - lior, control and data link, ms | tokens | workload tok/s | decode step, ms | compute per step, ms | all-reduce wait per step, ms | compute summed over devices per step, ms | identity |
+|---|---|---|---|---|---|---|---|---|---|---|
+| PRE_T6N_15b_tp2_m5_lior_r1 | the trial run, lior's clock locked | 13:49 | 22.1, 39.9 | 320 | 0.57 | 1712.3 | m5 128.9, lior 112.7 | m5 1467.1, lior 1489.5 | 241.6 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_lgc_r1 | lior's GPU clock locked | 14:00 | 20.1, 42.0 | 320 | 0.56 | 1730.4 | m5 125.7, lior 113.9 | m5 1484.4, lior 1508.1 | 239.6 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_lgc_r2 | lior's GPU clock locked | 14:11 | 22.0, 45.9 | 320 | 0.56 | 1724.8 | m5 95.4, lior 121.8 | m5 1527.2, lior 1485.0 | 217.2 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_awake_r1 | clock locked and the warmer on the M5 | 14:21 | 21.9, 24.1 | 320 | 0.62 | 1580.1 | m5 37.1, lior 117.0 | m5 1488.3, lior 1352.6 | 154.1 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_awake_r2 | clock locked and the warmer on the M5 | 14:31 | 20.1, 42.3 | 320 | 0.62 | 1560.3 | m5 34.0, lior 108.9 | m5 1473.6, lior 1344.8 | 142.9 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_plain_r1 | plain, after the reset on lior | 14:43 | 22.0, 39.4 | 320 | 0.55 | 1791.4 | m5 75.4, lior 213.7 | m5 1617.2, lior 1452.9 | 289.1 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_plain_r2 | plain, after the reset on lior | 14:54 | 20.0, 40.0 | 320 | 0.54 | 1805.0 | m5 127.1, lior 217.4 | m5 1549.0, lior 1456.0 | 344.5 | 8 of 8 |
+| T6N_15b_tp2_m5_lior_warm_r1 | the warmer on the M5 only | 15:05 | 20.1, 42.0 | 320 | 0.55 | 1782.1 | m5 37.6, lior 214.1 | m5 1674.2, lior 1433.1 | 251.7 | 8 of 8 |
+
+Two runs per state and one for the warmer alone, not three: a run takes 10 minutes on this link. One all-reduce waits 24 to 29 ms here, against 3.6 to 4.8 ms on Lior's Wi-Fi in the morning. One rank of 1.5B on the M5 is 36.5 ms a step (the morning's rows).
+
+What it shows. Each fix works on its own device inside a real run. The lock takes `lior` from 214 to 217 ms of compute a step to 109 to 122. The warmer takes the M5 from 75 to 129 ms to 34 to 38, against 27 ms for the same work back to back. Both together: 143 to 154 ms summed against 289 to 345 plain, still about 4 times one machine. The step moves by 13 percent only (1560 to 1580 ms against 1791 to 1805), because the wait for the other side is 1.35 to 1.67 s of it. The M5 without the warmer is not steady between runs (75 to 129 ms); the cause was not looked into.
+
+The raw `record.json`, `job.json` and `rank_s0_1.log` of these runs hold the public addresses of both homes and are on the M5 only. Copies of the records with the addresses masked, and the sha256 of the raw files: `tp_close/s3/net_records/`.
+
+### The CUDA pair behind one stage on the M5: no tokens
+
+Placement `T6N_15b_hyb_m5_tp_lior_lior2.yaml`: 1.5B bf16, the M5 holds layer 0, then one TP group of `lior` and `lior2` on layers 1 to 28, equal shares. The nearest thing to rung 4 without a hashed change. Not result rows:
+
+| run folder | start | what happened |
+|---|---|---|
+| PRE_T6N_15b_hyb_m5_tp_lior_lior2_r1, T6N_15b_hyb_m5_tp_lior_lior2_r1, PRE_T6N_15b_hyb_m5_tp_lior_lior2_r2 | 15:15, 15:15, 15:18 | refused at setup: `lior2` had no agent online (the laptop slept from 14:44) |
+| PRE_T6N_15b_hyb_m5_tp_lior_lior2_r3 | 15:19 | every link came up: the M5 to each laptop on the relay, `lior2` to `lior` on the `lan` path in 0.85 s. 1.497 GB shipped to each laptop (189 s on `lior2`). Then rank s1/1 on `lior2` failed at load: "CUDA error: unknown error", "Sticky error detected" |
+| PRE_T6N_15b_hyb_m5_tp_lior_lior2_r4 | 15:31 | after `wsl --shutdown` and a new join on `lior2`: its rank died at start, "Found no NVIDIA driver on your system". The coordinator waited 600 s for the link that rank never dialed, then ended with rpc_disconnect |
+
+What it shows. The two laptops connect on Lior's LAN through the tracker with no router step, though `lior2` cannot be dialed. No TP2 number of the CUDA pair exists. The GPU of `lior2` inside WSL did not come back after that laptop slept; a restart of Windows was not tried.

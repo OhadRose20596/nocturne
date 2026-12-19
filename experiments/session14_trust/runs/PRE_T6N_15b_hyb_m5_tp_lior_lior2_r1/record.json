@@ -1,0 +1,60 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "PRE_T6N_15b_hyb_m5_tp_lior_lior2_r1",
+ "date": "2026-12-19T15:15:43+0200",
+ "placement": {
+  "file": "experiments/session14_trust/placements/T6N_15b_hyb_m5_tp_lior_lior2.yaml",
+  "sha256": "d5ef810e297a80226383702e4325b1efacc1d56241333c463a10bd45252f364d",
+  "yaml": "# Session 14 part 6, the CUDA pair behind one stage on the M5: 1.5B bf16, m5 0-1 | TP(lior + lior2) 1-28, equal shares. The M5 is at Ohad's home, the pair at Lior's home.\n# The nearest thing to rung 4 without a hashed change: the coordinator must be on a shell host, and both laptops are agent hosts.\nmodel: qwen2.5-1.5b-bf16\ncoordinator: {host: m5}\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nallow_mixed_devices: true\nstages:\n  - name: s0\n    layers: [0, 1]\n    embed: true\n    ranks:\n      - {host: m5, device: mps, port: 50070}\n  - name: s1\n    layers: [1, 28]\n    lm_head: true\n    ranks:\n      - {host: lior, device: cuda, port: 50070}\n      - {host: lior2, device: cuda, port: 50070}\n"
+ },
+ "git": {
+  "sha": "b7bbf531e1d57bfc621d3393d73f164e0494c189",
+  "dirty": false
+ },
+ "args": {
+  "placement": "experiments/session14_trust/placements/T6N_15b_hyb_m5_tp_lior_lior2.yaml",
+  "session_dir": "experiments/session14_trust",
+  "run_id": "PRE_T6N_15b_hyb_m5_tp_lior_lior2_r1",
+  "peers": "/Users/orosentswaig/.nocturne/peers_home_net.yaml",
+  "subset": 8,
+  "tokens": 32,
+  "long": 1,
+  "fixed": 256,
+  "reduce_dtype": null,
+  "reference": null,
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": true,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 300.0,
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": "experiments/session11_measure/workload_w1.json",
+  "warmup": 1,
+  "link_probe": true,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": "wifi",
+  "dtype": null,
+  "host_probe": true,
+  "tracker": "192.168.1.219:50080",
+  "paths": "lan,relay"
+ },
+ "outcome": "setup_failed",
+ "workload": {
+  "file": "experiments/session11_measure/workload_w1.json",
+  "sha256": "4c2ae640f7cd918e93d10c621a64b0d17d6c0f05fcf4745217c8b8f0722ef5e6",
+  "name": "w1",
+  "prompts": 11,
+  "replaces": "--subset --tokens --long --fixed"
+ },
+ "error": "ValueError: host lior2 is reached through its worker agent, and no agent of that name is online at the tracker"
+}

@@ -27,6 +27,10 @@ ROWS = [
     ("1.5B", "TP2, M5 and lior, Lior's Wi-Fi, today", "T6_15b_tp2_m5_lior_r*", 57, 4.2, "floor"),
     ("1.5B", "the same, lior's GPU clock locked", "T6_15b_tp2_m5_lior_lgc_r*", 57, 4.2, "floor"),
     ("1.5B", "the same, clock locked and the warmer on the M5", "T6_15b_tp2_m5_lior_awake_r*", 57, 4.2, "floor"),
+    ("1.5B", "TP2, M5 and lior, between homes (relay), plain", "T6N_15b_tp2_m5_lior_plain_r*", 57, 26.0, "the wait of one all-reduce in these runs, not a floor"),
+    ("1.5B", "TP2, M5 and lior, between homes (relay), warmer on the M5", "T6N_15b_tp2_m5_lior_warm_r*", 57, 26.0, "the same"),
+    ("1.5B", "TP2, M5 and lior, between homes (relay), lior's clock locked", "T6N_15b_tp2_m5_lior_lgc_r*", 57, 26.0, "the same"),
+    ("1.5B", "TP2, M5 and lior, between homes (relay), both kept awake", "T6N_15b_tp2_m5_lior_awake_r*", 57, 26.0, "the same"),
 ]
 ONE = {"7B": "one machine (M5), part 2", "1.5B": "one machine (M5), today"}
 
