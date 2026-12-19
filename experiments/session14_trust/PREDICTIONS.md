@@ -165,3 +165,7 @@ Known when writing: C1 gave 12.68, 11.97 and 13.03 tokens per second, above my r
 | 7B workload rate | 6.0 to 9.5 tokens per second | 20 layers on the M5 and 8 layers and the output layer on the Air, about 100 to 125 ms compute per step, plus 15 ms of round trip |
 | 7B output | the criterion against the bf16 reference is met | a path and a split change no value beyond the dtype's own noise |
 | what would surprise | a mapped path slower than the relay by over 10 percent; a mapping left in the router's table | |
+
+### C2, a note written 10:04, before any run with a mapping
+
+The three runs `AW_net_pp2_15b_ladder_r1` to `r3` (12.39, 12.26, 13.01 tokens per second) ran the ladder without UPnP on the M5's side: the engine Python of the M5 had no `miniupnpc` module, so Lior's router was asked by NAT-PMP only and did not answer. Both links stayed on the relay. I installed `miniupnpc` 2.3.5 (the version of the repo's `.venv`) into the engine Python at 10:03. Read by UPnP, Lior's router answers and its table is empty. The three runs are repeated as `AW_net_pp2_15b_ladder_upnp_r1` to `r3`. The predictions of the block above stand unchanged: mapped and dialed by the Air, 11.5 to 13.5 tokens per second, within 5 percent of C1, the cleanup verdict clean.
