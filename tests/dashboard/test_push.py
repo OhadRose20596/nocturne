@@ -56,6 +56,15 @@ def test_the_line_of_a_run_in_flight_holds_no_log_and_no_command():
         {"date": "d", "ts": 1.0, "outcome": "completed", "model": "m", "mode": "PP", "hosts": ["a"], "n_ranks": 1, "ms_per_step": 2.0, "tok_per_s": 3.0, "tokens_out": 4}
 
 
+def test_a_run_with_no_readable_record_is_a_run_whose_texts_are_not_known(tmp_path):
+    d = write_run(tmp_path, "A_r1")
+    assert push.texts_of(d)[1] == []
+    (d / "record.json").write_text("{ not json")
+    assert push.texts_of(d) == (set(), ["the record of the run"])
+    (d / "record.json").unlink()
+    assert push.texts_of(d) == (set(), ["the record of the run"])
+
+
 def test_a_page_leaves_this_machine_with_no_address_and_no_home_folder_name():
     text, n = push.public_page(CARD)
     assert n == 3 and "192.168" not in text and "84.1.2.3" not in text and "somebody" not in text

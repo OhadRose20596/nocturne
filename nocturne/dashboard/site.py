@@ -21,6 +21,7 @@ from ..engines.torch_tp import explorer, runconfig, timeline
 from . import runs as run_index
 
 HERE = Path(__file__).resolve().parent
+ROOT = run_index.ROOT               # a workload file a record names is read under it
 PAGE = HERE / "site_page.html"
 PRESETS = HERE / "site_presets.json"
 LANES_JS = Path(timeline.__file__).with_name("lanes.js")
@@ -97,23 +98,44 @@ def job_prompts(run_dir: Path) -> dict | None:
         return None
 
 
+def workload_prompts(rec: dict) -> dict:
+    """{request id: its prompt text} from the workload file the record names, the warm-up requests of the record too.
+    Only when this checkout holds that file with the sha256 the record wrote: then its texts are the texts of the run."""
+    w = rec.get("workload")
+    try:
+        f = (ROOT / str(w["file"])).resolve()
+        if not f.is_relative_to(ROOT.resolve()) or not f.is_file():
+            return {}
+        got = runconfig.load_workload(f)
+    except (KeyError, OSError, ValueError, TypeError):
+        return {}
+    if got["sha256"] != w.get("sha256"):
+        return {}
+    out = {str(q["id"]): q["prompt"] for q in got["prompts"]}
+    out.update({str(i): got["warmup"]["prompt"] for i in (rec.get("warmup") or {}).get("requests") or []})
+    return out
+
+
 def run_texts(run_dir: Path, rec: dict, sets: dict | None = None) -> set:
     """The prompt texts, the warm-up prompt texts and the output texts of a run: what must never be in a site."""
     out = {p["text"] for p in rec.get("prompts") or [] if isinstance(p.get("text"), str)}
     sets = run_index.load_prompt_sets() if sets is None else sets
     ids = [p.get("id") for p in rec.get("prompts") or []] + list((rec.get("warmup") or {}).get("requests") or [])
     out |= {sets[i] for i in ids if i in sets}
+    known = workload_prompts(rec)
+    out |= {known[str(i)] for i in ids if str(i) in known}
     out |= set((job_prompts(run_dir) or {}).values())
     return {t for t in out if t.strip()}
 
 
 def unknown_inputs(run_dir: Path, rec: dict, sets: dict | None = None) -> list:
     """The request ids of a run, warm-up ones too, whose prompt text is not known here: not in its job.json (missing or
-    not readable) and not in a prompt set. The site cannot be checked for a text this machine does not hold."""
+    not readable), not in a prompt set and not in the workload file its record names. The site cannot be checked for a
+    text this machine does not hold."""
     sets = run_index.load_prompt_sets() if sets is None else sets
-    job = job_prompts(run_dir) or {}
+    job, known = job_prompts(run_dir) or {}, workload_prompts(rec)
     ids = [p.get("id") for p in rec.get("prompts") or []] + list((rec.get("warmup") or {}).get("requests") or [])
-    return [str(i) for i in ids if str(i) not in job and i not in sets]
+    return [str(i) for i in ids if str(i) not in job and i not in sets and str(i) not in known]
 
 
 def short_id(text: str) -> str:

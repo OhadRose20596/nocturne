@@ -234,6 +234,17 @@ def test_h7_a_registry_with_fewer_rows_than_the_copy_read_is_another_registry(tm
     assert [r["kind"] for r in copy.history("m5")] == ["link", "probe"]                     # what this machine wrote alone stays
 
 
+def test_h7_a_registry_that_holds_no_row_of_a_host_the_copy_read_is_another_registry(tmp_path):
+    far, copy, _ = far_copy(tmp_path, paging=False)                                         # a tracker that names no generation
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=21.0), "agent@x", t=1000.0)
+    assert copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 21.0
+    far.reg = Registry(str(tmp_path / "tracker_new.sqlite"))                                # replaced by a file that never heard of lior
+    far.reg._put("profile", "air", "shapeA|default", dict(PROFILE, decode_ms=5.0), "agent@x", t=1000.0)
+    got = copy.pull(force=True)
+    assert got["error"] is None and got["reset"] == "the last row read of lior is no longer there"
+    assert copy.host_profiles("lior") == {} and copy.host_profiles("air")[("shapeA", "default")]["decode_ms"] == 5.0
+
+
 def test_h7_a_copy_made_by_the_code_before_the_review_is_read_again_and_the_trackers_rows_win(tmp_path):
     before = Registry(str(tmp_path / "copy.sqlite"))                                        # the older copy: rows and no note of where they came from
     before._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=50.0), "agent@x", t=3000.0)      # a later time than the tracker's newest

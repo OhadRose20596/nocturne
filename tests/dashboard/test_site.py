@@ -1,4 +1,5 @@
 """The explorer site builder (docs/DASHBOARD.md section 15): the numbers of the index, the parts, and what must never be in a site."""
+import hashlib
 import json
 import re
 import shutil
@@ -273,6 +274,41 @@ def test_h3_a_warm_up_prompt_is_a_text_of_the_run(tmp_path):
     (a / "job.json").write_text(json.dumps({"prompts": [{"id": "p1", "prompt": SECRET}], "warmup": [{"id": "warmup_1", "prompt": warm, "n": 8}]}))
     assert warm in site.run_texts(a, json.loads((a / "record.json").read_text()), {})
     refused(tmp_path, a, guide(tmp_path, "The runs began with: " + warm), "index.html: 1 prompt or output text")
+
+
+def test_h3_a_warm_up_request_of_the_record_is_looked_up_in_the_prompt_sets(tmp_path):
+    warm = "Count slowly from one to nine and then stop, as a warm-up."
+    a = run_folder(tmp_path, job=False)                                 # no job: the text is known from the prompt set alone
+    rec = dict(json.loads((a / "record.json").read_text()), warmup={"n": 1, "requests": ["warmup_1"]})
+    assert warm in site.run_texts(a, rec, {"warmup_1": warm}) and site.unknown_inputs(a, dict(rec, prompts=[]), {"warmup_1": warm}) == []
+
+
+def test_a_run_with_no_job_is_checked_by_the_workload_file_its_record_names_when_the_hash_is_the_records(tmp_path, monkeypatch):
+    warm = "Count slowly from one to nine and then stop, as a warm-up."
+    a = run_folder(tmp_path, job=False)                                 # a run between homes in a clean checkout: no job.json
+    rec = json.loads((a / "record.json").read_text())
+    ids = [p["id"] for p in rec["prompts"]]
+    work = {"schema": "nocturne_workload/1", "name": "w", "warmup": {"prompt": warm, "n": 8},
+            "prompts": [{"id": i, "kind": "long", "prompt": f"The workload text of request {i}, which stays here.", "n": 3} for i in ids]}
+    (tmp_path / "work").mkdir()
+    f = tmp_path / "work" / "w.json"
+    f.write_text(json.dumps(work))
+    sha = hashlib.sha256(f.read_bytes()).hexdigest()
+    monkeypatch.setattr(site, "ROOT", tmp_path)
+    rec.update(warmup={"n": 1, "requests": ["warmup_1"]}, workload={"file": "work/w.json", "sha256": sha})
+    assert site.unknown_inputs(a, rec, {}) == [] and warm in site.run_texts(a, rec, {})
+    assert f"The workload text of request {ids[0]}, which stays here." in site.run_texts(a, rec, {})
+    other = dict(rec, workload={"file": "work/w.json", "sha256": "0" * 64})                 # another file than the run read: nothing is taken from it
+    assert site.unknown_inputs(a, other, {}) == ids + ["warmup_1"] and warm not in site.run_texts(a, other, {})
+    outside = tmp_path.parent / "outside_w.json"
+    outside.write_text(json.dumps(work))
+    far = dict(rec, workload={"file": "../outside_w.json", "sha256": hashlib.sha256(outside.read_bytes()).hexdigest()})
+    assert site.workload_prompts(far) == {} and site.workload_prompts(dict(rec, workload="w1")) == {} and site.workload_prompts({}) == {}
+    (a / "record.json").write_text(json.dumps(rec))
+    refused(tmp_path, a, guide(tmp_path, "The runs began with: " + warm), "index.html: 1 prompt or output text")      # known, so it is looked for
+    out = tmp_path / "site"
+    site.build(out, [a], presets_file(tmp_path), log=lambda s: None, sets={})                # and the build needs no --unchecked-inputs
+    assert (out / "index.html").is_file()
 
 
 def test_h3_a_short_prompt_inside_a_longer_text_of_the_page_stops_the_build_until_a_person_reviewed_it(tmp_path):
