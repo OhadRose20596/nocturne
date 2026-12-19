@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nocturne Run Explorer</title>
+<style>
+/*PALETTE*/
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--plane);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;overflow-x:clip}
+.pad{padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+header{padding-block:14px;border-bottom:1px solid var(--border2);display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center}
+h1{font-size:18px;margin:0 8px 0 0}
+h2{font-size:16px;margin:26px 0 6px}
+label{color:var(--text2);display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}
+select,button{font:inherit;font-size:14px;color:var(--text);background:var(--surface);border:1px solid var(--border2);border-radius:6px;padding:6px 10px;min-height:36px;max-width:100%}
+button{cursor:pointer}button:hover,select:hover{border-color:var(--accent)}
+button:focus-visible,select:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+main{padding-block:10px 40px;max-width:1500px}
+#what{margin:10px 0 0;color:var(--text2);max-width:110ch}
+.banner{margin-top:12px;padding:12px 14px;border:1px solid var(--border2);border-left:4px solid var(--accent);border-radius:8px;background:var(--raised);font-size:15px;line-height:1.5}
+.banner b{font-weight:650}
+.panel{margin-top:18px;padding-top:12px;border-top:1px solid var(--border2)}
+.info{color:var(--text2);margin:0 0 6px;display:flex;flex-wrap:wrap;gap:4px 16px}
+.info b{color:var(--text);font-weight:600}
+.info .name{color:var(--text);font-weight:650;font-size:15px;width:100%}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}
+th,td{padding:5px 12px 5px 0;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap;vertical-align:middle}
+th:first-child,td:first-child{text-align:left;white-space:normal;min-width:15em}
+th{color:var(--text2);font-weight:500}
+.bar{display:inline-block;height:10px;border-radius:2px;vertical-align:-1px;margin-right:6px;background:var(--state-compute)}
+.bar.group{background:var(--state-transfer)}
+td.b{min-width:220px}
+.note{color:var(--text2);max-width:110ch}
+details{margin-top:14px;max-width:110ch}summary{cursor:pointer;font-weight:600}
+.load{color:var(--text2);padding:18px 0}
+.lanes-bar button{min-height:32px}
+.nav{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--plane);padding:8px 0;margin-top:10px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;border-bottom:1px solid var(--border2)}
+#track{flex:1 1 260px;height:22px;border:1px solid var(--border2);border-radius:11px;background:var(--track);position:relative;cursor:pointer;touch-action:none}
+#thumb{position:absolute;top:2px;bottom:2px;background:var(--accent);opacity:.7;border-radius:9px;min-width:10px;cursor:grab}
+#vtxt{color:var(--text2);font-variant-numeric:tabular-nums;font-size:13px}
+</style>
+</head>
+<body>
+
+<header class="pad">
+  <h1 id="title">Nocturne Run Explorer</h1>
+  <label>Preset <select id="preset"></select></label>
+  <label>Run <select id="runA"></select></label>
+  <label>Compare with <select id="runB"></select></label>
+  <button id="bBoth" type="button">Whole time axis</button>
+  <button id="bShort" type="button">Up to the faster run's end</button>
+</header>
+
+<main class="pad">
+  <p id="what"></p>
+  <div id="banner"></div>
+  <div class="scroll"><table id="pair"></table></div>
+  <div class="nav" id="nav"><button id="zIn" type="button">Zoom in</button><button id="zOut" type="button">Zoom out</button><button id="mL" type="button">Earlier</button><button id="mR" type="button">Later</button><div id="track" title="The part of the time axis in view. Drag it to move, click the track to jump."><div id="thumb"></div></div><span id="vtxt"></span></div>
+  <div id="panels"><p class="load">Loading the list of runs.</p></div>
+  <div id="sections"></div>
+  <details id="how" hidden>
+    <summary>How to read a timeline</summary>
+    <p class="note" id="howText"></p>
+  </details>
+</main>
+
+<script src="lanes.js"></script>
+<script>
+{
+const SITE = /*DATA*/null;      // the title, the presets and the texts of the presets file; the runs are in index.json
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const PRESETS = (SITE && SITE.presets) || [];
+let RUNS = [], BY = {};
+const CACHE = {};
+const fmtS = s => s >= 100 ? s.toFixed(0) + " s" : s >= 10 ? s.toFixed(1) + " s" : s.toFixed(2) + " s";
+const fmtMs = v => v == null ? "not known" : v >= 1000 ? (v / 1000).toFixed(2) + " s" : v.toFixed(0) + " ms";
+
+async function getRun(id) {
+  if (CACHE[id]) return CACHE[id];
+  const meta = BY[id], host = $("panels");
+  const msg = host.querySelector(".load") || host.appendChild(Object.assign(document.createElement("p"), {className: "load"}));
+  const texts = []; let got = 0;
+  for (let i = 0; i < meta.parts; i++) {
+    const res = await fetch(`runs/${id}.part${i}.txt`);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const rd = res.body.getReader(), chunks = [];
+    for (;;) {
+      const {done, value} = await rd.read(); if (done) break;
+      chunks.push(value); got += value.length;
+      msg.textContent = `Loading ${meta.label}: ${(got / 1e6).toFixed(1)} of about ${meta.mb} MB`;
+    }
+    texts.push(await new Blob(chunks).text());
+  }
+  msg.textContent = `Reading ${meta.label}.`;
+  return CACHE[id] = JSON.parse(texts.join(""));
+}
+
+const panels = [];
+let syncing = false;
+let DOMN = [0, 1], VIEW = [0, 1];
+function setNav(v) {
+  VIEW = v.slice(); const d = DOMN[1] - DOMN[0] || 1;
+  $("thumb").style.left = (100 * (v[0] - DOMN[0]) / d) + "%"; $("thumb").style.width = (100 * (v[1] - v[0]) / d) + "%";
+  const f = ms => ms >= 1000 ? (ms / 1000).toFixed(ms >= 100000 ? 0 : 1) + " s" : ms.toFixed(ms >= 10 ? 0 : 2) + " ms";
+  $("vtxt").textContent = `in view ${f(v[0])} to ${f(v[1])} of ${f(DOMN[1])}`;
+}
+const go = (a, b) => { if (panels[0]) panels[0].tl.setView(a, b); };
+const zoomBy = k => { const c = (VIEW[0] + VIEW[1]) / 2, h = (VIEW[1] - VIEW[0]) * k / 2; go(c - h, c + h); };
+const moveBy = k => { const d = (VIEW[1] - VIEW[0]) * k; go(VIEW[0] + d, VIEW[1] + d); };
+function sync(v, self) {
+  setNav(v);
+  if (syncing) return; syncing = true;
+  panels.forEach(p => { if (p !== self && p.tl) p.tl.setView(v[0], v[1]); });
+  syncing = false;
+}
+
+function infoHtml(m) {
+  return `<span class="name">${esc(m.label)}</span>
+    <span>hosts <b>${esc(m.hosts)}</b></span><span>link <b>${esc(m.link)}</b></span>
+    <span>${m.k > 1 ? `<b>${m.k}</b> requests in flight` : "one request at a time"}</span>
+    <span><b>${m.tokens} tokens in ${fmtS(m.window_s)}</b> = ${m.tokens_per_s.toFixed(2)} tokens per second</span>
+    <span>work <b>${fmtMs(m.compute_ms_per_token)}</b> of compute per token, all devices</span>
+    <span>critical path <b>${fmtMs(m.critical_ms_per_decode_token)}</b> per decode token</span>
+    <span>run ${esc(m.id)}, ${esc((m.date || "").slice(0, 10))}</span>`;
+}
+
+function pairTable(ms) {
+  const rows = [
+    ["tokens per second", m => m.tokens_per_s.toFixed(2)],
+    ["tokens", m => String(m.tokens)],
+    ["wall time for its tokens", m => fmtS(m.window_s)],
+    ["work: compute of all devices per token", m => fmtMs(m.compute_ms_per_token)],
+    ["compute on the critical path per decode token", m => fmtMs(m.critical_ms_per_decode_token)],
+    ["compute pieces per device per token", m => m.pieces_per_device_per_token.toFixed(0)],
+    ["device time per token (devices x wall time / tokens)", m => fmtMs(m.device_ms_per_token)],
+    ["devices", m => String(m.devices)],
+  ];
+  $("pair").innerHTML = `<thead><tr><th></th>${ms.map(m => `<th>${esc(m.label)}</th>`).join("")}</tr></thead><tbody>` +
+    rows.map(([n, f]) => `<tr><td>${esc(n)}</td>${ms.map(m => `<td>${esc(f(m))}</td>`).join("")}</tr>`).join("") + "</tbody>";
+}
+
+async function build() {
+  const ida = $("runA").value, idb = $("runB").value;
+  const host = $("panels");
+  host.innerHTML = '<p class="load">Loading.</p>'; $("banner").innerHTML = ""; panels.length = 0;
+  let A, B = null;
+  try { A = await getRun(ida); if (idb) B = await getRun(idb); }
+  catch (e) { host.innerHTML = `<p class="load">The run could not be loaded: ${esc(e.message)}</p>`; return; }
+  const ma = BY[ida], mb = idb ? BY[idb] : null, list = [[A, ma]].concat(B ? [[B, mb]] : []);
+  const dom = [0, Math.max(...list.map(([r]) => r.lanes.domain[1]))];
+  pairTable(list.map(x => x[1]));
+  if (B) {
+    const [f, s] = ma.window_s <= mb.window_s ? [ma, mb] : [mb, ma];
+    const same = ma.tokens === mb.tokens ? `Same ${ma.tokens} tokens` + (ma.prompts_id && ma.prompts_id === mb.prompts_id ? " from the same prompts" : "") + "." : `${ma.tokens} tokens (top) against ${mb.tokens} tokens (bottom).`;
+    $("banner").innerHTML = `<div class="banner">${esc(same)} <b>${esc(f.label)}</b> finishes in <b>${fmtS(f.window_s)}</b>; <b>${esc(s.label)}</b> needs <b>${fmtS(s.window_s)}</b>, ${(s.window_s / f.window_s).toFixed(1)} times as long. Work per token, all devices: ${fmtMs(ma.compute_ms_per_token)} (top) against ${fmtMs(mb.compute_ms_per_token)} (bottom).</div>`;
+  }
+  host.innerHTML = "";
+  DOMN = dom; setNav(dom);
+  list.forEach(([r, m]) => {
+    const el = document.createElement("section"); el.className = "panel";
+    el.innerHTML = `<p class="info">${infoHtml(m)}</p><div class="tl"></div><div class="scroll tab"></div>`;
+    host.appendChild(el);
+    const p = {};
+    p.tl = Lanes.mount(el.querySelector(".tl"), r.lanes, {domain: dom, view: dom, endLabel: `all ${m.tokens} tokens done: ${fmtS(m.window_s)}`, onView: v => sync(v, p)});
+    Lanes.table(el.querySelector(".tab"), r.table);
+    panels.push(p);
+  });
+}
+
+function allTable(el) {
+  const max = Math.max(...RUNS.map(m => m.compute_ms_per_token));
+  el.innerHTML = `<thead><tr><th>run</th><th>link</th><th>tokens per second</th><th class="b">work: compute of all devices per token</th><th>critical path per decode token</th><th>pieces per device per token</th></tr></thead><tbody>` +
+    RUNS.map(m => `<tr><td>${esc(m.label)}</td><td>${esc(m.link)}</td><td>${m.tokens_per_s.toFixed(2)}</td>
+        <td class="b"><span class="bar${m.split === "tp" || m.split === "hybrid" ? " group" : ""}" style="width:${(160 * m.compute_ms_per_token / max).toFixed(0)}px"></span>${fmtMs(m.compute_ms_per_token)}</td>
+        <td>${fmtMs(m.critical_ms_per_decode_token)}</td><td>${m.pieces_per_device_per_token.toFixed(0)}</td></tr>`).join("") + "</tbody>";
+}
+
+function sections() {
+  const host = $("sections");
+  ((SITE && SITE.sections) || []).forEach(sec => {
+    const h = document.createElement("h2"); h.textContent = sec.heading; host.appendChild(h);
+    if (sec.before) { const p = document.createElement("p"); p.className = "note"; p.textContent = sec.before; host.appendChild(p); }
+    if (sec.table === "all") { const w = document.createElement("div"); w.className = "scroll"; const t = document.createElement("table"); w.appendChild(t); host.appendChild(w); allTable(t); }
+    if (sec.after) { const p = document.createElement("p"); p.className = "note"; p.textContent = sec.after; host.appendChild(p); }
+  });
+  if (SITE && SITE.how_to_read) { $("howText").textContent = SITE.how_to_read; $("how").hidden = false; }
+}
+
+function applyPreset(key) {
+  const p = PRESETS.find(x => x.key === key); if (!p) return false;
+  $("preset").value = key; $("runA").value = p.a; $("runB").value = p.b || ""; $("what").textContent = p.text || "";
+  build(); return true;
+}
+
+$("preset").addEventListener("change", e => { if (applyPreset(e.target.value)) { try { history.replaceState(null, "", "#" + e.target.value); } catch (x) { /* a page opened from a file keeps its address */ } } });
+$("runA").addEventListener("change", () => { $("preset").value = ""; $("what").textContent = ""; build(); });
+$("runB").addEventListener("change", () => { $("preset").value = ""; $("what").textContent = ""; build(); });
+const shown = () => [$("runA").value, $("runB").value].filter(id => id && CACHE[id]).map(id => CACHE[id].lanes.domain[1]);
+$("bBoth").onclick = () => { const e = shown(); if (panels[0] && e.length) panels[0].tl.setView(0, Math.max(...e)); };
+$("bShort").onclick = () => { const e = shown(); if (panels[0] && e.length) panels[0].tl.setView(0, Math.min(...e) * 1.04); };
+$("zIn").onclick = () => zoomBy(.5); $("zOut").onclick = () => zoomBy(2); $("mL").onclick = () => moveBy(-.5); $("mR").onclick = () => moveBy(.5);
+{
+  const tr = $("track"), th = $("thumb"); let dr = null;
+  tr.addEventListener("pointerdown", ev => {
+    const bb = tr.getBoundingClientRect(), d = DOMN[1] - DOMN[0], t = DOMN[0] + (ev.clientX - bb.left) / bb.width * d;
+    if (ev.target !== th) { const h = (VIEW[1] - VIEW[0]) / 2; go(t - h, t + h); }
+    dr = { x: ev.clientX, v: VIEW.slice(), w: bb.width, d }; try { tr.setPointerCapture(ev.pointerId); } catch (e) { /* a pointer that cannot be captured still drags */ }
+  });
+  tr.addEventListener("pointermove", ev => { if (!dr) return; const dt = (ev.clientX - dr.x) / dr.w * dr.d; go(dr.v[0] + dt, dr.v[1] + dt); });
+  const up = () => { dr = null; }; tr.addEventListener("pointerup", up); tr.addEventListener("pointercancel", up);
+}
+addEventListener("keydown", ev => {
+  if (/^(SELECT|INPUT|TEXTAREA|BUTTON)$/.test(ev.target.tagName)) return;
+  if (ev.key === "+" || ev.key === "=") zoomBy(.5); else if (ev.key === "-") zoomBy(2);
+  else if (ev.key === "ArrowLeft") moveBy(-.2); else if (ev.key === "ArrowRight") moveBy(.2); else return;
+  ev.preventDefault();
+});
+addEventListener("hashchange", () => applyPreset(location.hash.slice(1)));
+
+(async function load() {
+  if (SITE && SITE.title) { $("title").textContent = SITE.title; document.title = SITE.title; }
+  try { const res = await fetch("index.json"); if (!res.ok) throw new Error("HTTP " + res.status); RUNS = await res.json(); }
+  catch (e) { $("panels").innerHTML = `<p class="load">The list of runs could not be loaded: ${esc(e.message)}. A browser does not load it from a file opened by double click: serve the folder.</p>`; return; }
+  RUNS.forEach(m => BY[m.id] = m);
+  $("preset").add(new Option("choose", ""));
+  PRESETS.forEach(p => $("preset").add(new Option(p.title, p.key)));
+  $("runB").add(new Option("none", ""));
+  RUNS.forEach(m => { const t = `${m.label} (${m.tokens_per_s.toFixed(2)} tokens/s)`; $("runA").add(new Option(t, m.id)); $("runB").add(new Option(t, m.id)); });
+  sections();
+  if (!RUNS.length) { $("panels").innerHTML = '<p class="load">The site holds no run.</p>'; return; }
+  if (!applyPreset(location.hash.slice(1)) && !(PRESETS.length && applyPreset(PRESETS[0].key))) { $("runA").value = RUNS[0].id; build(); }
+})();
+}
+</script>
+</body>
+</html>

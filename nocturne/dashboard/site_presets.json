@@ -1,0 +1,127 @@
+{
+ "title": "Nocturne Run Explorer",
+ "runs": {
+  "V5_k3_r1": {
+   "label": "PP3, 3 requests in flight (planner choice)",
+   "hosts": "M5, Air, gtx",
+   "link": "home Wi-Fi"
+  },
+  "V5_k1_r1": {
+   "label": "PP3, one request at a time",
+   "hosts": "M5, Air, gtx",
+   "link": "home Wi-Fi"
+  },
+  "V3_r0_single_m5_tl_r1": {
+   "label": "One machine (M5), whole model",
+   "hosts": "M5",
+   "link": "none"
+  },
+  "V3_r1_tp2_m5_loop_tl_r1": {
+   "label": "TP2 on one M5 (loopback, two ranks share one GPU)",
+   "hosts": "M5",
+   "link": "loopback"
+  },
+  "V3_r5_tp2_m5_gtx_tl_r1": {
+   "label": "TP2, M5 and gtx",
+   "hosts": "M5, gtx",
+   "link": "home Wi-Fi"
+  },
+  "V3_r3_tp2_m5_air_21_7_tl_r1": {
+   "label": "TP2, M5 and Air (shares 21 and 7)",
+   "hosts": "M5, Air",
+   "link": "home Wi-Fi"
+  },
+  "V3_r6_tp3_tl_r1": {
+   "label": "TP3, M5, gtx, Air",
+   "hosts": "M5, gtx, Air",
+   "link": "home Wi-Fi"
+  },
+  "V4_hybrid_k1_r1": {
+   "label": "Hybrid: M5 PP stage, then TP(Air + gtx)",
+   "hosts": "M5, Air, gtx",
+   "link": "home Wi-Fi"
+  },
+  "AW_net_pp2_7b_ladder_r1": {
+   "label": "PP2 between two homes (M5 at Lior, Air at Ohad)",
+   "hosts": "M5, Air",
+   "link": "internet, 14 ms round trip"
+  },
+  "AW_net_tp2_7b_r1": {
+   "label": "TP2 between two homes (shares 21 and 7)",
+   "hosts": "M5, Air",
+   "link": "internet, 14 ms round trip"
+  },
+  "AW_net_pp3_7b_k3_r1": {
+   "label": "PP3 over two homes, 3 in flight (M5, Air, Lior laptop)",
+   "hosts": "M5, Air, Lior laptop",
+   "link": "LAN + internet"
+  }
+ },
+ "presets": [
+  {
+   "key": "pp-vs-tp",
+   "title": "Same 320 tokens: pipeline of three, 3 in flight, against TP3",
+   "a": "V5_k3_r1",
+   "b": "V3_r6_tp3_tl_r1",
+   "text": "The pipeline finishes in 22 s, TP3 needs 601 s. Zoom into TP3: each device computes a sliver, then waits. In the pipeline each device computes one block per token and the three overlap."
+  },
+  {
+   "key": "pp1-vs-tp",
+   "title": "One request at a time: pipeline of three against TP3",
+   "a": "V5_k1_r1",
+   "b": "V3_r6_tp3_tl_r1",
+   "text": "Without requests in flight the pipeline leaves gaps (each device waits for the others), and it is still 11 times faster than TP3."
+  },
+  {
+   "key": "tp-no-wait",
+   "title": "TP with almost no wait: one M5 against TP2 on the same M5",
+   "a": "V3_r0_single_m5_tl_r1",
+   "b": "V3_r1_tp2_m5_loop_tl_r1",
+   "text": "Two ranks share one GPU here, so TP2 cannot be faster. But its work per token is close to one machine's: 139 against 127 ms."
+  },
+  {
+   "key": "tp-link",
+   "title": "Same TP2, the link changes: loopback against Wi-Fi (M5 and gtx)",
+   "a": "V3_r1_tp2_m5_loop_tl_r1",
+   "b": "V3_r5_tp2_m5_gtx_tl_r1",
+   "text": "Same 57 all-reduces per token. Over Wi-Fi each one waits for the network, and the compute pieces between them grow."
+  },
+  {
+   "key": "tp-macs",
+   "title": "TP2 of the two Macs: home Wi-Fi against two homes over the internet",
+   "a": "V3_r3_tp2_m5_air_21_7_tl_r1",
+   "b": "AW_net_tp2_7b_r1",
+   "text": "The link between the two homes (14 ms round trip) was better for TP than the Wi-Fi inside one home."
+  },
+  {
+   "key": "homes",
+   "title": "Three hosts, 3 in flight: one home against two homes",
+   "a": "V5_k3_r1",
+   "b": "AW_net_pp3_7b_k3_r1",
+   "text": "A pipeline over the internet costs about one round trip per token. The third host differs (gtx at home, Lior's laptop between homes)."
+  },
+  {
+   "key": "one-vs-three",
+   "title": "Pipeline: one request at a time against three in flight",
+   "a": "V5_k1_r1",
+   "b": "V5_k3_r1",
+   "text": "Several requests in flight fill the gaps of the pipeline: 5.8 against 14.6 tokens per second."
+  },
+  {
+   "key": "hybrid",
+   "title": "Pipeline against the hybrid (TP inside one stage)",
+   "a": "V5_k1_r1",
+   "b": "V4_hybrid_k1_r1",
+   "text": "The hybrid puts TP between the Air and gtx over Wi-Fi. Megatron keeps TP inside a fast link; we have none."
+  }
+ ],
+ "sections": [
+  {
+   "heading": "Compute is not the same work in TP: it is the same only when nobody waits",
+   "before": "Every run below makes the same 320 tokens of Qwen2.5 7B in bf16 from the same 11 prompts. Work is the compute of all devices added up, per token. Critical path is the compute that the tokens had to wait for, per decode token: devices that compute at the same moment count once. A piece is one stretch of compute between two waits. On one machine and in a pipeline a device computes each token in one piece. In TP it computes it in about 115 pieces, one before and after each of the 57 all-reduces, and waits for the network between them.",
+   "table": "all",
+   "after": "Read it this way. TP2 on one M5, where the two ranks almost never wait, needs 139 ms of work per token against 127 ms for the whole model on that M5: about the same work. The same TP2 over a network needs 2.8 to 5 times the work, and TP3 6.5 times. The extra is not the arithmetic of TP. A device that waits 5 to 20 ms between pieces of about 1 ms computes its next piece 2 to 4 times slower. In a data centre the wait between pieces is microseconds, so TP keeps the work of one machine and finishes it N times sooner. That test on our own machines is still running (session 14, part 6)."
+  }
+ ],
+ "how_to_read": "Each device has a compute lane above a communication lane. Idle is empty space, so a compute block above a communication block is overlap. A send block is the send call only and is narrow: it hands the bytes to the kernel. A receive block is the read. The hatched block before it is the wait: data in flight, or the peer had not started to send. The thin line between two rows is the frame in flight, with its duration. Hover a send, a receive or a line: it shows the frame number and the bytes at both ends, which are equal in every run here. The row on top has one band per request with its number; colours come from the Okabe and Ito set and every request also carries its number, so the picture reads in grey too. The dashed line marks where a run has finished all its tokens. Both panels share one time axis and move together. The wheel zooms at the cursor; drag, a sideways swipe or Shift and the wheel moves; Shift and drag zooms to a range; the bar at the top shows the part in view and can be dragged; the keys + - and the arrows work too."
+}
