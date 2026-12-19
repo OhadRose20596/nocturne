@@ -853,9 +853,9 @@ function guestRow(session, runId) {
     let d; try { d = await api.get("/api/published"); } catch (e) { return; }
     if (!d.tracker) { put(box); box.style.display = "none"; return; }
     const pages = d.published[`${session}/${runId}`];
-    const show = h("button", { type: "button", disabled: !d.can, title: d.can ? "" : "This machine holds no operator key the tracker accepts", onclick: () => {
+    const show = h("button", { type: "button", disabled: !d.can, title: d.can ? "" : (d.why || "This machine holds no operator key the tracker accepts"), onclick: () => {
       if (confirm(`Show ${runId} on the tracker's page? Its run card and timeline hold the prompts and the answers of the run, and anyone who reaches the tracker's port can read them.`)) act("/api/runs/publish", show); } }, pages ? "Send again" : "Show on the tracker's page");
-    const hide = pages ? h("button", { type: "button", disabled: !d.can, onclick: () => act("/api/runs/unpublish", hide) }, "Remove from the tracker's page") : null;
+    const hide = pages ? h("button", { type: "button", disabled: !d.can_remove, onclick: () => act("/api/runs/unpublish", hide) }, "Remove from the tracker's page") : null;
     put(box, h("span", { class: "muted" }, pages ? `On the tracker's page at ${d.tracker}` + (pages.length ? ` with ${pages.map(p => p.replace(".html", "").replace("_", " ")).join(" and ")}.` : ", with no page.")
       : `Not on the tracker's page at ${d.tracker}.`), show, hide);
   }

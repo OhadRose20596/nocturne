@@ -20,7 +20,24 @@ RUN_FIELDS = ("date", "ts", "outcome", "model", "mode", "hosts", "n_ranks", "ms_
 MODES = ("off", "live", "pages")
 HOME = re.compile(r"/(Users|home)/[^/\s\"'<>]+")
 RETRY_S = 60.0              # after a tracker that has no route for the guest view (it runs older code), ask again this late
+OFF = "publishing is off for this dashboard (--publish off): nothing of a run goes to the tracker's page. Start the dashboard with --publish live or pages"
 PENDING_S = 600.0           # a run that ended while the tracker did not answer is published when it answers again, for this long
+
+
+def status_of(e) -> int | None:
+    """The HTTP status in the text of a tracker client's error; None when the tracker did not answer. Pure."""
+    m = re.search(r": (\d{3}) ", str(e) + " ")
+    return int(m.group(1)) if m else None
+
+
+def old_code(e) -> bool:
+    return status_of(e) in (404, 405)
+
+
+def refused(e) -> bool:
+    """A refusal a second try does not change: the tracker answered, and said no to this run (a page too large, a name it does not take)."""
+    s = status_of(e)
+    return s is not None and 400 <= s < 500 and s not in (404, 405, 408, 429)
 
 
 def live_line(a: dict) -> dict:
@@ -73,6 +90,8 @@ class Pusher:
         self._live = live or (lambda: jobs.live(self.store))
         self.flying: set = set()
         self.pending: dict = {}             # (session, run_id) of a run that ended -> when it ended
+        self.removed: set = set()           # runs the operator took off the tracker's page: never sent again unless asked for by name
+        self._work = threading.Lock()       # one publication or removal at a time
         self.silent_until = 0.0
         self.state = {"mode": mode, "ok": None, "error": None, "at": None, "live": 0, "published": []}
         self._stop, self._thread, self._lock = threading.Event(), None, threading.Lock()
@@ -108,17 +127,34 @@ class Pusher:
         try:
             for a in flying.values():
                 tr.call("POST", "/api/view/live", json=live_line(a))
-            for session, run_id in sorted(self.pending):
-                tr.call("POST", "/api/view/live", json={"run_id": run_id, "session": session, "ended": True})
-                self._publish(tr, session, run_id)
-                del self.pending[(session, run_id)]
-            self._said(True, None, live=len(flying))
         except TrackerError as e:
-            if " 404 " in str(e) or " 405 " in str(e):
-                self.silent_until = now + RETRY_S
-                self._said(False, "the tracker has no route for the guest view: it runs code from before part 7 (docs/INTERNET.md section 14)", live=0)
-            else:
-                self._said(False, f"the tracker did not take the line of the run: {str(e)[-160:]}", live=0)
+            return self._failed(e, now)
+        left = None
+        for key in sorted(self.pending):                    # each run by itself: one that fails does not hold the next
+            with self._work:
+                if key not in self.pending:                 # taken off the page while this tick ran
+                    continue
+                try:
+                    tr.call("POST", "/api/view/live", json={"run_id": key[1], "session": key[0], "ended": True})
+                    if key not in self.removed:
+                        self._publish(tr, *key)
+                    del self.pending[key]
+                except TrackerError as e:
+                    if old_code(e) or status_of(e) is None:         # no route, or no answer: the next run fares the same
+                        return self._failed(e, now)
+                    if refused(e):
+                        del self.pending[key]
+                        self.log(f"[push] {key[0]}/{key[1]}: the tracker refused it, so it is not sent again: {str(e)[-160:]}")
+                    left = f"the tracker did not take {key[0]}/{key[1]}: {str(e)[-160:]}"
+        self._said(left is None, left, live=len(flying))
+        return self.status()
+
+    def _failed(self, e, now: float) -> dict:
+        if old_code(e):
+            self.silent_until = now + RETRY_S
+            self._said(False, "the tracker has no route for the guest view: it runs code from before part 7 (docs/INTERNET.md section 14)", live=0)
+        else:
+            self._said(False, f"the tracker did not take the line of the run: {str(e)[-160:]}", live=0)
         return self.status()
 
     def _publish(self, tr, session: str, run_id: str) -> None:
@@ -136,27 +172,45 @@ class Pusher:
             self.state["published"] = (self.state["published"] + [dict(got, at=self.now())])[-20:]
 
     def publish_run(self, session: str, run_id: str) -> dict:
-        """The page action: the row and the pages of one finished run, now."""
+        """The page action: the row and the pages of one finished run, now. Refused when publishing is off."""
+        if self.mode == "off":
+            raise jobs.JobError(OFF)
         s, d = self.index.get(session, run_id), self.index.run_dir(session, run_id)
         if not s or not d:
             raise jobs.JobError("no such run")
         if not self.view.can_order():
             raise jobs.JobError("the tracker takes nothing from this machine: " + (self.view.status().get("why_read_only") or "no operator key"))
-        try:
-            got = publish(self.view.client(), d, brief(s), pages=True)
-        except TrackerError as e:
-            raise jobs.JobError(f"the tracker did not take the run: {str(e)[-200:]}") from e
+        with self._work:
+            try:
+                got = publish(self.view.client(), d, brief(s), pages=True)
+            except TrackerError as e:
+                raise jobs.JobError(f"the tracker did not take the run: {str(e)[-200:]}") from e
+            self.removed.discard((session, run_id))
+            self.pending.pop((session, run_id), None)
         with self._lock:
             self.state["published"] = (self.state["published"] + [dict(got, at=self.now())])[-20:]
         return got
 
     def remove_run(self, session: str, run_id: str) -> dict:
+        """The page action: take a run off the tracker's page, in every mode. The run is not sent again by itself:
+        what waits for it is dropped, and a later end of the same run publishes nothing."""
+        with self._work:
+            self.removed.add((session, run_id))
+            self.pending.pop((session, run_id), None)
+            if not self.view.can_order():
+                raise jobs.JobError("the tracker takes nothing from this machine: " + (self.view.status().get("why_read_only") or "no operator key"))
+            try:
+                return self.view.client().call("DELETE", f"/api/view/runs/{session}/{run_id}")
+            except TrackerError as e:
+                raise jobs.JobError(f"the tracker did not remove the run: {str(e)[-200:]}") from e
+
+    def can_publish(self) -> tuple:
+        """(may the page action send a run now, why not)."""
+        if self.mode == "off":
+            return False, OFF
         if not self.view.can_order():
-            raise jobs.JobError("the tracker takes nothing from this machine: " + (self.view.status().get("why_read_only") or "no operator key"))
-        try:
-            return self.view.client().call("DELETE", f"/api/view/runs/{session}/{run_id}")
-        except TrackerError as e:
-            raise jobs.JobError(f"the tracker did not remove the run: {str(e)[-200:]}") from e
+            return False, "This machine holds no operator key the tracker accepts"
+        return True, None
 
     def published(self) -> dict:
         """{"session/run_id": [page names]} of what the tracker shows, read from its public list. Empty when it does not answer."""

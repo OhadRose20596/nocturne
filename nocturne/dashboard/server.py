@@ -41,6 +41,23 @@ def code_id() -> str:
     return h.hexdigest()[:16]
 
 
+def settings_of(tracker: str | None, publish: str) -> dict:
+    """The settings of a dashboard that a second start must not change in silence: its tracker and what it publishes there. Pure."""
+    return {"tracker": tracker or None, "publish": publish if tracker else "off"}
+
+
+def differences(have: dict | None, want: dict) -> list:
+    """What a running copy does that a new start command did not ask for, as text. Pure."""
+    if not isinstance(have, dict):
+        return ["it does not say what it was started with"]
+    out = []
+    if have.get("tracker") != want["tracker"]:
+        out.append(f"its tracker is {have.get('tracker') or 'none'} and this command asks for {want['tracker'] or 'none'}")
+    if have.get("publish") != want["publish"]:
+        out.append(f"its guest view is --publish {have.get('publish')} and this command asks for --publish {want['publish']}")
+    return out
+
+
 CODE = code_id()          # read once, when the server starts: the code it runs, not what is on disk later
 
 
@@ -68,10 +85,14 @@ class App:
         if self.probing:
             self.prober.start()
 
+    def settings(self) -> dict:
+        """What this copy was started with and still does: a second start command compares it with what it asks for."""
+        return settings_of(self.view.text if self.view else None, self.pusher.mode if self.pusher else "off")
+
     # ---- GET -------------------------------------------------------------------------------------------------------------
     def get(self, path: str, q: dict):
         if path == "/api/version":
-            return {"pid": os.getpid(), "code": CODE}
+            return {"pid": os.getpid(), "code": CODE, "settings": self.settings()}
         if path == "/api/runs":
             return {"runs": [brief(s) for s in self.index.all()], "jobs": self.store.jobs()}
         if path.startswith("/api/runs/"):
@@ -85,7 +106,9 @@ class App:
         if path == "/api/published":
             if not self.pusher:
                 return {"tracker": None, "published": {}, "can": False}
-            return {"tracker": self.view.text, "published": self.pusher.published(), "can": self.view.can_order(), "mode": self.pusher.mode}
+            can, why = self.pusher.can_publish()
+            return {"tracker": self.view.text, "published": self.pusher.published(), "can": can, "why": why, "can_remove": self.view.can_order(),
+                    "mode": self.pusher.mode}
         if path == "/api/peers":
             hours = min(max(float(q.get("hours", 24)), 1.0), 24.0 * 30)
             data = self.view.peers() if self.view else None

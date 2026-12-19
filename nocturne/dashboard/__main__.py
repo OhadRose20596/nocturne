@@ -12,7 +12,7 @@ import urllib.request
 
 from ..engines.torch_tp.transport import is_wildcard
 from .peers import PEERS_PATH
-from .server import CODE, App, serve
+from .server import CODE, App, differences, serve, settings_of
 from .store import Store
 
 
@@ -92,6 +92,11 @@ def main(argv=None) -> int:
             return 1
         current = info.get("code") == CODE
         if current and not a.restart:
+            other = differences(info.get("settings"), settings_of(f"{tracker[0]}:{tracker[1]}" if tracker else None, a.publish))
+            if other:
+                print(f"[dashboard] a dashboard already runs at {url} with other settings, and they stay in force: {'; '.join(other)}. "
+                      "Nothing was changed. Replace it: add --restart to this command.", flush=True)
+                return 1
             print(f"[dashboard] already running: open {url}", flush=True)
             return 0
         pid = info.get("pid") or holder(a.port)

@@ -216,7 +216,7 @@ def test_the_page_actions_show_a_finished_run_on_the_trackers_page_and_take_it_o
     app.pusher.index = app.index
     srv, url = serve(app, port=0)
     try:
-        assert call(url + "/api/published") == (200, {"tracker": env["view"].text, "published": {}, "can": True, "mode": "pages"})
+        assert call(url + "/api/published") == (200, {"tracker": env["view"].text, "published": {}, "can": True, "why": None, "can_remove": True, "mode": "pages"})
         assert call(url + "/api/tracker")[1]["push"]["mode"] == "pages" and call(url + "/api/models")[1]["push"]["mode"] == "pages"
         code, got = call(url + "/api/runs/publish", {"session": "sess", "run_id": "A_r1"})
         assert code == 200 and got["pages"] == ["run_card.html", "timeline.html"] and got["masked"] == 3
@@ -250,3 +250,100 @@ def test_the_page_script_says_what_guests_see_and_asks_before_it_shows_a_run():
     assert "function guestRow(session, runId)" in js and '"/api/runs/publish"' in js and '"/api/runs/unpublish"' in js and '"/api/published"' in js
     assert "anyone who reaches the tracker's port can read them" in js and "confirm(`Show ${runId} on the tracker's page?" in js
     assert "trackerNote(tk, tkPush)" in js and "trackerNote(md.tracker, md.push)" in js and "tokens per second so far" in js
+
+
+# ---- review of part 7, H1: off means off, and a second start leaves no other settings in force in silence --------------
+def test_h1_with_publishing_off_the_page_action_sends_nothing_and_removal_still_works(env):
+    env["make"]().publish_run("sess", "A_r1")
+    off = env["make"]("off")
+    assert off.can_publish() == (False, push.OFF)
+    with pytest.raises(jobs.JobError, match="publishing is off"):
+        off.publish_run("sess", "A_r1")
+    assert off.remove_run("sess", "A_r1") == {"ok": True, "removed": True}          # taking a run off the page works in every mode
+    with pytest.raises(jobs.JobError, match="publishing is off"):
+        off.publish_run("sess", "A_r1")
+    assert guest(env, "/api/view/runs").json()["runs"] == []
+    app = App(Store(str(env["tmp"] / "state.sqlite")), env["peers"], probe_interval=0, view=env["view"], publish="off")
+    got = app.get("/api/published", {})
+    assert (got["can"], got["why"], got["can_remove"], got["mode"]) == (False, push.OFF, True, "off")
+    assert app.get("/api/version", {})["settings"] == {"tracker": env["view"].text, "publish": "off"}
+    live = App(Store(str(env["tmp"] / "state2.sqlite")), env["peers"], probe_interval=0, view=env["view"], publish="live")
+    assert live.get("/api/published", {})["can"] is True and live.pusher.can_publish() == (True, None)
+
+
+def test_h1_a_second_start_with_other_settings_is_refused_and_says_what_stays_in_force(monkeypatch, capsys):
+    from nocturne.dashboard import __main__ as start
+    from nocturne.dashboard.server import CODE, differences, settings_of
+    assert settings_of(None, "pages") == {"tracker": None, "publish": "off"}        # with no tracker nothing is published
+    assert differences(None, settings_of(None, "off")) == ["it does not say what it was started with"]
+
+    def busy(*a, **kw):
+        raise OSError(48, "Address already in use")
+    monkeypatch.setattr(start, "serve", busy)
+    monkeypatch.setattr(start, "running", lambda url: {"pid": 1, "code": CODE, "settings": settings_of("192.168.1.9:50080", "pages")})
+    assert start.main(["--tracker", "192.168.1.9:50080", "--publish", "off"]) == 1
+    out = capsys.readouterr().out
+    assert "other settings, and they stay in force" in out and "--publish pages and this command asks for --publish off" in out and "--restart" in out
+    assert start.main(["--tracker", "192.168.1.10:50080"]) == 1
+    assert "its tracker is 192.168.1.9:50080 and this command asks for 192.168.1.10:50080" in capsys.readouterr().out
+    assert start.main([]) == 1 and "this command asks for none" in capsys.readouterr().out
+    assert start.main(["--tracker", "192.168.1.9:50080"]) == 0 and "already running" in capsys.readouterr().out
+
+
+# ---- review of part 7, H2: a run taken off the page stays off, and one run that fails does not hold the next ------------
+class PageFails(Flaky):
+    """The tracker answers `status` to the upload of the run card of run A."""
+    def call(self, method, path, **kw):
+        self.calls += 1
+        if self.error and path.endswith("/A_r1/run_card.html"):
+            raise TrackerError(f"{method} {path}: {self.error}")
+        return self.view.client().call(method, path, **kw)
+
+
+def rows(env):
+    return {r["run_id"]: r["pages"] for r in guest(env, "/api/view/runs").json()["runs"]}
+
+
+def test_h2_a_run_taken_off_the_page_is_not_sent_again_by_the_retry(env):
+    t = [1000.0]
+    fl = PageFails(env["view"], "503 busy")
+    p = push.Pusher(fl, RunIndex(env["tmp"] / "experiments"), live=lambda: list(env["flying"]), log=env["said"].append, now=lambda: t[0])
+    env["flying"].append(dict(ROW))
+    p.tick()
+    env["flying"].clear()
+    st = p.tick()
+    assert st["ok"] is False and "did not take sess/A_r1" in st["error"] and p.pending == {("sess", "A_r1"): 1000.0}
+    assert rows(env) == {"A_r1": []}                        # the row went up before the page that failed
+    assert p.remove_run("sess", "A_r1")["removed"] is True and p.pending == {} and rows(env) == {}
+    fl.error = None
+    for _ in range(3):
+        t[0] += 5
+        p.tick()
+    assert rows(env) == {}                                  # the retry does not put it back
+    env["flying"].append(dict(ROW))                         # the same run id flies and ends again: nothing goes by itself
+    p.tick()
+    env["flying"].clear()
+    p.tick()
+    assert rows(env) == {} and p.pending == {}
+    p.publish_run("sess", "A_r1")                           # asked for by name: sent, and automatic again from here
+    assert rows(env) == {"A_r1": ["run_card.html", "timeline.html"]} and p.removed == set()
+
+
+@pytest.mark.parametrize("answer,stays", [("503 busy", True), ("413 the page is too large", False)])
+def test_h2_a_run_that_fails_does_not_hold_the_next_one(env, answer, stays):
+    b = write_run(env["tmp"] / "experiments" / "sess" / "runs", "B_r1")
+    (b / "run_card.html").write_text("<p>card of B</p>")
+    t = [1000.0]
+    fl = PageFails(env["view"], answer)
+    p = push.Pusher(fl, RunIndex(env["tmp"] / "experiments"), live=lambda: list(env["flying"]), log=env["said"].append, now=lambda: t[0])
+    env["flying"].extend([dict(ROW), dict(ROW, run_id="B_r1")])
+    p.tick()
+    env["flying"].clear()
+    st = p.tick()
+    assert st["ok"] is False and rows(env) == {"A_r1": [], "B_r1": ["run_card.html"]}          # B got its turn in the same tick
+    assert (("sess", "A_r1") in p.pending) is stays and ("sess", "B_r1") not in p.pending
+    assert any("the tracker refused it, so it is not sent again" in s for s in env["said"]) is not stays
+    fl.error = None
+    t[0] += 5
+    p.tick()
+    assert rows(env)["A_r1"] == (["run_card.html", "timeline.html"] if stays else [])          # a busy tracker is tried again, a refusal is not
