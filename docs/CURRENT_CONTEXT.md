@@ -2,6 +2,20 @@
 
 Updated: 2026-12-19. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## State on 2026-12-19, 13:35 (session 14 part 6, `06_TP_CLOSE.md`: the TP question, run at Lior's home; written back at Ohad's home)
+
+1. **The TP question has a measured answer.** A device that waits between two pieces computes the next piece slower, with no network at all. At a wait of 20 ms: 3.3 times on the M5, 4.5 times on `lior` (RTX 2000 Ada), 1.8 times on `lior2` (RTX 2050), on 7B slices; about 5 times on 1.5B slices. The M5 is hit from a wait of 1 ms (2.9 times). Record: `experiments/session14_trust/tp_close/S1_wait.md`, `VERIFY.md` section 29. Rows: `experiments/RESULTS.md`, block of 2026-12-19 "session 14 part 6". For the supervisor: `FOR_CHEN.md`, section "Work against latency", with the table and the chart `tp_close/s4/t3_chart.png`.
+2. The cause is the clock. The GPU clock falls in the wait (M5 1620 to 338 MHz, `lior` 2000 to 210 MHz). On the M5 the CPU clock of the host falls too. Tiny kernels during the wait remove it on the M5. On `lior` a locked GPU clock (`nvidia-smi -lgc 2100,2100`, administrator PowerShell) removes the device part; a rise of the host's issue time is left and is not explained.
+3. TP2 of 1.5B, the M5 and `lior`, Wi-Fi at 4.2 ms per exchange: 2.16 tok/s against 26.8 for the M5 alone and 33.7 for `lior` alone. The floor of the link is 56 percent of the step. The device compute per token is 6.5 times one machine. With `lior`'s clock locked, one run: 3.07 tok/s, its compute a third, the sum 3.9 times.
+4. The model of the chart (two equal devices): on 7B our TP2 beats one machine below 0.33 ms per exchange, kept awake below 0.70 ms, a data centre engine below 1.09 ms. On 1.5B our engine never does. Wi-Fi is 4 to 18 ms. The NVLink class number is assumed from two papers (`docs/LEARNING_RESOURCES.md`).
+5. **Not run, and it stays open:** TP2 with both devices kept awake (the lock and the warmer process on the M5), TP2 of 7B on that pair, rung 4 (`lior` with `lior2`: `lior2` has no ssh and WSL2 in NAT mode), the floors with `lior2`, any wired link. The power fell at Lior's home at about 12:25 and the Wi-Fi fell again at 12:54. Three run folders of that hour are kept and are not rows.
+6. A separate warmer process holds the M5's GPU clock only with no pause between its kernels (0.28 of one core). At a low duty it does not. It shows no cost on one rank alone. Tool: `tp_close/warmer.py`.
+7. No hashed file changed. Engine `1ef69edc03ea`, compute `dad1580611c2`, networking `80afab2f2052`, on the four hosts. All tools of the part are under `experiments/session14_trust/tp_close/`.
+8. **For Ohad or Lior, not confirmed done:** reset the GPU clock on `lior` with `nvidia-smi -rgc` in an administrator PowerShell. It was locked at 2100 MHz when the link fell.
+9. Left on `lior`: `~/tp_close` (with the locked series `out_lgc`, not fetched), its checkout at `5ee59a3`, 1.5 GB of 1.5B slices in the cache, run folders `~/.nocturne/runs/T6_*`, maybe one rank process of a dead run. On `lior2`: `~/tp_close`.
+10. Ideas that follow, not started: keep a device awake inside the engine (a hashed change, needs a decision); a floor order for the agent so `arfloor` runs between homes; the same runs on a cable.
+11. Still open from part 5: point 8 below (the forward of port 50080, the tracker on the Air, the operator key, the Air's automatic update) and the fixes of point 5.
+
 ## State on 2026-12-19, midday (session 14 part 5, the runs between two homes; written at Lior's home at 10:30)
 
 1. **Runs between two homes exist.** 16 runs, all complete, all pass the token check. The Air at Ohad's home is the tracker and a worker, the M5 at Lior's home is the requester, Lior's laptop (`lior`, RTX 2000 Ada, WSL2) joined with the one line. No VPN, no ssh. Rows: `experiments/RESULTS.md`, block of 2026-12-19 "runs between two homes". Record: `experiments/session14_trust/VERIFY_INTERNET.md` section 11. For the meeting: `experiments/session14_trust/FOR_CHEN.md`, section "Between homes".
