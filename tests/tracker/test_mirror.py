@@ -79,10 +79,15 @@ def test_a_profile_a_summary_and_a_link_written_here_go_to_the_tracker_and_a_pro
     assert there.probe("m5") is None and copy.probe("m5")["ram"]["available_bytes"] == 1 and copy.not_sent == []
 
 
-def test_an_older_row_of_the_tracker_does_not_hide_a_newer_one_written_here(tt, copy):
+def test_the_trackers_order_of_rows_rules_whatever_their_times_say(tt, copy):
+    """Review H7: the tracker picks the newest row of a key by its order of arrival. The copy read the time and kept the older row."""
+    copy.ask.add("m5")                                                                    # a host with link rows only
     copy.hosts()                                                                          # the first pull
-    copy._put("link", "m5", "lior|relay", {"rtt_ms": 20.0, "time": time.time()}, "request")
-    tt.st.reg._put("link", "m5", "lior|relay", {"rtt_ms": 77.0, "time": time.time() - 500}, "agent@x", t=time.time() - 500)
+    tt.st.reg._put("link", "m5", "lior|relay", {"rtt_ms": 30.0, "time": 3.0}, "agent@x", t=3.0)
+    tt.st.reg._put("link", "m5", "lior|relay", {"rtt_ms": 25.0, "time": 2.5}, "agent@x", t=2.5)       # arrived later, carries an earlier time
+    assert tt.st.reg.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 25.0
+    assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 25.0
+    copy._put("link", "m5", "lior|relay", {"rtt_ms": 20.0, "time": time.time()}, "request")           # a row of this machine alone, written after the read
     assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 20.0
 
 
@@ -140,12 +145,12 @@ def test_upload_sends_the_records_of_the_operators_host_once(tt, copy, tmp_path)
     local.put_device_summary("m5", {"host": "Ohads-M5", "gemm_gflops": 400.0, "time": 2000.0}, source="enroll")
     said = []
     res = mirror.upload(local, copy, ["m5"], log=said.append)
-    assert res["hosts"]["m5"] == {"profiles": 3, "summary": True, "inventory": True, "kept": 0} and res["not_sent"] == []
+    assert res["hosts"]["m5"] == {"profiles": 3, "summary": True, "inventory": True, "kept": 0, "not_sent": 0} and res["not_sent"] == []
     there = tt.st.reg
     assert sorted(k for k, _ in there.host_profiles("m5")) == ["shapeA", "shapeB", "shapeC"] and there.device_summary("m5")["gemm_gflops"] == 400.0
     assert "m5" not in there.hosts() and copy.hosts()["m5"]["device"] == "mps"           # the tracker takes an inventory from an agent only
     again = mirror.upload(local, copy, ["m5"], log=said.append)
-    assert again["hosts"]["m5"] == {"profiles": 0, "summary": False, "inventory": False, "kept": 3}
+    assert again["hosts"]["m5"] == {"profiles": 0, "summary": False, "inventory": False, "kept": 3, "not_sent": 0}
     assert len(there.history("m5")) == 4
     local.put_profile("m5", "shapeA", "default", {"host": "Ohads-M5", "decode_ms": 8.0, "time": time.time()}, source="enroll")
     assert mirror.upload(local, copy, ["m5"], log=said.append)["hosts"]["m5"]["profiles"] == 1 and there.host_profiles("m5")[("shapeA", "default")]["decode_ms"] == 8.0
@@ -167,3 +172,138 @@ def test_the_mirror_command_reads_the_tracker_and_uploads_once(tt, tmp_path, cap
     assert main(["--registry", copy, "mirror", "--tracker", at, "--upload", "m5", "--from", local.path]) == 0
     assert "m5: 0 profiles sent, 1 already at the tracker" in capsys.readouterr().out
     assert main(["--registry", copy, "mirror", "--tracker", f"127.0.0.1:{free_port()}"]) != 0      # another tracker: not this file
+
+
+# ---- review of part 7, H7 and H8: against a stand-in tracker over a registry file ---------------------------------------------
+class Far:
+    """The routes of a tracker the copy uses, over a registry file. paging False: a tracker with older code, which gives
+    the newest 500 rows of a host and knows no page before them, and names no generation. refuse: it takes no write."""
+    def __init__(self, reg, paging=True, refuse=None):
+        self.reg, self.paging, self.refuse, self.posts = reg, paging, refuse, 0
+
+    def call(self, method, path, params=None, json=None, **kw):
+        from nocturne.net.client import TrackerError
+        if method == "GET" and path == "/api/registry/state":
+            return dict({"hosts": [{"host": h} for h in self.reg.names()]}, **({"generation": self.reg.generation()} if self.paging else {}))
+        if method == "GET" and path.startswith("/api/registry/history/"):
+            return {"rows": self.reg.history(path.rsplit("/", 1)[1], min(params["limit"], 500), params.get("before") if self.paging else None)}
+        assert method == "POST", (method, path)
+        self.posts += 1
+        if self.refuse:
+            raise TrackerError(f"POST {path}: {self.refuse}")
+        b, src = json, "agent@192.168.1.2"
+        if path.endswith("/profile"):
+            return {"ok": True, "id": self.reg.put_profile(b["host"], b["shape_key"], b["mode"], b["profile"], source=src)}
+        if path.endswith("/device"):
+            return {"ok": True, "id": self.reg.put_device_summary(b["host"], b["summary"], source=src)}
+        return {"ok": True, "id": self.reg.put_link(b["a"], b["b"], b["link"], path=b["path"], source=src)}
+
+
+def far_copy(tmp_path, name="copy", **kw):
+    said = []
+    far = kw.pop("far", None) or Far(Registry(str(tmp_path / "tracker.sqlite")), **kw)
+    return far, Mirror(str(tmp_path / f"{name}.sqlite"), ("127.0.0.1", 50080), client=far, gap_s=0.0, log=lambda *x: said.append(" ".join(map(str, x)))), said
+
+
+@pytest.mark.parametrize("generation", [True, False])
+def test_h7_another_registry_at_the_same_address_replaces_what_the_copy_read(tmp_path, generation):
+    far, copy, said = far_copy(tmp_path, paging=generation)
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=21.0), "agent@x", t=1000.0)
+    assert copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 21.0
+    far.reg = Registry(str(tmp_path / "tracker_new.sqlite"))                                # the tracker's file was replaced
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=99.0), "agent@x", t=1000.0)     # the same host, key, time and source
+    got = copy.pull(force=True)
+    assert got["error"] is None and got["reset"] and got["rows"] == 1
+    assert copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 99.0 and len(copy.history("lior")) == 1
+    assert any("holds another registry than the copy was read from" in s for s in said)
+    assert not copy.pull(force=True)["reset"] and len(copy.history("lior")) == 1            # read once, then as before
+
+
+def test_h7_a_registry_with_fewer_rows_than_the_copy_read_is_another_registry(tmp_path):
+    far, copy, _ = far_copy(tmp_path, paging=False)
+    for i in range(3):
+        far.reg._put("link", "m5", "lior|relay", {"rtt_ms": 30.0 + i, "time": 1.0 + i}, "agent@x", t=1.0 + i)
+    copy._put("probe", "m5", "", {"ram": {"available_bytes": 5}}, "request")              # a row of this machine alone
+    assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 32.0
+    far.reg = Registry(str(tmp_path / "tracker_new.sqlite"))
+    far.reg._put("link", "m5", "lior|relay", {"rtt_ms": 7.0, "time": 9.0}, "agent@x", t=9.0)
+    assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 7.0
+    assert [r["kind"] for r in copy.history("m5")] == ["link", "probe"]                     # what this machine wrote alone stays
+
+
+def test_h7_a_copy_made_by_the_code_before_the_review_is_read_again_and_the_trackers_rows_win(tmp_path):
+    before = Registry(str(tmp_path / "copy.sqlite"))                                        # the older copy: rows and no note of where they came from
+    before._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=50.0), "agent@x", t=3000.0)      # a later time than the tracker's newest
+    db = before._db()
+    with db:
+        db.execute("INSERT INTO meta VALUES ('mirror_of', ?)", (mirror.tag(("127.0.0.1", 50080)),))
+    db.close()
+    far, copy, _ = far_copy(tmp_path)
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=50.0), "agent@x", t=3000.0)
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=21.0), "agent@x", t=1000.0)     # the tracker's newest row, by its order
+    assert copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 21.0 and len(copy.history("lior")) == 3
+
+
+def test_h7_a_long_history_is_read_in_pages_and_a_hole_stays_said_until_it_is_repaired(tmp_path):
+    far, copy, said = far_copy(tmp_path)
+    far.reg.put_host(LIOR)                                                                  # one inventory, then more link rows than one page
+    for i in range(mirror.FIRST + 20):
+        far.reg._put("link", "lior", "m5|relay", {"rtt_ms": float(i), "time": float(i)}, "agent@x", t=float(i))
+    got = copy.pull(force=True)
+    assert got["cut"] == [] and got["rows"] == mirror.FIRST + 21 and "lior" in copy.hosts() and copy.incomplete() == []
+    assert copy.get_links(["lior", "m5"], by_path=True)["lior -> m5"]["relay"]["rtt_ms"] == mirror.FIRST + 19
+
+    old, copy2, said2 = far_copy(tmp_path, "copy2", far=Far(far.reg, paging=False))         # the same registry behind a tracker with older code
+    got = copy2.pull(force=True)
+    assert got["cut"] == ["lior"] and got["rows"] == mirror.FIRST and "lior" not in Registry.hosts(copy2) and copy2.incomplete() == ["lior"]
+    assert any("the copy does not hold the whole history" in s for s in said2)
+    far.reg._put("link", "lior", "m5|relay", {"rtt_ms": 5000.0, "time": 5000.0}, "agent@x", t=5000.0)
+    assert copy2.pull(force=True)["cut"] == ["lior"] and copy2.incomplete() == ["lior"]     # a later read that is whole by itself does not hide the hole
+    old.paging = True                                                                        # the tracker runs the new code
+    got = copy2.pull(force=True)
+    assert got["cut"] == [] and copy2.incomplete() == [] and "lior" in copy2.hosts()
+    assert copy2.get_links(["lior", "m5"], by_path=True)["lior -> m5"]["relay"]["rtt_ms"] == 5000.0
+    assert len(copy2.history("lior", 5000)) == mirror.FIRST + 22                            # each row of the tracker once
+
+
+def test_h8_a_record_the_tracker_did_not_take_is_not_counted_as_sent_and_is_sent_again(tmp_path):
+    far, copy, said = far_copy(tmp_path, refuse="403 this machine is not the operator")
+    local = Registry(str(tmp_path / "local.sqlite"))
+    local.put_host({"host": "m5", "hostname": "Ohads-M5", "device": "mps"}, source="join")
+    local.put_profile("m5", "shapeA", "default", {"host": "Ohads-M5", "decode_ms": 9.0, "time": 2000.0}, source="enroll")
+    local.put_device_summary("m5", {"host": "Ohads-M5", "gemm_gflops": 400.0, "time": 2000.0}, source="enroll")
+    res = mirror.upload(local, copy, ["m5"], log=said.append)
+    assert res["hosts"]["m5"] == {"profiles": 0, "summary": False, "inventory": True, "kept": 0, "not_sent": 2}
+    assert [x["what"] for x in res["not_sent"]] == ["the profile of m5 for shapeA (default)", "the device summary of m5"] and "403" in res["not_sent"][0]["why"]
+    assert far.reg.host_profiles("m5") == {} and far.posts == 2 and any("2 not taken by the tracker" in s for s in said)
+    rows = copy.count()
+    res = mirror.upload(local, copy, ["m5"], log=said.append)                              # the second try: asked again, not written again
+    assert res["hosts"]["m5"]["not_sent"] == 2 and res["hosts"]["m5"]["profiles"] == 0 and copy.count() == rows and far.posts == 4
+    assert copy.host_profiles("m5")[("shapeA", "default")]["decode_ms"] == 9.0             # this machine still plans with its own record
+    far.refuse = None
+    res = mirror.upload(local, copy, ["m5"], log=said.append)
+    assert res["sent_again"] == 2 and res["not_sent"] == [] and res["hosts"]["m5"] == {"profiles": 0, "summary": False, "inventory": False, "kept": 1, "not_sent": 0}
+    assert far.reg.host_profiles("m5")[("shapeA", "default")]["decode_ms"] == 9.0 and far.reg.device_summary("m5")["gemm_gflops"] == 400.0
+    _, second, _ = far_copy(tmp_path, "second", far=far)                                    # another operator's empty copy gets the record
+    assert second.host_profiles("m5")[("shapeA", "default")]["decode_ms"] == 9.0
+    assert mirror.upload(local, copy, ["m5"], log=said.append)["hosts"]["m5"]["kept"] == 1 and far.posts == 6     # nothing is sent a second time
+
+
+def test_h8_a_row_the_tracker_has_not_taken_is_the_newest_here_until_it_takes_it(tmp_path):
+    far, copy, _ = far_copy(tmp_path, refuse="503 busy")
+    copy.put_link("m5", "lior", {"rtt_ms": 20.0, "mb_per_s": 3.0, "time": time.time()}, path="relay", source="request")
+    far.reg._put("link", "m5", "lior|relay", {"rtt_ms": 77.0, "time": 5.0}, "agent@x")     # another writer's row reaches the tracker meanwhile
+    assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 20.0 and len(copy.not_sent) == 1
+    again = Mirror(copy.path, ("127.0.0.1", 50080), client=far, gap_s=0.0)                 # the list of what waits is in the file, not in the process
+    assert [x["why"] for x in again.not_sent] == ["not sent yet"]
+    far.refuse = None
+    assert again.pull(force=True)["sent_again"] == 1 and again.not_sent == []
+    assert far.reg.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 20.0          # now the newest for everyone
+    assert again.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["relay"]["rtt_ms"] == 20.0
+
+
+def test_the_copy_is_a_file_for_its_owner_alone(tmp_path):
+    import os
+    import stat
+    _, copy, _ = far_copy(tmp_path)
+    assert stat.S_IMODE(os.stat(copy.path).st_mode) == 0o600

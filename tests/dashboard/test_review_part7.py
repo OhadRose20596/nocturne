@@ -100,3 +100,36 @@ def test_h5_the_run_of_a_plan_keeps_the_tracker_when_a_candidate_that_did_not_wi
     jobs = plan_of(monkeypatch, tmp_path, ["m5", "air"], ["m5"])                # no candidate behind an agent: a LAN run, as before
     b = jobs.build({"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, str(peers), now=3, view=View())
     assert "--tracker" not in b["argv"] and b["net"] is False and b["argv"][b["argv"].index("--registry") + 1] == View.registry
+
+
+# ---- H8: the plan says what went to the tracker and what the tracker did not take; H7: and what the copy does not hold ---
+def test_h8_the_plan_says_what_the_tracker_did_not_take_and_what_the_copy_does_not_hold():
+    sent = {"hosts": {"m5": {"profiles": 2, "summary": True, "inventory": False, "kept": 1, "not_sent": 0}, "gtx": {"profiles": 0}}, "not_sent": []}
+    assert planner.registry_note(sent, {}) == "the tracker's registry; m5: 2 profiles sent to the tracker"
+    left = [{"what": "profile m5 shapeA", "why": "HTTP 500"}, {"what": "device m5", "why": "HTTP 500"}]
+    note = planner.registry_note({"hosts": {"m5": {"profiles": 0}}, "not_sent": left}, {})
+    assert "profiles sent" not in note and "2 record(s) of this machine were not taken by the tracker and are sent again at the next read (profile m5 shapeA: HTTP 500)" in note
+    assert "1 record(s)" in planner.registry_note({"hosts": {}, "not_sent": left}, {"not_sent": left[1:]})            # what the read after it still holds
+    note = planner.registry_note({"hosts": {}, "not_sent": []}, {"cut": ["lior", "air"], "reset": True})
+    assert "the copy does not hold the whole history of lior, air" in note and "the tracker holds another registry than before" in note
+
+
+def test_h8_a_plan_sends_the_records_of_its_own_hosts_only(tmp_path):
+    from nocturne.dashboard.trackerview import TrackerView
+
+    from ..tracker.util import TrackerThread
+    peers = tmp_path / "peers.yaml"
+    peers.write_text("peers:\n  m5: {host: m5.local, ssh: null, bind: 192.168.1.5, backend: metal, mem_gb: 24}\n"
+                     "  gtx: {host: gtx.local, ssh: gtx, bind: 192.168.1.7, backend: cuda, mem_gb: 8}\n")
+    local = Registry(str(tmp_path / "local.sqlite"))
+    for h in ("m5", "gtx"):
+        local.put_profile(h, "shapeA", "default", {"host": h, "decode_ms": 9.0, "time": 2000.0}, source="enroll")
+    tt = TrackerThread(tmp_path, gone_s=30.0)
+    try:
+        view = TrackerView(("127.0.0.1", tt.port), str(peers), str(tmp_path / "copy.sqlite"), own_code={"engine": "e", "net": "n", "compute": "c"})
+        res = view.upload_own(local.path, hosts=["m5", "lior"])
+        assert list(res["hosts"]) == ["m5"] and res["hosts"]["m5"]["profiles"] == 1 and res["not_sent"] == []
+        assert list(tt.st.reg.host_profiles("m5")) == [("shapeA", "default")] and tt.st.reg.host_profiles("gtx") == {}
+        assert sorted(view.upload_own(local.path)["hosts"]) == ["gtx", "m5"] and list(tt.st.reg.host_profiles("gtx")) == [("shapeA", "default")]
+    finally:
+        tt.stop()

@@ -191,14 +191,15 @@ class TrackerView:
         """Read what is new in the tracker's registry now (before a plan, a run, a join)."""
         return self.reg.pull(force=True) if isinstance(self.reg, mirror.Mirror) else {"rows": 0, "error": None}
 
-    def upload_own(self, local_path: str | None = None, log=lambda *x: None) -> dict:
+    def upload_own(self, local_path: str | None = None, log=lambda *x: None, hosts=None) -> dict:
         """The records of the operator's own hosts (this machine and its ssh hosts) from the local registry to the
-        tracker, so that the tracker's registry is the one source. Nothing without the right to give orders."""
+        tracker, so that the tracker's registry is the one source. hosts: only these of them (the hosts of a plan); None: all.
+        Nothing without the right to give orders."""
         from ..registry.store import DEFAULT_PATH
         local = os.path.expanduser(local_path or DEFAULT_PATH)
         if not isinstance(self.reg, mirror.Mirror) or not self.can_order() or not os.path.exists(local) or os.path.samefile(local, self.reg.path):
             return {"hosts": {}, "not_sent": []}
-        own = [n for n, p in load_peers(self.peers_path)["peers"].items() if not p.get("agent")]
+        own = [n for n, p in load_peers(self.peers_path)["peers"].items() if not p.get("agent") and (hosts is None or n in hosts)]
         return mirror.upload(Registry(local), self.reg, own, log)
 
     # ---- what the Workers page adds per host -------------------------------------------------------------------------

@@ -463,7 +463,10 @@ Since ADR-011 the agents and the link prober write the registry of the tracker's
 
 - `nocturne/registry/mirror.py`, class `Mirror`: the interface of the local store over a local SQLite file, `~/.nocturne/registry_of_tracker_<12 hex>.sqlite`. The 12 hex digits are a hash of the tracker's address, so the file name holds no address.
 - A read first pulls the rows the copy does not hold, at most once in 2 s, through the GET routes of section 13.6. It reads the hosts the tracker lists, the hosts the copy already holds, and the hosts the caller asks for. After a tracker that did not answer it waits 30 s and reads the copy as it is.
-- A profile, a device summary or a link written here goes to the tracker too, with the operator key.
+- The copy keeps the tracker's order of rows. The tracker picks the newest row of a key by its order of arrival (the row id), and the copy inserts what it reads in that order. The time a row carries decides nothing.
+- The copy notes which of its rows is which row of the tracker (table `remote`). The rows of a host are read in pages (`before=<row id>`) back to the last row the copy read.
+- Another registry at the same address is seen in two ways. The tracker names a generation, a random value written when a registry file is created, and the copy compares it. And the last row the copy read of a host must still be there, with the same content. When either fails, every row read from the tracker is dropped and the registry is read again. Rows written only on this machine stay.
+- A profile, a device summary or a link written here goes to the tracker too, with the operator key. Until the tracker takes it, the row waits (table `waiting`): it is the newest of its key here, it is sent again before every later read (after a failure not before 30 s, unless the read was asked for by name), and it is counted as not sent. `upload` counts a record as sent only when the tracker took it, and a plan in the dashboard says how many were not taken and why.
 - `open_registry` gives the plain local file on the tracker host and the copy on any other machine. `plan --auto` and `hybrid_run --auto` open the registry through it, and a run writes its observation there.
 
 ```bash
@@ -471,7 +474,7 @@ python -m nocturne.registry mirror --tracker HOST:PORT                  # pull, 
 python -m nocturne.registry mirror --tracker HOST:PORT --upload m5      # also send the profiles of a local host to the tracker
 ```
 
-Limits. The tracker has no route that takes the inventory of an ssh host of the operator, a request probe, a run observation or a shape. Those rows stay in the copy. The tracker gives at most 500 rows of a host, so the first pull of a host with more is cut, and the log names it. The copy holds the addresses the tracker saw: it is private, as the registry is. A row sent up is pulled back once, so the copy holds it twice; both are the same row and the newest wins as before.
+Limits. The tracker has no route that takes the inventory of an ssh host of the operator, a request probe, a run observation or a shape. Those rows stay in the copy. A tracker that runs the code from before the review of part 7 gives the newest 500 rows of a host, no page before them and no generation. Against it a host with more rows is listed as cut: the log and the plan name it, and it is read whole again at every pull until the tracker pages. The copy holds the addresses the tracker saw: it is private, as the registry is, and its file is readable by its owner alone (mode 0600). A row sent up is pulled back once, so the copy holds it twice; both are the same row. A copy file written by the older code holds rows with no note of their origin: they count as rows of this machine, and the tracker's rows, read again after them, win.
 
 ## 14. The share factor (session 14, B6)
 

@@ -4,6 +4,7 @@ newest valid row of a key. One write is one transaction; two processes may write
 Pure Python and sqlite3. The stale rules are in freshness.py."""
 import json
 import os
+import secrets
 import sqlite3
 import time
 
@@ -40,6 +41,7 @@ class Registry:
                        "host TEXT NOT NULL, key TEXT NOT NULL, source TEXT NOT NULL, valid INTEGER NOT NULL, note TEXT, body TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS rows_key ON rows (kind, host, key, id)")
             db.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
+            db.execute("INSERT OR IGNORE INTO meta VALUES ('generation', ?)", (secrets.token_hex(8),))
             have = int(db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0])
         if have != SCHEMA:
             raise RuntimeError(f"{self.path}: registry schema {have}, this code reads schema {SCHEMA}")
@@ -281,12 +283,22 @@ class Registry:
             db.close()
         return sorted(r[0] for r in rows)
 
-    def history(self, host: str, limit: int = 500) -> list:
-        """Every row of a host, valid or not, newest first. A link row is listed under its first host."""
+    def generation(self) -> str:
+        """The name this file got when it was made. A copy of the registry on another machine (mirror.py) sees by it
+        that the file it was read from was replaced by another one."""
         db = self._db()
         try:
-            rows = db.execute("SELECT id, t, kind, key, source, valid, note, body FROM rows WHERE host=? ORDER BY id DESC LIMIT ?",
-                              (host, int(limit))).fetchall()
+            return db.execute("SELECT value FROM meta WHERE key='generation'").fetchone()[0]
+        finally:
+            db.close()
+
+    def history(self, host: str, limit: int = 500, before: int | None = None) -> list:
+        """Every row of a host, valid or not, newest first. A link row is listed under its first host.
+        before: only the rows older than this row id, so a reader can page back through a long history."""
+        db = self._db()
+        try:
+            rows = db.execute("SELECT id, t, kind, key, source, valid, note, body FROM rows WHERE host=? AND id < ? ORDER BY id DESC LIMIT ?",
+                              (host, int(before) if before is not None else 1 << 62, int(limit))).fetchall()
         finally:
             db.close()
         return [{"id": i, "t": t, "kind": k, "key": key, "source": s, "valid": bool(v), "note": n, "body": json.loads(b)}

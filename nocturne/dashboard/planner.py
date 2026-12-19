@@ -124,6 +124,20 @@ def via_tracker(hosts: list, view) -> list:
     return ["--registry", view.registry] + (["--tracker", view.text] if behind else [])
 
 
+def registry_note(sent: dict, got: dict) -> str:
+    """What the plan says about the tracker's registry: what went to the tracker, what it did not take, and which hosts
+    the copy does not hold whole. Pure."""
+    note = "the tracker's registry" + "".join(f"; {h}: {x['profiles']} profiles sent to the tracker" for h, x in sent["hosts"].items() if x["profiles"])
+    left = got.get("not_sent") or sent.get("not_sent") or []
+    if left:
+        note += f"; {len(left)} record(s) of this machine were not taken by the tracker and are sent again at the next read ({left[0]['what']}: {left[0]['why']})"
+    if got.get("cut"):
+        note += f"; the copy does not hold the whole history of {', '.join(got['cut'])} (the tracker gave only its newest rows)"
+    if got.get("reset"):
+        note += "; the tracker holds another registry than before, and the copy was read again from it"
+    return note
+
+
 def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan, view=None) -> dict:
     """Ask the partition planner for one model on the ticked machines. Returns the table, the choice and a plan id; a
     run started with that id plans again from the same request, the cached compute profiles and the same link numbers.
@@ -139,11 +153,11 @@ def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, 
         if busy:
             raise JobError(f"run {busy[0]['run_id']} is in flight; a plan probes the links and may time the machines that run is measuring. Plan when it has ended")
         if view is not None:
-            sent = view.upload_own()
+            sent = view.upload_own(hosts=v["hosts"])            # the records of the hosts of this plan, not of every ssh host of peers.yaml
             got = view.refresh()
             if got.get("error"):
                 raise JobError(f"the tracker's registry could not be read ({got['error']}); the plan would rest on the copy of {view.reg.age_text()}. Plan when the tracker answers")
-            note = "the tracker's registry" + "".join(f"; {h}: {x['profiles']} profiles sent to the tracker" for h, x in sent["hosts"].items() if x["profiles"])
+            note = registry_note(sent, got)
         out = _decide(v, peers_path, run, extra)
         if note and isinstance(out, dict):
             out["registry_note"] = note

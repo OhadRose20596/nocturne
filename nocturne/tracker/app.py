@@ -482,11 +482,12 @@ def build_app(st: State) -> FastAPI:
     async def reg_state(host: str | None = None):
         """Every host of the registry with the state of its records: fresh, stale with the rule, or missing."""
         from ..registry.__main__ import badge, state_rows
-        return {"hosts": [dict(r, badge=badge(r)) for r in state_rows(st.reg, [_host(host)] if host else None)], "tracker_time": time.time()}
+        return {"hosts": [dict(r, badge=badge(r)) for r in state_rows(st.reg, [_host(host)] if host else None)], "tracker_time": time.time(),
+                "generation": st.reg.generation()}
 
     @app.get("/api/registry/history/{host}")
-    async def reg_history(host: str, limit: int = 100):
-        return {"host": host, "rows": st.reg.history(host, min(max(limit, 1), 500))}
+    async def reg_history(host: str, limit: int = 100, before: int | None = None):
+        return {"host": host, "rows": st.reg.history(host, min(max(limit, 1), 500), before)}
 
     @app.get("/healthz")
     async def healthz():

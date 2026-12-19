@@ -1,11 +1,13 @@
 """The tracker's registry, read from another machine (ADR-011; docs/PLANNER.md section 13.11).
 The registry of the tracker is the one source. An operator that does not sit on the tracker host keeps a copy of it in
 a local SQLite file, behind the interface of the local store: `Mirror`. A read first pulls the rows the copy does not
-hold yet (at most once in GAP_S). A profile, a device summary or a link written here goes to the tracker too.
+hold yet (at most once in GAP_S), in the tracker's order. A profile, a device summary or a link written here goes to
+the tracker too; one the tracker did not take waits in the copy, is the newest of its key here, and is sent again.
 The tracker has no way to take an inventory of an ssh host of the operator, a request probe, a run observation or a
 shape: those rows stay in the copy. The copy holds the addresses the tracker saw. It is private, as the registry is.
 python -m nocturne.registry mirror --tracker HOST:PORT [--upload HOST,...]"""
 import hashlib
+import json
 import os
 import threading
 import time
@@ -32,7 +34,9 @@ class Mirror(Registry):
     def __init__(self, path: str, tracker: tuple, client=None, gap_s: float = GAP_S, log=None, clock=time.time):
         super().__init__(path)
         self.tracker, self.gap_s, self.log, self.clock = tuple(tracker), gap_s, log or (lambda *x: None), clock
-        self._tr, self._t_pull, self._t_fail, self.last_error, self.not_sent = client, None, None, None, []
+        self._tr, self._t_pull, self._t_fail, self._t_flush, self.last_error = client, None, None, None, None
+        self._why: dict = {}            # row of this copy -> why the tracker did not take it, as last said
+        self._taken: set = set()        # rows the tracker took in this process
         self._pulling = threading.Lock()
         self.ask: set = set()           # hosts to read beside those the tracker lists: one with link rows only is not in its list
         have = self._meta("mirror_of")
@@ -42,6 +46,15 @@ class Mirror(Registry):
             self._meta("mirror_of", tag(tracker))
         elif have != tag(tracker):
             raise RuntimeError(f"{self.path} is the copy of another tracker's registry: one file per tracker")
+        db = self._db()
+        try:
+            with db:                    # remote: which row of the copy is which row of the tracker. waiting: written here, not yet taken there
+                db.execute("CREATE TABLE IF NOT EXISTS remote (row INTEGER PRIMARY KEY, host TEXT NOT NULL, rid INTEGER NOT NULL)")
+                db.execute("CREATE INDEX IF NOT EXISTS remote_host ON remote (host, rid)")
+                db.execute("CREATE TABLE IF NOT EXISTS waiting (row INTEGER PRIMARY KEY, what TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL)")
+        finally:
+            db.close()
+        private(self.path)
 
     def _meta(self, key: str, value: str | None = None):
         db = self._db()
@@ -62,9 +75,13 @@ class Mirror(Registry):
 
     # ---- the tracker to the copy -------------------------------------------------------------------------------------
     def pull(self, force: bool = False) -> dict:
-        """Every row of the tracker's registry the copy does not hold, oldest first, with its time, source and validity.
-        A row older than what the copy holds for its key is left out: a newer local probe stays the newest.
-        A tracker that does not answer is said (last_error) and the copy serves what it has."""
+        """Every row of the tracker's registry the copy does not hold, in the tracker's own order (its row ids), with its
+        time, source and validity. The tracker picks the newest row of a key by its order of arrival, and so does the
+        copy: the time a row carries decides nothing. The rows of a host are read in pages back to the last row the copy
+        holds. When that row is gone or is another row, or the tracker names another generation, the address holds
+        another registry: what was read from it before is dropped and it is read again. A host whose history could not
+        be read whole (a tracker with older code gives the newest 500 rows and no page before them) stays listed in
+        `cut` until a later read repairs it. A tracker that does not answer is said (last_error) and the copy serves."""
         now = self.clock()
         if not force and ((self._t_pull is not None and now - self._t_pull < self.gap_s)
                           or (self._t_fail is not None and now - self._t_fail < BACKOFF_S)):
@@ -72,37 +89,56 @@ class Mirror(Registry):
         if not self._pulling.acquire(blocking=force):       # another thread reads the tracker now: this read serves the copy as it is
             return {"rows": 0, "skipped": True, "error": self.last_error}
         try:
-            return self._pull()
+            return self._pull(force)
         finally:
             self._pulling.release()
 
-    def _pull(self) -> dict:
-        t0, added, short = time.time(), 0, []
+    def _pull(self, force: bool = False) -> dict:
+        t0, added, reset = time.time(), 0, None
         try:
             tr = self.client()
-            names = [r["host"] for r in tr.call("GET", "/api/registry/state")["hosts"]]
+            resent = self._flush(tr, force)
+            state = tr.call("GET", "/api/registry/state")
+            names, gen = [r["host"] for r in state["hosts"]], state.get("generation")
             db = self._db()
             try:
-                seen = {r[0] for r in db.execute("SELECT DISTINCT host FROM rows")}
-                for h in sorted(set(names) | seen | self.ask | {CATALOG}):
-                    limit = NEXT if h in seen else FIRST
-                    while True:
-                        rows = tr.call("GET", f"/api/registry/history/{h}", params={"limit": limit})["rows"]
-                        new = [r for r in rows if not self._has(db, h, r)]
-                        if len(new) < len(rows) or len(rows) < limit or limit >= FIRST:
+                was = _get(db, "tracker_generation")
+                if gen and was and gen != was:
+                    reset = "the tracker names another registry"
+                    self._drop(db)
+                cut = set(json.loads(_get(db, "cut") or "[]")) if not reset else set()
+                for attempt in (0, 1):
+                    seen = {r[0] for r in db.execute("SELECT DISTINCT host FROM rows")}
+                    got, again = {}, None
+                    for h in sorted(set(names) | seen | self.ask | {CATALOG}):
+                        if h in cut:            # a history with a hole: read whole again, in order
+                            with db:
+                                db.execute("DELETE FROM rows WHERE id IN (SELECT row FROM remote WHERE host=?)", (h,))
+                                db.execute("DELETE FROM remote WHERE host=?", (h,))
+                        rows, whole, other = self._fetch(tr, db, h)
+                        if other:
+                            again = f"the last row read of {h} is no longer there"
                             break
-                        limit = FIRST               # nothing of this page is known: the copy fell behind, read the most the tracker gives
-                    if len(new) == len(rows) == FIRST:
-                        short.append(h)
-                    with db:
-                        for r in sorted(new, key=lambda r: r["id"]):
-                            newest = db.execute("SELECT MAX(t) FROM rows WHERE kind=? AND host=? AND key=? AND valid=1", (r["kind"], h, r["key"])).fetchone()[0]
-                            if r["valid"] and newest is not None and newest > r["t"]:
-                                continue
-                            db.execute("INSERT INTO rows (t, kind, host, key, source, valid, note, body) VALUES (?,?,?,?,?,?,?,?)",
-                                       (float(r["t"]), r["kind"], h, r["key"], str(r["source"]), int(bool(r["valid"])), r.get("note"),
-                                        _dump(r["body"])))
+                        got[h] = rows
+                        cut = (cut - {h}) if whole else (cut | {h})
+                    if again is None:
+                        break
+                    if attempt:
+                        raise RuntimeError(f"the tracker's registry changed while it was read ({again})")
+                    reset = again
+                    self._drop(db)
+                    cut = set()
+                with db:
+                    for h, rows in got.items():
+                        for r in rows:
+                            cur = db.execute("INSERT INTO rows (t, kind, host, key, source, valid, note, body) VALUES (?,?,?,?,?,?,?,?)",
+                                             (float(r["t"]), r["kind"], h, r["key"], str(r["source"]), int(bool(r["valid"])), r.get("note"), _dump(r["body"])))
+                            db.execute("INSERT INTO remote VALUES (?,?,?)", (cur.lastrowid, h, int(r["id"])))
                             added += 1
+                    _set(db, "cut", json.dumps(sorted(cut)))
+                    if gen:
+                        _set(db, "tracker_generation", gen)
+                    _set(db, "pulled_at", repr(time.time()))
             finally:
                 db.close()
         except Exception as e:      # noqa: BLE001 - a tracker that is off: the plan reads the copy and says so
@@ -110,15 +146,45 @@ class Mirror(Registry):
             self.log(f"[registry] the tracker's registry was not read ({self.last_error}); the copy of {self.age_text()} serves")
             return {"rows": 0, "error": self.last_error, "s": time.time() - t0}
         self._t_pull, self._t_fail, self.last_error = self.clock(), None, None
-        self._meta("pulled_at", repr(time.time()))
-        if short:
-            self.log(f"[registry] {', '.join(short)}: more than {FIRST} rows at the tracker; the copy holds the newest {FIRST}")
-        return {"rows": added, "hosts": names, "error": None, "s": time.time() - t0, "cut": short}
+        if reset:
+            self.log(f"[registry] the tracker at this address holds another registry than the copy was read from ({reset}): "
+                     f"the rows read from it before were dropped and it was read again")
+        if cut:
+            self.log(f"[registry] {', '.join(sorted(cut))}: the tracker gave only the newest {FIRST} rows and no page before them (it runs older code); "
+                     f"the copy does not hold the whole history of these hosts")
+        return {"rows": added, "hosts": names, "error": None, "s": time.time() - t0, "cut": sorted(cut), "reset": reset, "not_sent": self.not_sent, "sent_again": resent}
+
+    def _fetch(self, tr, db, h: str) -> tuple:
+        """(the rows of host h the copy does not hold, oldest first; was the history read back to the last row held;
+        is that row gone or another row). The tracker never removes a row, so a missing one means another registry."""
+        top = db.execute("SELECT MAX(rid) FROM remote WHERE host=?", (h,)).fetchone()[0]
+        mark = None
+        if top is not None:
+            mark = db.execute("SELECT r.t, r.kind, r.key, r.source, r.body FROM rows r JOIN remote m ON m.row = r.id WHERE m.host=? AND m.rid=?", (h, top)).fetchone()
+        rows, before, limit = [], None, NEXT if top is not None else FIRST
+        while True:
+            page = tr.call("GET", f"/api/registry/history/{h}", params={"limit": limit} | ({"before": before} if before is not None else {}))["rows"]
+            if before is not None and page and int(page[0]["id"]) >= before:        # the tracker does not know `before`: no page behind the newest
+                return sorted(rows, key=lambda r: r["id"]), False, False
+            for r in page:
+                if top is not None and int(r["id"]) <= top:
+                    same = int(r["id"]) == top and mark is not None and (float(r["t"]), r["kind"], r["key"], str(r["source"]), _dump(r["body"])) == tuple(mark)
+                    return sorted(rows, key=lambda r: r["id"]), True, not same
+                rows.append(r)
+            if len(page) < limit:
+                return sorted(rows, key=lambda r: r["id"]), True, top is not None
+            before, limit = int(page[-1]["id"]), FIRST
 
     @staticmethod
-    def _has(db, host: str, r: dict) -> bool:
-        return db.execute("SELECT 1 FROM rows WHERE kind=? AND host=? AND key=? AND t=? AND source=? LIMIT 1",
-                          (r["kind"], host, r["key"], float(r["t"]), str(r["source"]))).fetchone() is not None
+    def _drop(db) -> None:
+        with db:
+            db.execute("DELETE FROM rows WHERE id IN (SELECT row FROM remote)")
+            db.execute("DELETE FROM remote")
+            db.execute("DELETE FROM meta WHERE key IN ('cut', 'tracker_generation')")
+
+    def incomplete(self) -> list:
+        """The hosts whose history the copy does not hold whole (the last read could not page behind the newest rows)."""
+        return json.loads(self._meta("cut") or "[]")
 
     def pulled_at(self) -> float | None:
         v = self._meta("pulled_at")
@@ -129,39 +195,151 @@ class Mirror(Registry):
         return "never" if t is None else f"{max(0.0, time.time() - t):.0f} s ago"
 
     def _newest(self, kind: str, hosts=None, key_like: str | None = None) -> list:
+        """The newest valid row per key, as the tracker orders them; a row written here that the tracker has not taken
+        yet stays the newest of its key until it takes it."""
         self.pull()
-        return super()._newest(kind, hosts, key_like)
+        out = super()._newest(kind, hosts, key_like)
+        if kind not in PUSHED:
+            return out
+        ahead = self._rows("waiting", kind, hosts, key_like)
+        if not ahead:
+            return out
+        by = {(r["host"], r["key"]): r for r in out}
+        by.update({(r["host"], r["key"]): r for r in ahead})
+        return [by[k] for k in sorted(by)]
+
+    def _rows(self, table: str, kind: str, hosts=None, key_like: str | None = None) -> list:
+        """The valid rows of a kind that are in `remote` (the tracker holds them) or in `waiting`, oldest first."""
+        if hosts is not None and not list(hosts):
+            return []
+        q = f"SELECT r.id, r.t, r.host, r.key, r.source, r.body FROM rows r JOIN {table} m ON m.row = r.id WHERE r.kind=? AND r.valid=1"
+        args: list = [kind]
+        if hosts is not None:
+            q += " AND r.host IN (%s)" % ",".join("?" * len(list(hosts)))
+            args += list(hosts)
+        if key_like is not None:
+            q += " AND r.key LIKE ? ESCAPE '\\'"
+            args.append(key_like)
+        db = self._db()
+        try:
+            rows = db.execute(q + (" ORDER BY m.rid, r.id" if table == "remote" else " ORDER BY r.id"), args).fetchall()
+        finally:
+            db.close()
+        return [{"id": i, "t": t, "host": h, "key": k, "source": s_, "body": json.loads(b_)} for i, t, h, k, s_, b_ in rows]
+
+    def at_tracker(self, kind: str, hosts=None) -> dict:
+        """{(host, key): the newest valid row the tracker holds}, by what was read from it. A row written here is not one of them before it came back in a read."""
+        return {(r["host"], r["key"]): r for r in self._rows("remote", kind, hosts)}
+
+    def waits(self, kind: str, hosts=None) -> dict:
+        """{(host, key): the newest row written here that the tracker has not taken}."""
+        return {(r["host"], r["key"]): r for r in self._rows("waiting", kind, hosts)}
+
+    def taken(self, row: int) -> bool:
+        """Did the tracker take this row, written here in this process."""
+        return row in self._taken
+
+    @property
+    def not_sent(self) -> list:
+        """What was written here and the tracker has not taken, with the reason of the last try."""
+        db = self._db()
+        try:
+            rows = db.execute("SELECT row, what FROM waiting ORDER BY row").fetchall()
+        finally:
+            db.close()
+        return [{"what": what, "why": self._why.get(row, "not sent yet")} for row, what in rows]
 
     # ---- the copy to the tracker -------------------------------------------------------------------------------------
-    def _send(self, what: str, path: str, body: dict) -> None:
+    def _send(self, row: int, what: str, path: str, body: dict) -> bool:
+        db = self._db()
         try:
-            self.client().call("POST", path, json=body)
-        except Exception as e:      # noqa: BLE001 - the row is in the copy; the tracker did not take it, and that is said
-            self.not_sent.append({"what": what, "why": f"{type(e).__name__}: {str(e)[-200:]}"})
-            self.log(f"[registry] {what}: written to the copy, not to the tracker ({self.not_sent[-1]['why']})")
+            with db:
+                db.execute("INSERT OR REPLACE INTO waiting VALUES (?,?,?,?)", (row, what, path, _dump(body)))
+        finally:
+            db.close()
+        return self._post(self.client(), row, what, path, body)
+
+    def _post(self, tr, row: int, what: str, path: str, body: dict) -> bool:
+        try:
+            tr.call("POST", path, json=body)
+        except Exception as e:      # noqa: BLE001 - the row is in the copy and waits; the tracker did not take it, and that is said
+            why = f"{type(e).__name__}: {str(e)[-200:]}"
+            if self._why.get(row) != why:
+                self.log(f"[registry] {what}: written to the copy, not to the tracker ({why}); it is sent again at a later read")
+            self._why[row] = why
+            self._t_flush = self.clock()
+            return False
+        db = self._db()
+        try:
+            with db:
+                db.execute("DELETE FROM waiting WHERE row=?", (row,))
+        finally:
+            db.close()
+        self._why.pop(row, None)
+        self._taken.add(row)
+        return True
+
+    def _flush(self, tr, force: bool = False) -> int:
+        """Send again what the tracker has not taken, oldest first, and return how many it took. One that fails does not
+        hold the next. After a failure the next try waits BACKOFF_S, unless the read was asked for by name (force)."""
+        now = self.clock()
+        if not force and self._t_flush is not None and now - self._t_flush < BACKOFF_S:
+            return 0
+        db = self._db()
+        try:
+            rows = db.execute("SELECT row, what, path, body FROM waiting ORDER BY row").fetchall()
+        finally:
+            db.close()
+        ok, n = True, 0
+        for row, what, path, body in rows:
+            if self._post(tr, row, what, path, json.loads(body)):
+                n += 1
+                continue
+            ok = False
+            if "does not answer" in self._why.get(row, ""):         # the next row fares the same
+                break
+        self._t_flush = None if ok else now
+        return n
 
     def put_profile(self, host: str, shape_key: str, mode: str, profile: dict, source: str = "agent", **kw) -> int:
         rid = super().put_profile(host, shape_key, mode, profile, source, **kw)
         if kw.get("valid", True) and not freshness.contradictions(profile):      # a row written not valid stays here
-            self._send(f"the profile of {host} for {shape_key} ({mode})", "/api/registry/profile",
+            self._send(rid, f"the profile of {host} for {shape_key} ({mode})", "/api/registry/profile",
                        {"host": host, "shape_key": shape_key, "mode": mode, "profile": _body(profile)})
         return rid
 
     def put_device_summary(self, host: str, summary: dict, source: str = "agent", **kw) -> int:
         rid = super().put_device_summary(host, summary, source, **kw)
         if kw.get("valid", True):
-            self._send(f"the device summary of {host}", "/api/registry/device", {"host": host, "summary": _body(summary)})
+            self._send(rid, f"the device summary of {host}", "/api/registry/device", {"host": host, "summary": _body(summary)})
         return rid
 
     def put_link(self, a: str, b: str, link: dict, path: str = "lan", source: str = "agent", **kw) -> int:
         rid = super().put_link(a, b, link, path, source, **kw)
         if kw.get("valid", True):
-            self._send(f"the {path} link {a} -> {b}", "/api/registry/link", {"a": a, "b": b, "path": path, "link": _body(link)})
+            self._send(rid, f"the {path} link {a} -> {b}", "/api/registry/link", {"a": a, "b": b, "path": path, "link": _body(link)})
         return rid
 
 
+def _get(db, key: str):
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _set(db, key: str, value: str) -> None:
+    db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+
+
+def private(path: str) -> None:
+    """The copy holds the addresses the tracker saw: the file and SQLite's side files are for their owner alone."""
+    for f in (path, path + "-wal", path + "-shm"):
+        try:
+            os.chmod(f, 0o600)
+        except OSError:
+            pass
+
+
 def _dump(body: dict) -> str:
-    import json
     return json.dumps(body, sort_keys=True)
 
 
@@ -237,31 +415,44 @@ def observation_path(registry: str | None, tracker: str | None) -> str | None:
 
 def upload(local: Registry, copy: Mirror, hosts: list, log=print, now: float | None = None) -> dict:
     """The records of the operator's own hosts (ssh hosts and this machine, measured into the local registry) go to the
-    tracker: every profile and the device summary the tracker does not hold as new. The inventory and the last probe
+    tracker: every profile and the device summary that are newer than what the tracker holds. What the tracker holds is
+    what was read from it, never what this copy wrote: a record the tracker did not take is counted as not sent, waits
+    in the copy, and is sent again by the next read (it is not written a second time). The inventory and the last probe
     go to the copy alone (the tracker takes an inventory only from an agent). Returns what was sent per host."""
-    copy.pull(force=True)
+    again = copy.pull(force=True).get("sent_again") or 0
     out = {}
+    when = lambda r: freshness.measured_at(dict(r["body"], _t=r["t"]))     # noqa: E731
     for h in hosts:
-        sent = {"profiles": 0, "summary": False, "inventory": False, "kept": 0}
+        sent = {"profiles": 0, "summary": False, "inventory": False, "kept": 0, "not_sent": 0}
         inv = Registry._newest(local, "host", [h])
         mine = Registry._newest(copy, "host", [h])
         if inv and (not mine or mine[0]["t"] < inv[0]["t"]):
             copy._put("host", h, "", inv[0]["body"], inv[0]["source"], t=inv[0]["t"])
             sent["inventory"] = True
-        have = {r["key"]: freshness.measured_at(dict(r["body"], _t=r["t"])) for r in Registry._newest(copy, "profile", [h])}
-        for r in Registry._newest(local, "profile", [h]):
-            t = freshness.measured_at(dict(r["body"], _t=r["t"]))
-            if r["key"] in have and have[r["key"]] is not None and t is not None and have[r["key"]] >= t:
-                sent["kept"] += 1
-                continue
-            key, _, mode = r["key"].rpartition("|")
-            copy.put_profile(h, key, mode, r["body"], source=r["source"])
-            sent["profiles"] += 1
-        dev, there = Registry._newest(local, "device", [h]), Registry._newest(copy, "device", [h])
-        if dev and (not there or (freshness.measured_at(dict(there[0]["body"], _t=there[0]["t"])) or 0) < (freshness.measured_at(dict(dev[0]["body"], _t=dev[0]["t"])) or 0)):
-            copy.put_device_summary(h, dev[0]["body"], source=dev[0]["source"])
-            sent["summary"] = True
+        for kind in ("profile", "device"):
+            have = {k[1]: when(r) for k, r in copy.at_tracker(kind, [h]).items()}
+            waits = {k[1]: when(r) for k, r in copy.waits(kind, [h]).items()}
+            for r in Registry._newest(local, kind, [h]):
+                t = when(r)
+                if r["key"] in have and (have[r["key"]] or 0) >= (t or 0) and (kind == "device" or (have[r["key"]] is not None and t is not None)):
+                    sent["kept"] += kind == "profile"
+                    continue
+                if r["key"] in waits and (waits[r["key"]] or 0) >= (t or 0):       # written here before, the tracker did not take it: the read above tried again
+                    sent["not_sent"] += 1
+                    continue
+                if kind == "profile":
+                    key, _, mode = r["key"].rpartition("|")
+                    row = copy.put_profile(h, key, mode, r["body"], source=r["source"])
+                else:
+                    row = copy.put_device_summary(h, r["body"], source=r["source"])
+                if not copy.taken(row):
+                    sent["not_sent"] += 1
+                elif kind == "profile":
+                    sent["profiles"] += 1
+                else:
+                    sent["summary"] = True
         out[h] = sent
         log(f"[registry] {h}: {sent['profiles']} profiles sent, {sent['kept']} already at the tracker"
-            + (", the device summary sent" if sent["summary"] else "") + (", the inventory to the copy" if sent["inventory"] else ""))
-    return {"hosts": out, "not_sent": list(copy.not_sent)}
+            + (", the device summary sent" if sent["summary"] else "") + (", the inventory to the copy" if sent["inventory"] else "")
+            + (f", {sent['not_sent']} not taken by the tracker" if sent["not_sent"] else ""))
+    return {"hosts": out, "not_sent": copy.not_sent, "sent_again": again}
