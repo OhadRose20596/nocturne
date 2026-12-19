@@ -380,3 +380,105 @@ Hashes after the part, equal on the M5 and the Air: engine `1ef69edc03ea`, compu
 - `plan --auto` in this layout (the registry is on the tracker's machine) was not rehearsed.
 - The mapped and reverse steps were not used: `--paths relay` only. No router was asked for a mapping.
 - No mutation check and no Codex review of the operator key code.
+
+## 11. Part 5, sections 4 and 5 of the checklist: runs between two homes (2026-12-19)
+
+Ran from 09:54 to 10:30 (read from the clock), from the M5 at Lior's home. Order as Ohad asked: C1, C2, C4, then C3. Predictions: `PREDICTIONS.md` block I, each committed before its step (`7d1e324`, `9423ce2`, `12b19bc`, `1474dad`, `2bc53b1`, `d841928`). Rows: `experiments/RESULTS.md`, the block of 2026-12-19 "runs between two homes". The table as data: `away/table.json`, built by `aw_table.py`.
+
+### 11.1 The layout and the checks before the runs
+
+- The Air at Ohad's home: tracker and worker agent, started by Ohad from Terminal at 07:48. One forward on his router, by hand, TCP 50080. Security is deferred by ADR-009.
+- The M5 at Lior's home: operator, coordinator, first stage. Work VPN off. Wi-Fi. On battery the whole time.
+- `lior`: Lior's laptop, RTX 2000 Ada (8.6 GB), WSL2. Joined with the one line at about 10:07. On power from before C3 (Ohad's word; the host probe at 10:18 read `ac`).
+- No ssh and no VPN between the homes. Everything on the Air and on `lior` was done through orders to their agents.
+
+| check (checklist section 4) | result |
+|---|---|
+| 4.1 `healthz` of the tracker through the public address | `ok` |
+| 4.2 the M5's address at Lior's in `~/.nocturne/peers_away.yaml` | set |
+| 4.3 the M5 is the operator, from outside, with the key | `True`; the tracker saw the M5 at a public address; clock of the tracker 0.05 s from the M5's |
+| 4.3 an order to the Air | `status` and `preflight` answered |
+| 4.4 the join of `lior` | online, the three code hashes equal the M5's and the Air's |
+| 4.5 the link M5 to Air, steps `lan` and `relay` | no LAN link (not in one home); relay: round trip 14.18 ms, 9.05 MB/s out, 10.28 MB/s back |
+
+This is the first time the operator key was used from outside the tracker's home.
+
+### 11.2 The steps
+
+| step | runs | what it showed |
+|---|---|---|
+| C1, relay only, 1.5B PP 2 | 3 | 11.97 to 13.03 tokens per second. Both links through the relay on the Air. 0 bytes shipped. Identical 8 of 8. |
+| C2, the ladder, 1.5B PP 2, no UPnP module on the M5 | 3 | 12.26 to 13.01. The ladder fell to the relay: the M5 asked by NAT-PMP only (11.5). |
+| C2, the ladder, 1.5B PP 2, UPnP on | 3 | 12.61 to 12.82. Data link `mapped`, control link `reverse`. Router table 0 entries before and after. |
+| C2, the ladder, 7B PP 2 | 3 | 5.35 to 5.40. Same paths. 0 bytes shipped. Identical 8 of 8. |
+| C4, 7B TP 2, shares 21 and 7 | 1 | 1.14. 116 frames and 819,932 bytes per decode step. Step 796 ms, of which 452 ms (M5) and 508 ms (Air) waiting in the all-reduces. |
+| C3, 7B PP 3 at K 3, by hand | 3 | 18.21 to 19.10. M5 to lior `lan`, M5 to Air `reverse` and `mapped`, Air to lior through the relay on the Air. 5.751 GB shipped to lior once, over the LAN. |
+
+All 16 runs completed and all pass the token check against the bf16 reference on one device (8 of 8). In every run all links were on their final path before the first request (4.5 to 16 s before; 197 s in the run that shipped). Frames per step hold the formula in all 16.
+
+A decode step of a pipeline of two, split into compute and the rest: 1.5B 74 to 81 ms with 60 to 66 ms compute; 7B 178 to 181 ms with 159 to 163 ms compute. The rest, 14 to 19 ms, is about one round trip between the homes (12 to 14 ms) and the two Wi-Fi ends.
+
+In C3 the devices compute for most of the window: the M5 78 to 80 percent, the Air 89 to 90 percent, lior 60 percent. The Air's stage is the limit.
+
+### 11.3 Predictions against measured
+
+| step | number | prediction | measured | |
+|---|---|---|---|---|
+| links | round trip M5 to Air through the relay | 15 to 35 ms | 13.8 to 14.2 ms | just under |
+| links | rate out, M5 to Air | 1 to 12 MB/s | 9.05 (netlinks), 11.1 to 11.8 (run probes) | held |
+| links | rate back, Air to M5 | 0.3 to 6 MB/s | 10.28 (netlinks), 19.6 to 22.2 (run probes) | missed, too low |
+| C1 | paths, relay on the Air's host, 0 bytes shipped, identical, 2 frames and 3.1 kB per step | as written | all as written | held |
+| C1 | workload rate | 8.5 to 10.8 | 11.97, 12.68, 13.03 | missed, too low |
+| C1 | spread | within 10 percent of the mean | minus 4.7 to plus 3.7 percent | held |
+| C2 | Lior's router maps a run port for the M5 | yes, 60 percent | yes, by UPnP, once the M5 had the module | held |
+| C2 | path if it maps | mapped on both links | data link mapped, control link reverse | half |
+| C2 | cleanup verdict | clean | clean, 10 of 10 runs with a mapping | held |
+| C2 | 1.5B rate on the ladder | 11.5 to 13.5, within 5 percent of C1 | 12.61 to 12.82, mean 1.0 percent above C1 | held |
+| C2 | time to the final path | under 15 s | the ladder itself took 0.05 to 0.19 s per link | held |
+| C2 | 7B: seconds before the first line | 60 to 210 | setup 11.8 to 19.8 s | missed, too slow |
+| C2 | 7B rate | 6.0 to 9.5 | 5.35, 5.37, 5.40 | missed, too high |
+| C4 | paths direct, 116 frames per step, output | as written | as written | held |
+| C4 | rate | 0.52 to 0.75 | 1.14 | missed, too low |
+| C4 | against the home Wi-Fi | within 20 percent of 0.67 | 1.7 times | missed |
+| C4 | against PP 2 on the same pair | 7 to 10 times slower | 4.7 times slower | missed |
+| C4 | wall time | 430 to 620 s | 280 s | missed |
+| C3 | the planner ends with a layout | 50 percent | no | |
+| C3 | the homes in the plan table | wrong | wrong: "m5 - air: lan link from the registry" | held |
+| C3 | path M5 to lior | lan | lan | held |
+| C3 | path M5 to Air | reverse or mapped | reverse (control), mapped (data) | held |
+| C3 | path Air to lior | relay on the Air, 60 percent | relay on the Air | held |
+| C3 | weights shipped to lior | 4.5 to 6.5 GB over the LAN in 2 to 10 minutes | 5.751 GB, 189 s, about 30 MB/s | held |
+| C3 | rate at K 3 | 9 to 14 | 18.21, 18.61, 19.10 | missed, too low |
+| C3 | router table after | empty | empty | held |
+
+Why the rates missed. C1: the compute per step was 60 ms, not the 71 ms of the rehearsal at home, and the round trip was at the low edge. C2 on 7B: I assumed 100 to 125 ms compute per step; it was 160 ms (the M5 92 to 95 ms for 20 layers on battery). C4: I priced an all-reduce at a round trip plus the Wi-Fi; it cost about half a round trip (11.5). C3: I took the Air's stage from C2 (68 ms, with the output layer); with 8 layers and no output layer it is 45 to 47 ms.
+
+### 11.4 The routers
+
+- **Lior's router** answers UPnP. The M5 asked it for port 50070 in 10 runs (after Ohad's yes of this morning for run ports there). Each time: 0 entries before, the mapping during, 0 after, verdict clean. Read by hand before and after each step (`away/portmap_*.txt`). The first two reads, before the module was installed, got no answer. Every read after that: empty and complete. It does not answer NAT-PMP.
+- **From WSL2 on `lior`** no router answered UPnP or NAT-PMP. So `lior` cannot be dialed from outside, and the pair Air and lior took the relay.
+- **Ohad's router** answers neither, as in part A. The Air cannot be dialed on a run port.
+- The relay is on the Air, which is one end of every relayed link here. So a relayed link crossed the internet once, like a direct one. This is why C1 and C2 give the same rate. It says nothing about a relay on a third machine.
+
+### 11.5 Found
+
+1. **The engine Python of the M5 had no `miniupnpc`.** The operator's own mapper runs in that Python. Three ladder runs ran without UPnP before I saw it. Installed 2.3.5 with `uv pip install` at 10:03. The setup of an operator host must list the module, and the run should say loudly that it asks by NAT-PMP only. Not fixed today: the code was frozen so that the hashes stay equal.
+2. **The planner left `lior` out.** Its light probe through the agent has a limit of 3 s; on that WSL2 machine it takes 4.1 s. Same kind as the refusals of part 2. With two hosts under these budgets nothing fits, exit code 3 (`away/plan_c3.out`). The run of C3 used a placement by hand.
+3. **The planner's home rule is wrong when the operator is not on the tracker's machine.** It places a host of `peers.yaml` in the tracker's home. Today it named the M5 and the Air a LAN pair. The run's own ladder reads the address the tracker saw and got every pair right. To fix after the away day, with a test.
+4. **An all-reduce cost about half a round trip.** In C4 the M5 waited 452 ms per step in 57 all-reduces, 7.9 ms each, at a round trip of 14 ms. Both ends send at once, so the wait is one way. On Ohad's home Wi-Fi the same placement waited 965 to 1154 ms per step. One run, and no floor measurement (`arfloor`) between the homes, so this is an observation, not a result.
+5. **The control link and the data link of one pair took different steps** (`reverse` and `mapped`) in every run with a mapping. Both are direct. Why the control link does not take the mapped port was not looked into.
+6. **The records hold the public addresses of both homes** (`record.json`, `job.json`, and the ignored `coordinator_record.json`). I did not commit those two files. `away/records/` has a copy of each record with the addresses replaced by `HOME_PUBLIC_ADDR` and `LIOR_PUBLIC_ADDR`, and `SHA256SUMS` of the raw files. The raw files stay on the M5. No other file of the run folders holds an address (scanned, the compressed ones too).
+7. **A cold volunteer's first run.** `lior` held nothing. Its first run needed 204 s before the first request, 189 s of it shipping 5.751 GB from the requester over the LAN. The next run needed 13 s.
+8. The join of `lior` overlapped `AW_net_pp2_7b_ladder_r1`. The probe of that run read 17.6 ms on the data link and 20.8 ms on the control link. The rate did not move.
+9. The clock of `lior` is 0.34 s from the M5's and the operating system's own estimate disagrees with the run's by 15 to 29 ms. The timeline aligned all ranks (`not_aligned` is empty).
+
+### 11.6 Not done, not shown
+
+- **The M5 was on battery in all 16 runs.** No run on power for comparison.
+- **No planner's choice between homes.** C3 is a hand placement at one K.
+- C5 (the live page from a phone during a run) and C6 (the guest rehearsal) were not part of this request and were not done.
+- C4 is one run. No `arfloor` between the homes. No TP run through the relay.
+- No 7B run on the relay only. No run with the relay on a third machine. The `punch` step is not built.
+- The mapped step was shown for the M5 behind Lior's router only.
+- The new code of part A (operator key, retarget) still has no Codex review and no mutation check.
+- The forward of port 50080 on Ohad's router is still in. Remove it when home (checklist section 7).

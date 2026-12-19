@@ -46,3 +46,29 @@ Top: rung 6 (TP3), request 10, 96 tokens, 141.5 s. Bottom: the pipeline at K 3, 
 - Five of eleven planner requests from the registry were refused because a host did not answer a probe in 4 s. On WSL the probe itself takes 3.5 to 4.2 s.
 - The link between the two Macs has two states, 7.5 and 16 to 18 ms per exchange. AWDL was up; it was not held down tonight.
 - The cable rung and the CUDA pair are not measured.
+
+## Between homes (session 14 part 5, 2026-12-19)
+
+Two homes, two routers, no VPN and no ssh between them. The tracker runs on the Air at Ohad's home; one port of that router is forwarded to it by hand. The M5 sat at Lior's home and was the requester. Lior's laptop (RTX 2000 Ada, WSL2) joined with one line and held no weights. The link between the homes: 14 ms round trip, 11 MB per second one way and 20 the other. 16 runs, all complete, all pass the token check. The M5 was on battery in every run. Full record: `VERIFY_INTERNET.md` section 11; rows in `experiments/RESULTS.md`.
+
+| what | path of each pair | tokens per second | the nearest run inside one home |
+|---|---|---|---|
+| 1.5B, pipeline of two (M5, Air), relay only | M5 to Air: relay | 11.97, 12.68, 13.03 | 11.29, one run, same morning |
+| 1.5B, the same, with the ladder | M5 to Air: direct (a port mapped on Lior's router by UPnP) | 12.61, 12.62, 12.82 | |
+| 7B, pipeline of two (M5 20 layers, Air 8) | M5 to Air: direct | 5.35, 5.37, 5.40 | not run |
+| 7B, TP2 (M5 and Air, shares 21 and 7) | M5 to Air: direct | 1.14, one run | 0.57, 0.67, 0.67 (rung 3 above) |
+| 7B, pipeline of three (M5, Air, Lior's laptop), 3 requests in flight | M5 to laptop: LAN; M5 to Air: direct; Air to laptop: relay | 18.21, 18.61, 19.10 | 13.9 to 18.6 with gtx as the third host |
+
+What this shows.
+
+- **It runs between homes with one open port in one home.** Each pair of hosts finds its own path: the LAN inside a home, a port the router maps on request, or the relay on the tracker. The path of every pair is in the record of every run.
+- **For a pipeline the link between the homes costs one round trip per token.** A decode step of the 7B pipeline of two is 179 ms, of which 160 ms is compute. The pipeline sends 7 to 14 kB per token, so the rate of the line does not matter; the delay does.
+- **Relay and direct gave the same rate here** (12.56 against 12.68). The relay sits on the Air, which is one end of the link, so the bytes cross the internet once either way. A relay on a third machine was not measured.
+- **The point for the T3 chart.** At 14 ms round trip, TP2 gives 1.14 tokens per second and the pipeline of two on the same pair gives 5.37. One all-reduce waited 7.9 ms, about half the round trip, because both ends send at once. Inside Ohad's home the same placement waited 17 to 20 ms per all-reduce. So this link between two homes was better for TP than the Wi-Fi of one home. One run, the M5 on battery, no floor measurement between the homes.
+- **A volunteer with nothing.** Lior's laptop got 5.75 GB of weights from the requester over the LAN in 189 s before its first token. The next run started in 13 s.
+
+What it does not show.
+
+- The planner did not plan this. It left the laptop out (its probe limit is 3 s, the laptop answers in 4.1 s), and it places the requester in the tracker's home, which was wrong today. The pipeline of three is the choice of 2026-12-12 with the laptop in place of gtx, by hand.
+- The comparison with the runs at home is loose: another day, the M5 on power there, and another third host.
+- Security is still deferred (ADR-009). The tracker's port was open to the internet for the day.

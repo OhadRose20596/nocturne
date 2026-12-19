@@ -2,6 +2,23 @@
 
 Updated: 2026-12-19. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
 
+## State on 2026-12-19, midday (session 14 part 5, the runs between two homes; written at Lior's home at 10:30)
+
+1. **Runs between two homes exist.** 16 runs, all complete, all pass the token check. The Air at Ohad's home is the tracker and a worker, the M5 at Lior's home is the requester, Lior's laptop (`lior`, RTX 2000 Ada, WSL2) joined with the one line. No VPN, no ssh. Rows: `experiments/RESULTS.md`, block of 2026-12-19 "runs between two homes". Record: `experiments/session14_trust/VERIFY_INTERNET.md` section 11. For the meeting: `experiments/session14_trust/FOR_CHEN.md`, section "Between homes".
+2. The numbers, tokens per second: 1.5B PP 2 on the relay 11.97 to 13.03, on a direct path 12.61 to 12.82; 7B PP 2 5.35 to 5.40; 7B TP 2 1.14 (one run); 7B PP 3 at K 3 over the three hosts 18.21 to 19.10. Link between the homes: 14 ms round trip, 11 and 20 MB per second.
+3. **The M5 was on battery in all of them.** Nothing was repeated on power.
+4. The path per pair is in every record. Lior's router maps a port by UPnP (10 runs, cleanup clean each time). Ohad's router and WSL2 on `lior` give no mapping. The relay is on the Air, one end of every relayed link, so relay and direct gave the same rate.
+5. **To fix, found today, not fixed (the code was frozen to keep the hashes equal):**
+   - the planner's home rule (`regplan.homes`) assumes the operator is on the tracker's machine; wrong under ADR-011;
+   - the planner's light probe limit of 3 s leaves out a WSL2 host that answers in 4.1 s;
+   - the engine Python of an operator host needs `miniupnpc` (installed on the M5 today by hand); a run should say when it can ask by NAT-PMP only;
+   - the control link takes `reverse` where the data link takes `mapped`; not looked into.
+6. C3 is a placement by hand (`placements/AW_pp3_7b_m5_air_lior.yaml`), not a planner's choice. C5 (live page from a phone) and C6 (guest rehearsal) were not done.
+7. **Private:** the raw `record.json` and `job.json` of the 16 runs hold the public addresses of both homes. They are on the M5 only. `experiments/session14_trust/away/records/` has copies with names in place of the addresses, and the sha256 of the raw files.
+8. **When Ohad is home:** `AWAY_CHECKLIST.md` section 7. Remove the forward of port 50080, stop the tracker on the Air, delete the operator key, turn the Air's automatic update on again.
+9. Decided with Ohad on 2026-12-19: the dashboard gets a tracker mode after the away day, and it stays on the operator's machine, never on the tracker.
+10. Still open from part A: no Codex review and no mutation check of the operator key and retarget code.
+
 ## State on 2026-12-19, morning (session 14 part 5, part A of `05_AWAY_RUN.md`: the Air is the tracker, the M5 is the requester)
 
 1. **Ohad changed the layout during part A.** No address research between the homes. His words: "make the air the always awake tracker for now and in Lior I'll just be the requestor". Recorded as ADR-011 (accepted by Ohad, Lior has not signed). It amends point 5 of ADR-010: the operator may sit on another machine than the tracker when it holds the tracker's operator key. How it works: `docs/INTERNET.md` section 13. The record: `experiments/session14_trust/VERIFY_INTERNET.md` section 10.

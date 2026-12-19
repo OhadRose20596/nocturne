@@ -1155,3 +1155,43 @@ Folder `experiments/session14_trust/runs/`, placement `experiments/session14_tru
 
 One run. It shows that the layout of ADR-011 works on one LAN. It is not a rate between homes.
 
+## 2026-12-19: session 14 part 5, runs between two homes (the Air at Ohad's home is the tracker, the M5 at Lior's home is the requester)
+
+Folder `experiments/session14_trust/runs/`, placements in `experiments/session14_trust/placements/` (`AW_pp2_15b_m5_air.yaml`, `AW_pp2_7b_m5_air.yaml`, `V3_r3_tp2_m5_air.yaml`, `AW_pp3_7b_m5_air_lior.yaml`). Date 2026-12-19, 09:56 to 10:25. Our torch engine, no llama.cpp. Engine hash `1ef69edc03ea`, compute hash `dad1580611c2`, networking hash `80afab2f2052`, equal on the three hosts. Commits `7d1e324` to `d841928` (between them only predictions, notes and one placement changed; no code).
+
+Hosts: the M5 (MMF4FWRG4R, mps, torch 2.14.1) at Lior's home on Wi-Fi, operator, coordinator and first stage, **on battery in every run** (79 to 73 percent). The Air (Apple M3, mps, torch 2.14.1) at Ohad's home on Wi-Fi and on power, tracker and worker agent. `lior` (NVIDIA RTX 2000 Ada laptop GPU, 8.6 GB, cuda, WSL2, torch 2.14.1+cu130) at Lior's home, worker agent, joined with the one line at about 10:07, on power in its runs. Models qwen2.5-1.5b-bf16 and qwen2.5-7b-bf16. Workload W1, `--warmup 1 --link-probe --timeline --network internet`. No VPN and no ssh between the homes. One port of Ohad's router goes to the tracker, by hand. The record is `experiments/session14_trust/VERIFY_INTERNET.md` section 11; the predictions are `PREDICTIONS.md` block I.
+
+Splits: 1.5B PP 2 is M5 layers 0 to 14, Air 14 to 28. 7B PP 2 is M5 0 to 20, Air 20 to 28. 7B TP 2 is one group, shares 21 (M5) and 7 (Air) of 28. 7B PP 3 is M5 0 to 10, Air 10 to 18, lior 18 to 28, three requests in flight.
+
+| run | split, K | path per pair (control link, data link) | round trip per pair, ms | shipped | tokens | workload tok/s | decode step, ms | compute per step, ms | identity |
+|---|---|---|---|---|---|---|---|---|---|
+| AW_net_pp2_15b_relay_r1 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 14.1 | 0.000 GB | 320 | 12.68 | 75.8 | m5 22.5, air 37.8 | 8 of 8 |
+| AW_net_pp2_15b_relay_r2 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 13.8 | 0.000 GB | 320 | 11.97 | 80.5 | m5 28.7, air 37.4 | 8 of 8 |
+| AW_net_pp2_15b_relay_r3 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 14.0 | 0.000 GB | 320 | 13.03 | 73.8 | m5 21.9, air 37.5 | 8 of 8 |
+| AW_net_pp2_15b_ladder_r1 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 14.2 | 0.000 GB | 320 | 12.39 | 77.4 | m5 24.4, air 37.1 | 8 of 8 |
+| AW_net_pp2_15b_ladder_r2 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 14.1 | 0.000 GB | 320 | 12.26 | 78.3 | m5 25.9, air 37.7 | 8 of 8 |
+| AW_net_pp2_15b_ladder_r3 | PP2, 1 | m5 - air: relay (on the Air) | m5 - air 14.0 | 0.000 GB | 320 | 13.01 | 73.8 | m5 22.0, air 37.8 | 8 of 8 |
+| AW_net_pp2_15b_ladder_upnp_r1 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 13.2 | 0.000 GB | 320 | 12.62 | 75.9 | m5 23.0, air 37.7 | 8 of 8 |
+| AW_net_pp2_15b_ladder_upnp_r2 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 14.1 | 0.000 GB | 320 | 12.61 | 76.3 | m5 22.8, air 37.9 | 8 of 8 |
+| AW_net_pp2_15b_ladder_upnp_r3 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 12.3 | 0.000 GB | 320 | 12.82 | 74.9 | m5 22.5, air 38.0 | 8 of 8 |
+| AW_net_pp2_7b_ladder_r1 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 17.6 | 0.000 GB | 320 | 5.37 | 177.8 | m5 91.6, air 67.7 | 8 of 8 |
+| AW_net_pp2_7b_ladder_r2 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 14.0 | 0.000 GB | 320 | 5.40 | 179.1 | m5 94.5, air 67.7 | 8 of 8 |
+| AW_net_pp2_7b_ladder_r3 | PP2, 1 | m5 - air: reverse, mapped | m5 - air 12.1 | 0.000 GB | 320 | 5.35 | 180.8 | m5 95.0, air 68.1 | 8 of 8 |
+| AW_net_tp2_7b_r1 | TP2, 1 | m5 - air: reverse, mapped | m5 - air 14.0 | 0.000 GB | 320 | 1.14 | 795.9 | m5 252.3, air 169.9 | 8 of 8 |
+| AW_net_pp3_7b_k3_r1 | PP3, 3 | m5 - air: reverse, mapped; m5 - lior: lan, none; air - lior: none, relay (on the Air) | m5 - lior 5.1; m5 - air 14.1; air - lior 12.0 | 5.751 GB | 320 | 18.61 |  | m5 40.7, air 45.5, lior 31.9 | 8 of 8 |
+| AW_net_pp3_7b_k3_r2 | PP3, 3 | m5 - air: reverse, mapped; m5 - lior: lan, none; air - lior: none, relay (on the Air) | m5 - lior 5.2; m5 - air 14.0; air - lior 12.0 | 0.000 GB | 320 | 19.10 |  | m5 40.5, air 44.8, lior 30.8 | 8 of 8 |
+| AW_net_pp3_7b_k3_r3 | PP3, 3 | m5 - air: reverse, mapped; m5 - lior: lan, none; air - lior: none, relay (on the Air) | m5 - lior 5.3; m5 - air 13.4; air - lior 12.6 | 0.000 GB | 320 | 18.21 |  | m5 44.7, air 46.6, lior 30.9 | 8 of 8 |
+
+How to read the path column. A pair has a control link and, where two stages follow each other, a data link. `relay (on the Air)`: through the tracker, which runs on the Air, so the bytes cross the internet once. `mapped`: the Air dials a port that Lior's router mapped to the M5 by UPnP. `reverse`: the M5 dials out and the link is used the other way. `lan`: inside Lior's home. `none`: the pair has no link of that kind. The round trip is the median of the run's own probe on the data link.
+
+Mean per step: 1.5B relay only 12.56; 1.5B ladder without UPnP on the M5 12.55; 1.5B ladder with UPnP 12.68; 7B PP 2 5.37; 7B TP 2 1.14 (one run); 7B PP 3 at K 3 18.64.
+
+Notes, each needed to read the rows.
+- **The M5 ran on battery.** The rates are what the M5 gives on battery. No row was repeated on power.
+- `AW_net_pp2_15b_ladder_r1` to `r3` asked for the full ladder, but the engine Python of the M5 had no `miniupnpc` module, so Lior's router was asked by NAT-PMP only and both links stayed on the relay. The module was installed at 10:03 and the three runs were repeated as `ladder_upnp`.
+- `AW_net_pp2_7b_ladder_r1` overlapped the join of `lior` (a torch download on the same line). Its probe read 17.6 ms. Its rate is the same as the other two.
+- `AW_net_pp3_7b_k3_*`: the placement is by hand, not a planner's choice of today (the planner left `lior` out, VERIFY_INTERNET.md 11.5). `r1` shipped 5.751 GB to `lior` over Lior's LAN in 189 s before its first token; `r2` and `r3` shipped nothing.
+- Lior's router: 10 runs with a mapping (port 50070 to the M5), table empty before and after each, cleanup verdict clean in all 10. Ohad's router and WSL2 on `lior` gave no mapping.
+- The raw `record.json` and `job.json` of these 16 runs hold the public addresses of the two homes and are not in the repository. Copies of the records with the addresses replaced by names are in `experiments/session14_trust/away/records/`, with the sha256 of each raw file.
+
+Not a result: the comparison with the home runs. They used another day, the M5 on power, and for PP 3 another third host (gtx).
