@@ -317,8 +317,9 @@ The tool is `mutate_dashboard.py`, as `mutate.py` of part 1: it copies `nocturne
 |---|---|---|
 | the repository suite (`.venv` Python, `pytest tests`) | 15:34 to 15:37, at `fb8f846` | 679 passed, 20 skipped, 1 failed |
 | the engine suite (the engine Python, `pytest tests/bench tests/placement tests/net`) | 15:37 to 15:45, at `fb8f846` | 950 passed, 12 skipped, 1 failed |
-| the repository suite again, on the last commit of this section | see the last line of this file | |
+| the repository suite again, after the four tests and the site rule added later (`9eb654e`, `59ee39a`) | 15:49 to 15:52 | 683 passed, 20 skipped, 1 failed |
 
+- The engine suite was not run again after `fb8f846`: the commits after it change `nocturne/dashboard/site.py`, tests and Markdown, which no test of the engine suite reads. The hashes did not move (engine `7e28cb8292a6`).
 - The one failure is the old one in both (`test_every_recorded_run_of_session_11_...`: 99 recorded runs where it wants 100).
 - This step is repeated once part 6 stops: `DEPLOY_DASHBOARD.md` section 4.
 
