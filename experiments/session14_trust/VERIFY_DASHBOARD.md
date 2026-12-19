@@ -352,3 +352,35 @@ Written. What was run for it, all on the M5 and on loopback:
 - Amendment 1 to ADR-011 is still proposed. The default of `--publish` is still `pages`.
 - The checks of `DEPLOY_DASHBOARD.md` section 9 need the real hosts.
 - The main checkout's `.git` folder shows files that iCloud duplicated (names ending in " 2") and leftover `tmp_obj_*` files (`git count-objects -v`). Not touched. Worth a look by Ohad before the merge.
+
+## The merge and the deploy (2026-12-19, 16:03 to 16:25)
+
+On Ohad's word, after part 6 stopped. The order is `DEPLOY_DASHBOARD.md`. Each block was done with him, one machine at a time.
+
+| step | who | result |
+|---|---|---|
+| The merge into `main` | Claude Code, in the main checkout | A fast forward to `01c0917`. The three files Ohad holds modified there were not touched. Hashes of `main`: engine `7e28cb8292a6`, networking `80afab2f2052`, compute `dad1580611c2`. Not pushed |
+| The Air: stop | Ohad, in Terminal on the Air | The tracker no longer answered on the LAN; no Nocturne process on the Air |
+| The Air: new code | Claude Code, from the M5 over ssh and scp (files only) | The archive of 136 files, `join.sh`, `page.html`, the start script. The old code is kept in `~/.nocturne/src_before_part7`. The three hashes read on the Air equal the M5's |
+| The Air: start | Ohad, in Terminal on the Air | `air` online, "same" on the three hashes. The M5 is still the operator. The registry state names a generation. The guest view routes answer |
+| `lior` joins again | Ohad, in a shell on `lior`, with a line that reads the tracker address from the agent's own config | `lior` online, "same" on the three hashes |
+| `lior2` | not done | Listed as gone since the restart. Its engine hash is the old one |
+| gtx | not done | ssh from the M5 timed out. The pull waits |
+| The dashboard on the M5 | Claude Code, `--tracker` on the LAN address, `--publish live --no-enroll` | Tracker mode with the operator key, not read only. No public address on Overview, Workers, Connect a device and New run. No console error |
+
+### The checks
+
+- **Equal hashes:** `air` and `lior` equal the M5. `lior2` and gtx are not checked (off or not reachable).
+- **A plan from the page, 1.5B, `m5` and `air`:** a layout, "One rank on m5", from the tracker's registry. The plan card says: "air: 12 profiles sent to the tracker". Those are the Air's profiles of the M5's own registry (the Air is also an ssh host of `peers.yaml`), sent up before the plan as `upload_own` does for every ssh host.
+- **One 1.5B run from the page:** `D_auto_Qwen2.5-1.5B-Instruct_single_1m_k1_20261219-162018`, one rank on the M5, 1 prompt, 128 tokens, 29.86 tokens per second, completed. A function check, not a result row.
+- **Live on the tracker:** the tracker's `/api/view/active` was read once a second from the M5 during the run. 13 of 32 reads held the run: planning, ranks ready, generating, writing the record (1 of 1 prompts, 128 tokens, 32.0 tokens per second), then gone. No public address in any line. This is the data the tracker's page draws. The page itself was not looked at in a browser during the run.
+- **Not run:** the plan with `m5`, `air`, `lior`. It may ask Lior's router for a run port and waits for Ohad's yes for this day.
+
+### Found in the checks, fixed
+
+- The run page read "Total time 24 h 0 min" for this run. The log of a run started from the page begins with the lines of the plan, one second before the start the record names, and `runs.log_end` took that step back for midnight. Now a day is counted only when the clock moves by more than half a day between two lines, in either direction. Test: `test_log_end_does_not_take_a_plan_line_a_second_before_the_start_for_midnight` (fails without the fix). Outside the code hashes. After a restart of the dashboard the page reads 14 s.
+
+### Not done
+
+- The push, `lior2`, gtx, the plan with `lior`, a run with two hosts through the tracker, and the pages of a run on the tracker (the dashboard runs with `--publish live`).
+- The tracker port of the Air is open to whoever reaches it. No sign in. Security is deferred by ADR-009.
