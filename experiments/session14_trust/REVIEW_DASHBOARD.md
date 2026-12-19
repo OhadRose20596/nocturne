@@ -241,3 +241,8 @@ Stays open, medium:
 ### The recommendation
 
 "Hold the merge and guest deployment" was right for `1c0ccf7`. The blockers named there (publishing controls, privacy checks, stale registry data, rejected measurements) are the findings H1 to H8, and they are fixed and tested on the branch. What still needs a decision before guests are invited is amendment 1 to ADR-011 and its default (`pages` or `live`). What still needs real hosts is in `DEPLOY_DASHBOARD.md`: nothing of this was run against the Air or the machines at Lior's home.
+
+### Added after the answers (2026-12-19)
+
+- H3, one more source of texts. In a clean checkout the three `AW_net_*` runs have no `job.json`, so the site build refused them for an unknown warm-up text. The check now also reads the workload file a record names, when this checkout holds that file with the sha256 of the record (`site.workload_prompts`). Test: `test_a_run_with_no_job_is_checked_by_the_workload_file_its_record_names_when_the_hash_is_the_records`. Five mutations of the rule are caught.
+- The mutation check of the new code: 205 mutations, 202 caught at first, 205 after three more tests. `VERIFY_DASHBOARD.md`, "Step 2".

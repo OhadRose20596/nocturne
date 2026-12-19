@@ -232,7 +232,8 @@ Notes on the rows.
 
 ## The `[hash]` commits
 
-All five change the engine hash. None changes a file of the networking hash or of the compute hash, so the profiles of the registry stay fresh.
+Seven, all of the engine hash: the five of the part and two of the review (`fca44f1`, `0077d4f`). None changes a file of the networking hash or of the compute hash, so the profiles of the registry stay fresh.
+The table with what each changes is in `DEPLOY_DASHBOARD.md` section 1. A script over `a826bf0..HEAD` found 12 changes of hashed files, all inside these seven.
 
 | commit | files |
 |---|---|
@@ -241,16 +242,22 @@ All five change the engine hash. None changes a file of the networking hash or o
 | `d5fe1ca` | `linkprofile.py`: the link probe port 50078 |
 | `7a58507` | `regplan.py`: the home rule calls `placement/paths.homes` |
 | `350b86e` | `palette.py`, `palette_check.py`: the color of the range selection |
+| `fca44f1` | `regplan.py`, `autoplan.py`: a profile measured for a plan is validated (review H6) |
+| `0077d4f` | `regplan.py`, `autoplan.py`: the copy reads the tracker at once after an agent wrote it (review M5) |
 
-After the merge every host must pull or join again, and the engine hash of every agent must equal the operator's before a run.
+Hashes of the branch at `fb8f846`: engine `7e28cb8292a6`, networking `80afab2f2052`, compute `dad1580611c2`. The hosts on the tracker (`air`, `lior`, `lior2`) announce engine `1ef69edc03ea` and the same two others (read 2026-12-19 15:40, a GET).
 
 ## What needs Ohad at home
 
-1. The merge of `dashboard-tracker` into `main`, by his word, after part 6 has stopped. `docs/LEARNING_RESOURCES.md` and `CLAUDE.md` were appended to on both sides and may need both parts kept.
-2. On the Air: pull, then restart the tracker (`scripts/18_tracker_host.sh stop`, `start`), from Terminal and not over ssh. This brings the guest view (D4) and serves the new code to guests. Two new flags exist, `--pages-dir` and `--pages-cap-gib`; the defaults are fine.
-3. The agent of the Air joins again, so that its engine hash is the new one. `lior` and `lior2` join again with the one line.
-4. His decision on amendment 1 to ADR-011: as written, with `--publish live` as the default, or rejected.
-5. A new benchmark on gtx when somebody is at that home.
+The exact order, one block per machine, is `DEPLOY_DASHBOARD.md`. In short:
+
+1. The merge of `dashboard-tracker` into `main`, by his word, after part 6 has stopped. The branch holds `main` up to `b7bbf53`, so it is a fast forward when `main` has not moved.
+2. The Air: its tracker and agent run from the code copy `~/.nocturne/src`, not from a git checkout. The new code is copied from the M5 over the LAN, then the tracker is restarted from Terminal. An earlier version of this section said "pull"; that would change nothing there.
+3. The restart is the Air's join. The join line must not be pasted on the Air against its own tracker (it empties the code folder the tracker serves). `lior` and `lior2` join again with the one line.
+4. `--publish` is a dashboard flag on the M5. The tracker gets no new flag.
+5. His decision on amendment 1 to ADR-011: as written, with `--publish live` as the default, or rejected.
+6. A new yes for port mappings on Lior's router before a plan or a run with `lior`.
+7. A new benchmark on gtx when somebody is at that home.
 
 ## The suites, in the worktree (2026-12-19)
 
@@ -265,3 +272,81 @@ Both ran at low priority (`nice -n 19`), because runs of part 6 were in flight o
 - The engine Python has no `fastapi` and no `uvicorn`, so `tests/tracker` and the tests of the dashboard that start a tracker run under `.venv` only. `pytest tests` under the engine Python stops at collection for that reason.
 - The engine suite was running while `66074f9` was made. That commit changes files of `nocturne/dashboard` only, which no test of the engine suite reads.
 - Part 6 was measuring during both. If a run of part 6 between 14:12 and 14:28 looks slower than its neighbors, these suites are a possible reason.
+
+## After the close: the review, the mutation check, the merge (2026-12-19, 14:50 to 16:00)
+
+Ohad's list of six steps. All in the worktree. Part 6 ran in the main checkout the whole time. Nothing was merged into `main`, nothing pushed, no host touched. The live tracker was read with GET only.
+
+### Step 1. The Codex review
+
+- Codex reviewed `1c0ccf7` and wrote `REVIEW_DASHBOARD.md`: 8 high, 9 medium, 2 low. Its word: hold the merge and the guest deployment.
+- Every finding has an answer in that file ("Answers"), with the commit and the tests. All 19 are fixed, each with a test. What stays open is listed there and in `DEPLOY_DASHBOARD.md` section 11.
+- The commits, oldest first: `041c534` (H1, H2), `43a5840` (H3), `166362e` (H4), `f96b46d` (H5), `fca44f1` `[hash]` (H6), `d9c45a9`, `e582158` (H7, H8), `e617890` (M3, M4), `0077d4f` `[hash]` (M5), `aee1d54`, `af2b8c4` (M9, L2), `7b290b9` (M6), `44ca47d` (M7), `fd281f6` (M8), `dab7926` (L1), `a5fd613` (M1, M2), `a6895ba` (the answers).
+- The fixes were not reviewed again by Codex.
+
+### Step 2. The mutation check
+
+The tool is `mutate_dashboard.py`, as `mutate.py` of part 1: it copies `nocturne/` and `tests/` to a scratch folder, makes one change, runs the tests of that code, and writes which test failed first. The result is `mutation_dashboard.json`.
+
+| file | mutations | caught at first | caught at the end |
+|---|---|---|---|
+| `nocturne/registry/mirror.py` | 56 | 55 | 56 |
+| `nocturne/registry/checks.py` | 25 | 25 | 25 |
+| `nocturne/registry/freshness.py` (the contradiction rule) | 10 | 10 | 10 |
+| `nocturne/registry/store.py` | 3 | 3 | 3 |
+| `nocturne/placement/paths.py` (the home rule) | 11 | 11 | 11 |
+| `nocturne/engines/torch_tp/regplan.py` (`homes`, the probe limit, the measured profile) | 12 | 12 | 12 |
+| `nocturne/dashboard/push.py` | 40 | 39 | 40 |
+| `nocturne/dashboard/site.py` | 48 | 47 | 48 |
+| all | 205 | 202 | 205 |
+
+- **First round, on `1c0ccf7`:** 155 mutations, 129 caught, 26 survived (mirror 8, checks 3, the contradiction rule 2, the home rule 1, regplan 3, push 5, site 4). Each survivor got a test (`0f89b07`).
+- **Second round, on `0f89b07`:** 200 mutations (the 155 and 45 of the review fixes), 197 caught. The three survivors:
+  - a tracker that names no generation and holds no row of a host the copy read was taken for the same registry: `test_h7_a_registry_that_holds_no_row_of_a_host_the_copy_read_is_another_registry`;
+  - a run with no readable record was checked as if it had no text: `test_a_run_with_no_readable_record_is_a_run_whose_texts_are_not_known`;
+  - a warm-up request of the record was not looked up in the prompt sets: `test_h3_a_warm_up_request_of_the_record_is_looked_up_in_the_prompt_sets`.
+- The three were run again with the new tests: caught. Five mutations of the workload file rule (below) were added after the round: caught at first.
+- No mutation was called equivalent. The rounds ran at low priority.
+
+### Step 3. `main` merged into the branch, in the worktree
+
+- `fb8f846`: `main` up to `b7bbf53`. No conflict. `main` had changed `docs/CURRENT_CONTEXT.md`, `docs/LEARNING_RESOURCES.md` and files under `experiments/` only, no code.
+- Both suites on the merged branch, at low priority:
+
+| suite | when | result |
+|---|---|---|
+| the repository suite (`.venv` Python, `pytest tests`) | 15:34 to 15:37, at `fb8f846` | 679 passed, 20 skipped, 1 failed |
+| the engine suite (the engine Python, `pytest tests/bench tests/placement tests/net`) | 15:37 to 15:45, at `fb8f846` | 950 passed, 12 skipped, 1 failed |
+| the repository suite again, on the last commit of this section | see the last line of this file | |
+
+- The one failure is the old one in both (`test_every_recorded_run_of_session_11_...`: 99 recorded runs where it wants 100).
+- This step is repeated once part 6 stops: `DEPLOY_DASHBOARD.md` section 4.
+
+### Step 4. No record with a public address from `experiments/dashboard/`
+
+- `841ce10`: git ignores `record.json` and `job.json` under `experiments/dashboard/runs/`. The dashboard writes a masked copy to `experiments/dashboard/away/records/` (`runs.keep_masked`), and a checkout without the record reads the copy. `docs/DASHBOARD.md` section 17.
+- `tests/dashboard/test_private_records.py`, four tests: git ignores the two files and not the copy; no file of `experiments/dashboard` that git holds has a public address; the copy has none and keeps the rest; the dashboard writes it.
+- **The limit.** The rule is on the branch. Until the merge, the main checkout has no such rule, and its untracked `experiments/dashboard/` holds 156 files, 7 of them (`record.json`) with a public address (read only, names only). A `git add -A` there before the merge would take them. `git add -f` passes the ignore rule at any time; the second test then fails.
+
+### The explorer site, built again
+
+- The eleven run site was built again on the final code: 126.4 MB, 17 data files, byte equal with the build after H3. `index.json` differs in one field: `prompts_id` is now the workload id (M9), the same for all eleven.
+- **Found on the way.** In a clean checkout the three `AW_net_*` runs have no `job.json` (it holds a public address and is not committed), so the build refused them: the text of their warm-up request was not known. Fixed outside the hashes: the check also reads the workload file a record names, when this checkout holds that file with the sha256 the record wrote (`site.workload_prompts`). A file with another hash, or outside the checkout, gives nothing. The build now passes without `--unchecked-inputs`. The same rule serves the guest view (`push.texts_of`).
+
+### Step 5. `DEPLOY_DASHBOARD.md`
+
+Written. What was run for it, all on the M5 and on loopback:
+
+- The code archive a tracker serves, `join.sh`, `page.html` and the start script were unpacked into a scratch folder. A tracker started from that folder on `127.0.0.1:50591` served `healthz`, the page, `/join`, the archive (136 files) and the registry state with its generation. The hashes of the folder equal the branch's.
+- A tracker whose code folder is gone serves an archive of 0 files. That is why the join line must not be pasted on the Air against its own tracker.
+- The bundle steps for gtx were run on a scratch clone (`a826bf0` to `fb8f846`, 20 MB).
+- The hash check block was run against the live tracker (a GET): `differs: engine` for the three hosts, as expected before a deploy.
+- Not run: any `ssh` or `scp` line, any line on the Air, on `lior`, `lior2` or gtx, the dashboard against the live tracker with the new code, a plan, a run.
+
+### Not done, not shown
+
+- No merge into `main`, no push, no deploy. The tracker on the Air runs the code of before part 7.
+- No second Codex review of the fixes.
+- Amendment 1 to ADR-011 is still proposed. The default of `--publish` is still `pages`.
+- The checks of `DEPLOY_DASHBOARD.md` section 9 need the real hosts.
+- The main checkout's `.git` folder shows files that iCloud duplicated (names ending in " 2") and leftover `tmp_obj_*` files (`git count-objects -v`). Not touched. Worth a look by Ohad before the merge.
