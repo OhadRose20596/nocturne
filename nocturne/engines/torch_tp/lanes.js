@@ -277,21 +277,25 @@ const Lanes = (function () {
     }
     // Pointer events (mouse, pen, touch). The wheel zooms at the cursor with no key. A sideways swipe, or Shift and the wheel, moves.
     // Drag moves, Shift and drag zooms to a range. A touch drag moves, and vertical page scrolling stays with the browser.
-    let drag = null, sel = null;
+    // One pointer at a time: a second one is ignored. A range that the browser cancels, or whose capture is lost, zooms nothing.
+    let drag = null, sel = null, active = null;
+    const pid = ev => ev.pointerId == null ? 0 : ev.pointerId;
     cv.style.touchAction = "pan-y";
     const rel = ev => { const bb = cv.getBoundingClientRect(); return [ev.clientX - bb.left, ev.clientY - bb.top]; };
     function drawSel() { if (!sel) return; const a = Math.min(sel[0], sel[1]), b = Math.max(sel[0], sel[1]);
       ctx.save(); ctx.globalAlpha = C.select_fill || .12; ctx.fillStyle = C.select || C.text; ctx.fillRect(a, 0, b - a, H);     // the colors of palette.py; older data has no select
       ctx.globalAlpha = 1; ctx.strokeStyle = C.select || C.text; ctx.lineWidth = 1; ctx.strokeRect(a + .5, .5, b - a, H - 1); ctx.restore(); }
     cv.addEventListener("pointerdown", ev => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || active !== null) return;
       const [x] = rel(ev); if (x < LW) return;
       try { cv.setPointerCapture(ev.pointerId); } catch (e) {}
+      active = pid(ev);
       tip.style.display = "none";
       if (ev.shiftKey) sel = [x, x]; else { drag = { x, v: view.slice() }; cv.style.cursor = "grabbing"; }
     });
     cv.addEventListener("pointermove", ev => {
       const [px, py] = rel(ev);
+      if (active !== null && pid(ev) !== active) return;
       if (sel) { sel[1] = Math.max(LW, Math.min(px, W - RP)); draw(); drawSel(); return; }
       if (drag) { const dt = (drag.x - px) / (W - LW - RP) * (drag.v[1] - drag.v[0]); setView(drag.v[0] + dt, drag.v[1] + dt); return; }
       if (ev.pointerType && ev.pointerType !== "mouse") return;
@@ -300,11 +304,13 @@ const Lanes = (function () {
       tip.innerHTML = words(h); tip.style.display = "block";
       tip.style.left = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8) + "px";
     });
-    const endDrag = () => {
-      if (sel) { const a = Math.min(sel[0], sel[1]), b = Math.max(sel[0], sel[1]); sel = null; if (b - a > 4) setView(Tm(a), Tm(b)); else draw(); }
-      drag = null; cv.style.cursor = "grab";
+    const endDrag = (ev, commit) => {
+      if (active === null || pid(ev) !== active) return;
+      if (sel) { const a = Math.min(sel[0], sel[1]), b = Math.max(sel[0], sel[1]); sel = null; if (commit && b - a > 4) setView(Tm(a), Tm(b)); else draw(); }
+      drag = null; active = null; cv.style.cursor = "grab";
     };
-    cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
+    cv.addEventListener("pointerup", ev => endDrag(ev, true)); cv.addEventListener("pointercancel", ev => endDrag(ev, false));
+    cv.addEventListener("lostpointercapture", ev => endDrag(ev, false));
     cv.addEventListener("mouseleave", () => { tip.style.display = "none"; });
     cv.addEventListener("dblclick", ev => zoom(ev.shiftKey ? 4 : .25, Tm(rel(ev)[0])));
     cv.addEventListener("wheel", ev => {

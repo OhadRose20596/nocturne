@@ -75,7 +75,7 @@ function trackerNote(t, push) {
   const first = t.ok ? `Tracker mode. The hosts and the registry of this page are those of the tracker at ${t.tracker}.`
     : `Tracker mode, but the tracker at ${t.tracker} does not answer${t.error ? " (" + t.error + ")" : ""}. The list is the last one it gave.`;
   return h("div", { class: "callout" + (t.ok ? "" : " bad"), style: { marginBottom: "16px" } }, h("div", null, first),
-    h("div", { class: "small" }, t.read_only ? h("span", null, h("b", null, "Read only. "), `${t.why_read_only}. Join now, Benchmark, a plan and a run that need a host behind an agent are refused.`)
+    h("div", { class: "small" }, t.read_only ? h("span", null, h("b", null, "Read only for hosts behind an agent. "), `${t.why_read_only}. Join now, Benchmark, a plan and a run that need a host behind an agent are refused. What this machine does by itself or over ssh (a plan and a run of its own hosts, enroll, the receiver) still works.`)
       : "This machine holds the operator key: Join now, Benchmark, plans and runs go through the tracker. The key is the only check the tracker makes. Security is deferred by ADR-009, not forgotten."),
     guestWords(push, t) ? h("div", { class: "small" }, guestWords(push, t)) : null);
 }
@@ -313,7 +313,7 @@ async function pageWorkers(main) {
     const closed = p.agent && tk && tk.read_only;
     const off = !up || (reg.enroll || {}).running || closed;
     const how = p.agent ? " The order goes to its agent through the tracker." : "";
-    const no = closed ? "This page is read only: " + tk.why_read_only : p.agent ? "Its agent is not online" : "The machine does not answer";
+    const no = closed ? "This page gives the tracker no order: " + tk.why_read_only : p.agent ? "Its agent is not online" : "The machine does not answer";
     const btn = h("button", { disabled: off, title: up && !closed ? "Join this machine again: its inventory, the memory that is free, its links. A few seconds, no benchmark." + how : no,
       onclick: () => enroll({ peer: p.name }) }, "Join now");
     const benchBtn = h("button", { disabled: off, title: up && !closed ? "Run the fixed test on this machine: the device summary and every profile of the catalog it lacks. Minutes on a GPU, far longer on a slow CPU." + how : no,

@@ -48,7 +48,7 @@ const tips = (input.moves || []).map(([x, y]) => { canvas.listeners.pointermove(
 const views = [], prevented = [], tipAfter = [];
 for (const e of input.events || []) {
   let stopped = false;
-  const ev = { clientX: e.x, clientY: e.y == null ? 60 : e.y, shiftKey: !!e.shift, button: e.button || 0, pointerId: 1, pointerType: e.pointer || "mouse",
+  const ev = { clientX: e.x, clientY: e.y == null ? 60 : e.y, shiftKey: !!e.shift, button: e.button || 0, pointerId: e.id || 1, pointerType: e.pointer || "mouse",
     deltaX: e.dx || 0, deltaY: e.dy || 0, deltaMode: e.mode || 0, preventDefault() { stopped = true; } };
   canvas.listeners[e.type](ev);
   views.push(view.view()); prevented.push(stopped); tipAfter.push(tip.style.display === "block" ? tip.innerHTML : null);

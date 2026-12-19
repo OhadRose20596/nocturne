@@ -17,7 +17,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..engines.torch_tp import explorer, timeline
+from ..engines.torch_tp import explorer, runconfig, timeline
 from . import runs as run_index
 
 HERE = Path(__file__).resolve().parent
@@ -163,9 +163,21 @@ def device_compute_s(lanes: dict) -> float:
     return sum(timeline.length(timeline.union(iv)) for iv in by.values()) / 1000.0
 
 
-def numbers(rec: dict, data: dict, crit: dict | None) -> dict:
+def workload_tag(rec: dict, job: dict | None = None) -> str | None:
+    """A short name of the work a run executed, equal for two runs only when their workload ids are equal (the prompt
+    texts in order, the tokens asked, the EOS policy: runconfig.workload_of). None when the record does not establish
+    it: equal request labels and token counts do not tell two texts apart. Pure."""
+    try:
+        w = runconfig.workload_of(rec, job)
+    except (KeyError, TypeError, ValueError):       # a job file that does not say what it asked for
+        return None
+    return None if w["source"] == runconfig.WORKLOAD_UNKNOWN else hashlib.sha256(str(w["id"]).encode()).hexdigest()[:12]
+
+
+def numbers(rec: dict, data: dict, crit: dict | None, job: dict | None = None) -> dict:
     """The work and latency numbers of one run for index.json, from its record, its exported lanes and the critical
-    compute of its timeline. Pure. Work is the compute of all devices per token; a piece is one compute block.
+    compute of its timeline. Pure. Work is the device compute time per token, the overlapping ranks of one device
+    counted once; a piece is one compute block of one rank.
     Tokens per second is the number of the record (the requester's wall time), else tokens over the window."""
     crit, lanes = crit or {}, data["lanes"]
     planned = rec.get("planned") or []
@@ -180,7 +192,6 @@ def numbers(rec: dict, data: dict, crit: dict | None) -> dict:
     rate = (rec.get("throughput") or {}).get("tokens_per_s") or (tokens / window if window else None)
     per = lambda s: None if s is None or not tokens else 1000.0 * s / tokens  # noqa: E731
     step = crit.get("critical_compute_s_per_token")
-    ids = sorted(str(p.get("id")) for p in rec.get("prompts") or [])
     return {"id": data["id"], "model": run_index.model_name((rec.get("model") or {}).get("key")), "split": SPLIT[run_index.mode_of(planned)],
             "k": int((rec.get("args") or {}).get("slots") or 1), "hosts": ", ".join(str(h) for h in hosts), "link": link_of(rec, hosts, len(planned)),
             "tokens": tokens, "window_s": round(window, 3), "tokens_per_s": round(rate, 3) if rate else None, "devices": devices,
@@ -189,7 +200,7 @@ def numbers(rec: dict, data: dict, crit: dict | None) -> dict:
             "compute_ms_per_token": None if per(csum) is None else round(per(csum), 1),
             "device_ms_per_token": None if not tokens else round(1000.0 * devices * window / tokens, 1),
             "pieces_per_device_per_token": round(len(lanes["compute"]) / devices / tokens, 1) if devices and tokens else None,
-            "prompts_id": hashlib.sha256("\n".join(ids).encode()).hexdigest()[:12], "date": rec.get("date")}
+            "prompts_id": workload_tag(rec, job), "date": rec.get("date")}
 
 
 def about_of(row: dict, rec: dict) -> str:
@@ -251,7 +262,11 @@ def one_run(run_dir: Path, sets: dict | None = None) -> dict:
             crit = timeline.critical_compute(timeline.load(d, rec.get("clock")), rec.get("requests"))
         except (OSError, ValueError) as e:
             raise SiteError(str(e).replace(str(d), str(run_dir))) from e
-    row = numbers(rec, data, crit)
+    try:
+        job = json.loads((run_dir / "job.json").read_text()) if job_prompts(run_dir) is not None else None
+    except (OSError, ValueError):
+        job = None
+    row = numbers(rec, data, crit, job if isinstance(job, dict) else None)
     for k in ("tokens_per_s", "compute_ms_per_token", "critical_ms_per_decode_token", "device_ms_per_token", "pieces_per_device_per_token"):
         if row[k] is None:
             raise SiteError(f"{run_dir}: the run has no {k.replace('_', ' ')} (no token, or a timeline with no critical compute)")

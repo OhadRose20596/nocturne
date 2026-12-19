@@ -122,7 +122,7 @@ function infoHtml(m) {
     <span>hosts <b>${esc(m.hosts)}</b></span><span>link <b>${esc(m.link)}</b></span>
     <span>${m.k > 1 ? `<b>${m.k}</b> requests in flight` : "one request at a time"}</span>
     <span><b>${m.tokens} tokens in ${fmtS(m.window_s)}</b> = ${m.tokens_per_s.toFixed(2)} tokens per second</span>
-    <span>work <b>${fmtMs(m.compute_ms_per_token)}</b> of compute per token, all devices</span>
+    <span>work <b>${fmtMs(m.compute_ms_per_token)}</b> of device compute time per token (ranks of one device counted once)</span>
     <span>critical path <b>${fmtMs(m.critical_ms_per_decode_token)}</b> per decode token</span>
     <span>run ${esc(m.id)}, ${esc((m.date || "").slice(0, 10))}</span>`;
 }
@@ -132,7 +132,7 @@ function pairTable(ms) {
     ["tokens per second", m => m.tokens_per_s.toFixed(2)],
     ["tokens", m => String(m.tokens)],
     ["wall time for its tokens", m => fmtS(m.window_s)],
-    ["work: compute of all devices per token", m => fmtMs(m.compute_ms_per_token)],
+    ["work: device compute time per token, ranks of one device counted once", m => fmtMs(m.compute_ms_per_token)],
     ["compute on the critical path per decode token", m => fmtMs(m.critical_ms_per_decode_token)],
     ["compute pieces per device per token", m => m.pieces_per_device_per_token.toFixed(0)],
     ["device time per token (devices x wall time / tokens)", m => fmtMs(m.device_ms_per_token)],
@@ -154,8 +154,8 @@ async function build() {
   pairTable(list.map(x => x[1]));
   if (B) {
     const [f, s] = ma.window_s <= mb.window_s ? [ma, mb] : [mb, ma];
-    const same = ma.tokens === mb.tokens ? `Same ${ma.tokens} tokens` + (ma.prompts_id && ma.prompts_id === mb.prompts_id ? " from the same prompts" : "") + "." : `${ma.tokens} tokens (top) against ${mb.tokens} tokens (bottom).`;
-    $("banner").innerHTML = `<div class="banner">${esc(same)} <b>${esc(f.label)}</b> finishes in <b>${fmtS(f.window_s)}</b>; <b>${esc(s.label)}</b> needs <b>${fmtS(s.window_s)}</b>, ${(s.window_s / f.window_s).toFixed(1)} times as long. Work per token, all devices: ${fmtMs(ma.compute_ms_per_token)} (top) against ${fmtMs(mb.compute_ms_per_token)} (bottom).</div>`;
+    const same = ma.tokens === mb.tokens ? `Same ${ma.tokens} tokens` + (ma.prompts_id && ma.prompts_id === mb.prompts_id ? " from the same prompts" : ma.prompts_id && mb.prompts_id ? " from other prompts" : "") + "." : `${ma.tokens} tokens (top) against ${mb.tokens} tokens (bottom).`;
+    $("banner").innerHTML = `<div class="banner">${esc(same)} <b>${esc(f.label)}</b> finishes in <b>${fmtS(f.window_s)}</b>; <b>${esc(s.label)}</b> needs <b>${fmtS(s.window_s)}</b>, ${(s.window_s / f.window_s).toFixed(1)} times as long. Work per token (device compute time, all devices): ${fmtMs(ma.compute_ms_per_token)} (top) against ${fmtMs(mb.compute_ms_per_token)} (bottom).</div>`;
   }
   host.innerHTML = "";
   DOMN = dom; setNav(dom);
@@ -172,7 +172,7 @@ async function build() {
 
 function allTable(el) {
   const max = Math.max(...RUNS.map(m => m.compute_ms_per_token));
-  el.innerHTML = `<thead><tr><th>run</th><th>link</th><th>tokens per second</th><th class="b">work: compute of all devices per token</th><th>critical path per decode token</th><th>pieces per device per token</th></tr></thead><tbody>` +
+  el.innerHTML = `<thead><tr><th>run</th><th>link</th><th>tokens per second</th><th class="b">work: device compute time per token, ranks of one device counted once</th><th>critical path per decode token</th><th>pieces per device per token</th></tr></thead><tbody>` +
     RUNS.map(m => `<tr><td>${esc(m.label)}</td><td>${esc(m.link)}</td><td>${m.tokens_per_s.toFixed(2)}</td>
         <td class="b"><span class="bar${m.split === "tp" || m.split === "hybrid" ? " group" : ""}" style="width:${(160 * m.compute_ms_per_token / max).toFixed(0)}px"></span>${fmtMs(m.compute_ms_per_token)}</td>
         <td>${fmtMs(m.critical_ms_per_decode_token)}</td><td>${m.pieces_per_device_per_token.toFixed(0)}</td></tr>`).join("") + "</tbody>";

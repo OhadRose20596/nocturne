@@ -374,6 +374,21 @@ def test_d2_drag_moves_shift_drag_zooms_to_the_range_and_double_click_zooms(tmp_
     assert dbl["views"][0] == pytest.approx([17.5, 22.5]) and dbl["views"][1] == pytest.approx([10.0, 30.0]), "double click in, Shift and double click out"
 
 
+def test_review_l2_a_range_that_is_cancelled_zooms_nothing_and_a_second_pointer_is_ignored(tmp_path):
+    a, b = X(8.0), X(16.0)
+    for how in ("pointercancel", "lostpointercapture"):
+        out = drawn(busy(), tmp_path=tmp_path, events=[{"type": "pointerdown", "x": a, "shift": True}, {"type": "pointermove", "x": b, "shift": True},
+                                                       {"type": how, "x": b}, {"type": "pointermove", "x": X(30.0)}])
+        assert [v == pytest.approx([0, 41]) for v in out["views"]] == [True] * 4, f"{how}: the range is dropped and the view stays"
+    two = drawn(busy(), tmp_path=tmp_path, events=[{"type": "pointerdown", "x": a, "shift": True}, {"type": "pointermove", "x": b, "shift": True},
+                                                   {"type": "pointerdown", "x": X(30.0), "id": 2}, {"type": "pointermove", "x": X(35.0), "id": 2},
+                                                   {"type": "pointerup", "x": X(35.0), "id": 2}, {"type": "pointerup", "x": b}])
+    assert two["views"][4] == pytest.approx([0, 41]) and two["views"][5] == pytest.approx([8.0, 16.0], abs=1e-6), "the second pointer changes nothing; the first ends its range"
+    after = drawn(busy(), tmp_path=tmp_path, view=[10.0, 30.0], events=[{"type": "pointerdown", "x": 600}, {"type": "pointerup", "x": 600}, {"type": "lostpointercapture", "x": 600},
+                                                                      {"type": "pointerdown", "x": 600}, {"type": "pointermove", "x": 519}])
+    assert after["views"][4] == pytest.approx([12.0, 32.0]), "the capture that ends after a release ends nothing twice"
+
+
 def test_d2_a_touch_drag_moves_and_leaves_vertical_scrolling_and_the_tooltip_alone(tmp_path):
     out = drawn(busy(), tmp_path=tmp_path, view=[10.0, 30.0], events=[{"type": "pointermove", "x": X(20), "y": 92, "pointer": "touch"},
                                                                     {"type": "pointerdown", "x": 600, "pointer": "touch"}, {"type": "pointermove", "x": 519, "pointer": "touch"},

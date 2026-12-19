@@ -417,7 +417,7 @@ def test_the_page_script_opens_two_ticked_runs_on_one_time_axis_with_the_one_ren
 
 def test_the_page_script_shows_tracker_mode_and_never_the_address_the_tracker_saw_a_host_at():
     js = (Path(runs.__file__).parent / "static" / "app.js").read_text()
-    for text in ('"/api/tracker"', "trackerNote(tk)", "Read only. ", "Join through the tracker", "copyBtn(tk.line)", "paintAgents(n.tracker)", '"Links between the hosts"',
+    for text in ('"/api/tracker"', "trackerNote(tk)", "Read only for hosts behind an agent. ", "Join through the tracker", "copyBtn(tk.line)", "paintAgents(n.tracker)", '"Links between the hosts"',
                  '"Agent online"', '"Check code"', "networkCard(r.network)", 'shipped: ["", "Weights shipped"]', "through the tracker"):
         assert text in js, text
     assert "observed" not in js and "why_read_only" in js

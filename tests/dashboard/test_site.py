@@ -21,7 +21,7 @@ def run_folder(tmp_path, run_id="A_r1", session="sess", job=True, **over):
     d = write_run(tmp_path / session / "runs", run_id, tok=0.75, scale=1e7, **over)
     if job:
         ids = [p["id"] for p in json.loads((d / "record.json").read_text())["prompts"]]
-        (d / "job.json").write_text(json.dumps({"prompts": [{"id": i, "prompt": f"The input text of request {i} of {run_id}, which stays here."} for i in ids]}))
+        (d / "job.json").write_text(json.dumps({"prompts": [{"id": i, "prompt": f"The input text of request {i} of {run_id}, which stays here.", "n": 3} for i in ids]}))
     return d
 
 
@@ -226,6 +226,23 @@ def refused(tmp_path, a, presets, match, **kw):
         site.build(out, a if isinstance(a, list) else [a], presets, log=lambda s: None, sets={}, **kw)
     assert not out.exists()
     return str(e.value)
+
+
+def test_m9_two_runs_use_the_same_prompts_only_when_their_workloads_are_equal(tmp_path):
+    a, b = run_folder(tmp_path, "A_r1"), run_folder(tmp_path, "B_r1")                       # equal request labels and counts, other texts
+    assert site.one_run(a, {})["row"]["prompts_id"] == site.one_run(b, {})["row"]["prompts_id"]      # the id the operator stored in both records
+    for d in (a, b):                                                                        # records from before the id was stored: the job file says
+        rec = json.loads((d / "record.json").read_text())
+        (d / "record.json").write_text(json.dumps({k: v for k, v in rec.items() if k != "workload"}))
+    one, two = site.one_run(a, {})["row"], site.one_run(b, {})["row"]
+    assert one["tokens"] == two["tokens"] and re.fullmatch(r"[0-9a-f]{12}", one["prompts_id"]) and one["prompts_id"] != two["prompts_id"]
+    (b / "job.json").write_text((a / "job.json").read_text())                               # the same job: the same work
+    assert site.one_run(b, {})["row"]["prompts_id"] == one["prompts_id"]
+    rec = json.loads((a / "record.json").read_text())
+    assert site.workload_tag(rec, {"prompts": [{"id": "p", "prompt": "a job that does not say how many tokens it asked for"}]}) is None
+    assert site.workload_tag(rec) is None and site.workload_tag(dict(rec, workload={"id": "w1"})) == site.workload_tag({"workload": {"id": "w1"}})
+    page = (Path(site.__file__).parent / "site_page.html").read_text()
+    assert 'ma.prompts_id && ma.prompts_id === mb.prompts_id ? " from the same prompts"' in page and "ranks of one device counted once" in page
 
 
 def test_h3_a_warm_up_prompt_is_a_text_of_the_run(tmp_path):
