@@ -120,15 +120,16 @@ class App:
     def lanes(self, session: str, run_id: str, req: str | None):
         """The timeline of one run for the run page. Reading a long run takes seconds, so the last three answers are kept."""
         d = self.index.run_dir(session, run_id)
-        if not d or not (d / "record.json").is_file() or not timeline.contained(d / "record.json", d):
+        rec = self.index.record_file(d) if d else None
+        if not rec or not timeline.contained(rec, rec.parent):
             return 404, {"error": "no such run"}
         if req is not None and not req.isdigit():
             return 400, {"error": "req must be a request number"}
-        key = (str(d), (d / "record.json").stat().st_mtime_ns, req)
+        key = (str(d), rec.stat().st_mtime_ns, req)
         with self._lanes_lock:
             hit = next((v for k, v in self._lanes if k == key), None)
         if hit is None:
-            hit = lanes_of(d, int(req) if req is not None else None)
+            hit = lanes_of(d, int(req) if req is not None else None, rec)
             with self._lanes_lock:
                 self._lanes = ([(key, hit)] + [x for x in self._lanes if x[0] != key])[:3]
         return hit
@@ -208,6 +209,9 @@ class App:
             s, d = self.index.get(*i.split("/")), self.index.run_dir(*i.split("/"))
             if not s or not d:
                 return 404, {"error": f"no such run: {i}"}
+            if s.get("record_from") == "masked copy":
+                return 400, {"error": f"{i} keeps no record.json in its folder (its record is the masked copy), and the report tool "
+                                      "reads run folders: compare it on the machine that holds the record"}
             rows.append((s["ts"] or 0, i, d))
         rows.sort()
         left_out: list = []             # a run that did not complete has nothing to compare: named, not grouped

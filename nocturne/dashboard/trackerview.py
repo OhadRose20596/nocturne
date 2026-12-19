@@ -155,19 +155,24 @@ class TrackerView:
     def can_order(self) -> bool:
         """May this page give orders through the tracker: the tracker counts this machine as its operator (it is the
         tracker host, or it holds the operator key, ADR-011)."""
-        who = self.snapshot().get("who") or {}
-        return bool(who.get("local"))
+        s = self.snapshot()
+        return bool(s["ok"] and (s.get("who") or {}).get("local"))      # a tracker that does not answer takes no order
 
     def status(self) -> dict:
         s = self.snapshot()
         return {"tracker": self.text, "ok": s["ok"], "error": s["error"], "age_s": None if s["at"] is None else time.time() - s["at"],
                 "read_only": not self.can_order(), "has_key": self.has_key, "registry": self.registry,
-                "why_read_only": None if self.can_order() else ("the tracker does not answer" if not s["ok"] and not s.get("who") else
+                "why_read_only": None if self.can_order() else ("the tracker does not answer" if not s["ok"] else
                                                                "this machine holds no operator key for this tracker (~/.nocturne/operator_keys.json)"
                                                                if not self.has_key else "the tracker did not accept the operator key of this machine")}
 
     def peers(self) -> dict:
-        return merged(load_peers(self.peers_path), self.snapshot()["hosts"])
+        out = merged(load_peers(self.peers_path), self.snapshot()["hosts"])
+        ask = getattr(self.reg, "ask", None)
+        if ask is not None and not set(out["peers"]) <= ask:      # a host new to the list: its rows at the tracker are read now
+            ask.update(out["peers"])
+            self.reg.pull(force=True)
+        return out
 
     def agent_probe(self, name: str) -> dict:
         """The reachability row of a host behind an agent: the state the tracker gives it."""

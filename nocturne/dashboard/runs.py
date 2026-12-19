@@ -1,5 +1,7 @@
 """Index of the recorded runs of our engine: every experiments/*/runs/*/record.json, reduced to what the pages show.
-`summarize` is a pure function of one record; `RunIndex` scans the folders and caches by file time and size."""
+`summarize` is a pure function of one record; `RunIndex` scans the folders and caches by file time and size.
+A run through a public tracker address keeps no record.json in the repo (it holds public addresses): its record is the
+masked copy experiments/<session>/away/records/<run>.record.json, read in its place (docs/DASHBOARD.md section 13)."""
 import json
 import re
 import statistics
@@ -15,6 +17,10 @@ EXPERIMENTS = ROOT / "experiments"
 PROMPT_SETS = ROOT / "nocturne" / "bench" / "prompts"
 PARTS = ("compute", "host_copy", "send", "allreduce_wait", "recv_wait", "other")
 LOG_TIME = re.compile(r"^(\d\d):(\d\d):(\d\d) ")
+MASKED = ("away", "records")            # under a session folder: <run>.record.json, the record with its public addresses masked
+ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?")
+PATH_WORDS = {"lan": "direct, same home", "mapped": "direct, through a mapped port", "reverse": "direct, dialed from the other side",
+              "punch": "direct, hole punched", "relay": "through the relay", "loopback": "same machine"}
 
 
 def model_name(key: str) -> str:
@@ -154,7 +160,70 @@ def summarize(rec: dict, session: str = "", prompt_text: dict | None = None, end
         "git": (rec.get("git") or {}).get("sha", "")[:7], "args": {k: (rec.get("args") or {}).get(k) for k in
                                                                   ("subset", "tokens", "long", "fixed", "timeline", "ship_weights")},
         "ranks": out_ranks, "prompts": out_prompts, "files": files or [],
+        "net": isinstance(rec.get("network"), dict), "network": network_of(rec),
     }
+
+
+def no_address(text) -> str | None:
+    """A text of a record with every address taken out: the pages never show one."""
+    return ADDRESS.sub("(address)", str(text)) if text is not None else None
+
+
+def router_answer(a: dict | None) -> dict | None:
+    """What one router said when asked for its port mappings: which protocol answered, whether the list was whole, how
+    many entries are ours, and the ports the process of the run held a mapping for at that moment."""
+    if not isinstance(a, dict):
+        return None
+    ours, entries = a.get("ours"), a.get("list")
+    return {"backend": a.get("backend"), "status": a.get("status"), "why": no_address(a.get("why")),
+            "entries": len(entries) if isinstance(entries, list) else None,
+            "ours": len(ours) if isinstance(ours, list) else None,
+            "held": [h.get("outer") if isinstance(h, dict) else h for h in a.get("held") or []]}
+
+
+def network_of(rec: dict) -> dict | None:
+    """The network part of a net mode record for the run page: the path of each pair, what each router answered before,
+    during and after the run, what was left on it, the relay, and whether every link was on its final path before the
+    first request. None for a run that was not a net mode run. No address of any host is passed on."""
+    n = rec.get("network")
+    if not isinstance(n, dict):
+        return None
+    paths = []
+    for p in n.get("paths") or []:
+        steps = [{"step": s.get("step"), "ok": bool(s.get("ok")), "why": no_address(s.get("why")), "s": s.get("s")}
+                 for s in p.get("steps") or [] if isinstance(s, dict)]
+        paths.append({"link": p.get("link"), "kind": p.get("kind"), "hosts": p.get("hosts"), "ranks": p.get("ranks"),
+                      "path": p.get("path"), "path_words": PATH_WORDS.get(p.get("path"), p.get("path")),
+                      "dialed_by": p.get("dialed_by"), "total_s": p.get("total_s"), "bootstrap_s": p.get("bootstrap_s"),
+                      "relay_bytes": p.get("relay_bytes"), "moved": p.get("moved"), "on_relay_s": p.get("on_relay_s"), "ends": p.get("ends"),
+                      "steps": steps})
+    routers = []
+    for host, m in sorted((n.get("mapping") or {}).items()):
+        if not isinstance(m, dict):
+            continue
+        ports = {}
+        for port, v in (m.get("ports") or {}).items():
+            ports[str(port)] = no_address(v) if isinstance(v, str) else "mapped"
+        c = m.get("cleanup") if isinstance(m.get("cleanup"), dict) else {}
+        routers.append({"host": host, "backend": m.get("backend"), "nat": m.get("nat"), "run_ports": m.get("run_ports") or [],
+                        "ports": ports, "before": router_answer(m.get("router_before")),
+                        "during": router_answer(m.get("router_during")), "after": router_answer(m.get("router_after")),
+                        "removed": (m.get("unmap") or {}).get("removed") or [],
+                        "outstanding": (m.get("unmap") or {}).get("outstanding") or [],
+                        "clean": c.get("clean"), "left": c.get("left") or [], "mapped": c.get("mapped") or [],
+                        "cleanup_why": no_address(c.get("why"))})
+    f = n.get("final") if isinstance(n.get("final"), dict) else {}
+    relay = n.get("relay") if isinstance(n.get("relay"), dict) else {}
+    kinds = {}
+    for p in paths:
+        kinds[p["path"]] = kinds.get(p["path"], 0) + 1
+    return {"agent_hosts": n.get("agent_hosts") or [], "steps": n.get("steps") or [], "paths": paths, "path_counts": kinds,
+            "routers": routers,
+            "final": {"before_first_request": f.get("before_first_request"), "gap_s": f.get("gap_s"), "last_link": f.get("last_link"),
+                      "without_moment": f.get("links_without_moment") or [], "one_end": f.get("links_with_one_end") or [],
+                      "rule": f.get("rule")} if f else None,
+            "relay": {"bytes": relay.get("bytes"), "cap_bytes": relay.get("cap_bytes"), "closed": relay.get("closed"),
+                      "links": n.get("relayed_links")} if relay else None}
 
 
 def device_states(part: dict | None) -> list[dict]:
@@ -181,13 +250,14 @@ def device_states(part: dict | None) -> list[dict]:
 LANES_LIMIT = 150000        # spans the run page draws at once; a longer run is shown one request at a time
 
 
-def lanes(run_dir: Path, req: int | None = None) -> dict:
+def lanes(run_dir: Path, req: int | None = None, record: Path | None = None) -> dict:
     """The two lanes per device of one run and the table under them (timeline.lanes_data, timeline.table_page): the
     whole inference window when the run has at most LANES_LIMIT spans, else one request, by default the one with the
-    longest decode. The table is always the whole run."""
-    if not timeline.contained(run_dir / "record.json", run_dir):
+    longest decode. The table is always the whole run. `record` is the masked copy of a run that keeps no record.json."""
+    record = record or run_dir / "record.json"
+    if not timeline.contained(record, record.parent):
         return {"error": "The record of this run leads outside its folder: not read."}
-    rec = json.loads((run_dir / "record.json").read_text())
+    rec = json.loads(record.read_text())
     clocks, requests = rec.get("clock"), rec.get("requests")
     try:
         run = timeline.load(run_dir, clocks)
@@ -216,8 +286,10 @@ def lanes(run_dir: Path, req: int | None = None) -> dict:
 
 
 def brief(s: dict) -> dict:
-    """The list row: the summary without prompt texts and file names."""
-    return {k: v for k, v in s.items() if k not in ("prompts", "files", "args")}
+    """The list row: the summary without prompt texts, file names and the network part (its path counts stay)."""
+    out = {k: v for k, v in s.items() if k not in ("prompts", "files", "args", "network")}
+    out["path_counts"] = (s.get("network") or {}).get("path_counts")
+    return out
 
 
 def load_prompt_sets() -> dict:
@@ -256,7 +328,15 @@ class RunIndex:
                 pass
         return text
 
-    def _load(self, path: Path) -> dict | None:
+    def record_file(self, run_dir: Path) -> Path | None:
+        """The record of a run folder: its record.json, else the masked copy of the session. None when it has neither."""
+        own = run_dir / "record.json"
+        if own.is_file():
+            return own
+        copy = run_dir.parent.parent.joinpath(*MASKED, run_dir.name + ".record.json")
+        return copy if copy.is_file() else None
+
+    def _load(self, path: Path, run_dir: Path | None = None) -> dict | None:
         try:
             if not timeline.contained(path, path.parent):       # a record that leads outside its run folder is not a run
                 return None
@@ -269,7 +349,10 @@ class RunIndex:
             mkey = (rec.get("model") or {}).get("key")
             if mkey in self.aliases:
                 rec["model"] = {**rec["model"], "key": self.aliases[mkey]}
-            run_dir = path.parent
+            masked = run_dir is not None
+            run_dir = run_dir or path.parent
+            if masked and rec.get("run_id") != run_dir.name:    # a copy that belongs to another run
+                return None
             ts = parse_date(rec.get("date"))
             end = None
             log = run_dir / "coordinator.log"
@@ -277,6 +360,8 @@ class RunIndex:
                 end = log_end(log.read_text(errors="replace"), ts)
             s = summarize(rec, session=run_dir.parent.parent.name, prompt_text=self._prompt_text(run_dir), end_ts=end,
                           files=sorted(f.name for f in run_dir.iterdir() if f.is_file()))
+            s["record_from"] = "masked copy" if masked else "run folder"
+            s["has_log"] = log.exists()
             self._cache[str(path)] = (key, s)
             return s
         except (OSError, ValueError):       # a file still in the cloud, or half written by a run in flight
@@ -287,6 +372,12 @@ class RunIndex:
             if time.time() - self._listed[0] < max_age:
                 return self._listed[1]
             rows = [s for s in (self._load(p) for p in self.experiments.glob("*/runs/*/record.json")) if s]
+            for copy in self.experiments.glob("*/" + "/".join(MASKED) + "/*.record.json"):
+                d = copy.parents[2] / "runs" / copy.name[:-len(".record.json")]
+                if d.is_dir() and not (d / "record.json").exists():
+                    s = self._load(copy, d)
+                    if s:
+                        rows.append(s)
             rows.sort(key=lambda s: s["ts"] or 0, reverse=True)
             self._listed = (time.time(), rows)
             return rows

@@ -23,7 +23,7 @@ const ago = ts => { if (ts == null) return "never"; const d = Date.now() / 1000 
 const shortModel = m => String(m || "unknown").replace("-Instruct", "").replace("-instruct", "");
 const median = xs => { const a = [...xs].sort((x, y) => x - y); return a.length ? (a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2) : null; };
 const OUTCOME = { completed: ["good", "Completed"], unfinished: ["warn", "No outcome recorded"], plan_rejected: ["bad", "Plan rejected"], rank_failed: ["bad", "A rank failed"],
-  error: ["bad", "Error"], preflight_failed: ["bad", "Preflight failed"], setup_failed: ["bad", "Setup failed"], coordinator_stalled: ["bad", "Coordinator stalled"] };
+  shipped: ["", "Weights shipped"], error: ["bad", "Error"], preflight_failed: ["bad", "Preflight failed"], setup_failed: ["bad", "Setup failed"], coordinator_stalled: ["bad", "Coordinator stalled"] };
 const outcomePill = o => { const [cls, label] = OUTCOME[o] || ["bad", o]; return h("span", { class: "pill " + cls }, label); };
 const FINISH = { stop: "ended by itself", length: "stopped at the token limit" };
 const STATES = [
@@ -61,6 +61,17 @@ const tile = (label, value, note, unit) => h("div", { class: "tile" }, h("div", 
   h("div", { class: "value" }, value, unit ? h("small", null, " " + unit) : null), note ? h("div", { class: "note" }, note) : null);
 const head = (title, text, ...actions) => h("div", { class: "head" }, h("div", null, h("h1", null, title), text ? h("p", null, text) : null), h("div", { class: "actions" }, actions));
 const copyBtn = text => { const b = h("button", { type: "button", onclick: async () => { await navigator.clipboard.writeText(text); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1500); } }, "Copy"); return b; };
+const ageOf = sec => sec == null ? "age unknown" : sec < 90 ? `${Math.round(sec)} s old` : sec < 5400 ? `${Math.round(sec / 60)} minutes old` : sec < 172800 ? `${Math.round(sec / 3600)} hours old` : `${Math.round(sec / 86400)} days old`;
+// Tracker mode (docs/DASHBOARD.md section 13): what the page reads from the tracker, and whether it may give an order.
+function trackerNote(t) {
+  if (!t) return null;
+  const first = t.ok ? `Tracker mode. The hosts and the registry of this page are those of the tracker at ${t.tracker}.`
+    : `Tracker mode, but the tracker at ${t.tracker} does not answer${t.error ? " (" + t.error + ")" : ""}. The list is the last one it gave.`;
+  return h("div", { class: "callout" + (t.ok ? "" : " bad"), style: { marginBottom: "16px" } }, h("div", null, first),
+    h("div", { class: "small" }, t.read_only ? h("span", null, h("b", null, "Read only. "), `${t.why_read_only}. Join now, Benchmark, a plan and a run that need a host behind an agent are refused.`)
+      : "This machine holds the operator key: Join now, Benchmark, plans and runs go through the tracker. The key is the only check the tracker makes. Security is deferred by ADR-009, not forgotten."));
+}
+const PATH_NAME = { lan: "direct, same home", mapped: "direct, mapped port", reverse: "direct, dialed back", punch: "direct, hole punched", relay: "relay", loopback: "same machine" };
 
 // ---- shared data ---------------------------------------------------------------------------------------------------------------
 const cache = { runs: null, runsAt: 0, peers: null, placements: null };
@@ -113,7 +124,8 @@ function liveCard(a, onDone) {
   } }, "Stop run") : h("span", { class: "muted small" }, "Started from a terminal. Stop it there.");
   return h("section", { class: "card stack" },
     h("div", { class: "banner" }, h("div", null, h("span", { class: "pill live" }, "Run in flight"), " ", h("b", { class: "mono" }, a.run_id || "unnamed"),
-      h("div", { class: "muted small" }, `${a.session} · ${a.placement || ""}`)), stop),
+      h("div", { class: "muted small" }, `${a.session} · ${a.placement || ""}`),
+      a.phase || a.net ? h("div", { class: "small" }, a.net ? h("span", { class: "chip" }, "through the tracker") : null, a.phase ? ` Now: ${a.phase}.` : "") : null), stop),
     h("div", null, h("div", { class: "progress", role: "progressbar", "aria-valuenow": Math.round(pct), "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", { style: { width: pct + "%" } })),
       h("div", { class: "row small muted", style: { marginTop: "6px" } }, h("span", null, `${a.prompts_done} of ${a.prompts_total} prompts done`), h("span", null, `${int(a.tokens_done)} tokens`),
         h("span", null, "running for " + dur(a.elapsed_s)), est != null ? h("span", null, est > 0 ? `about ${dur(est)} left by the estimate` : "past the estimate") : null)),
@@ -144,7 +156,8 @@ function runRows(runs, { machines = true, pick = null, onPick = null } = {}) {
       pick ? h("td", { onclick: ev => ev.stopPropagation() }, h("input", { type: "checkbox", checked: pick.has(r.id), "aria-label": "Compare " + r.run_id,
         onchange: ev => { if (ev.target.checked) pick.add(r.id); else pick.delete(r.id); onPick(); } })) : null,
       h("td", { class: "num", style: { textAlign: "left" } }, when(r.ts)),
-      h("td", null, h("a", { class: "mono", href: `#/runs/${r.session}/${r.run_id}` }, r.run_id), h("div", { class: "sub" }, r.session)),
+      h("td", null, h("a", { class: "mono", href: `#/runs/${r.session}/${r.run_id}` }, r.run_id),
+        h("div", { class: "sub" }, r.session, r.net ? " · net mode" + (r.path_counts ? ": " + Object.entries(r.path_counts).map(([k, n]) => `${n} ${PATH_NAME[k] || k}`).join("; ") : "") : "")),
       h("td", null, shortModel(r.model)), h("td", null, r.mode),
       machines ? h("td", null, r.hosts.join(", ") || NA) : null,
       h("td", { class: "num" }, r.tokens_out ? int(r.tokens_out) : NA), h("td", { class: "num" }, ms(r.ms_per_step)),
@@ -261,13 +274,15 @@ let workerHours = 24;
 async function pageWorkers(main) {
   await loadRuns();
   const body = h("div");
+  let tk = null;
+  try { tk = (await api.get("/api/tracker")).tracker; } catch (e) { tk = null; }
   const probe = h("button", { onclick: async () => { probe.disabled = true; try { await api.post("/api/peers/probe"); } finally { probe.disabled = false; } draw(); } }, "Probe now");
-  main.append(head("Workers", "Every machine in peers.yaml on this operator. Reachable means its ssh port answers; no login is made. The history starts when this page first ran.",
+  main.append(head("Workers", tk ? "Every machine in peers.yaml and every host the tracker knows, in one list. A machine over ssh is reachable when its ssh port answers; a host behind an agent when the tracker says its agent is online. No login is made."
+    : "Every machine in peers.yaml on this operator. Reachable means its ssh port answers; no login is made. The history starts when this page first ran.",
     seg([[24, "24 hours"], [168, "7 days"]], workerHours, v => { workerHours = v; draw(); }), probe), body);
 
   let reg = { exists: false, hosts: {}, enroll: {} };
   const enrollBox = h("div");
-  const ageOf = sec => sec == null ? "age unknown" : sec < 90 ? `${Math.round(sec)} s old` : sec < 5400 ? `${Math.round(sec / 60)} minutes old` : sec < 172800 ? `${Math.round(sec / 3600)} hours old` : `${Math.round(sec / 86400)} days old`;
   async function enroll(body) {
     try { await api.post("/api/registry/enroll", body); } catch (e) { alert(e.message); }
     draw();
@@ -286,10 +301,13 @@ async function pageWorkers(main) {
     if (!reg.exists) return h("div", { class: "small muted", style: { marginTop: "10px" } }, "No registry on this machine yet. The first join creates it.");
     if (!r) return null;
     const b = r.badge, links = r.links || [];
-    const off = !up || (reg.enroll || {}).running;
-    const btn = h("button", { disabled: off, title: up ? "Join this machine again: its inventory, the memory that is free, its links. A few seconds, no benchmark" : "The machine does not answer",
+    const closed = p.agent && tk && tk.read_only;
+    const off = !up || (reg.enroll || {}).running || closed;
+    const how = p.agent ? " The order goes to its agent through the tracker." : "";
+    const no = closed ? "This page is read only: " + tk.why_read_only : p.agent ? "Its agent is not online" : "The machine does not answer";
+    const btn = h("button", { disabled: off, title: up && !closed ? "Join this machine again: its inventory, the memory that is free, its links. A few seconds, no benchmark." + how : no,
       onclick: () => enroll({ peer: p.name }) }, "Join now");
-    const benchBtn = h("button", { disabled: off, title: up ? "Run the fixed test on this machine: the device summary and every profile of the catalog it lacks. Minutes on a GPU, far longer on a slow CPU" : "The machine does not answer",
+    const benchBtn = h("button", { disabled: off, title: up && !closed ? "Run the fixed test on this machine: the device summary and every profile of the catalog it lacks. Minutes on a GPU, far longer on a slow CPU." + how : no,
       onclick: () => enroll({ peer: p.name, bench: true }) }, "Benchmark");
     const mem = r.memory && r.memory.available_bytes != null && r.memory.total_bytes ? `Memory at join: ${(r.memory.available_bytes / 1e9).toFixed(1)} of ${(r.memory.total_bytes / 1e9).toFixed(1)} GB free, ${ageOf(r.memory.age_s)}.` : "Memory at join: not read.";
     return h("div", { style: { marginTop: "10px" } },
@@ -304,36 +322,50 @@ async function pageWorkers(main) {
         (r.skipped || []).map(x => h("div", { class: "small muted" }, `Skipped ${x.shape_key} (${x.mode}): ${x.why}`))));
   }
   function card(p) {
-    const f = (p.join && p.join.facts) || {}, st = p.status, up = reachable(p);
+    const f = (p.join && p.join.facts) || {}, st = p.status, up = reachable(p), t = p.tracker, inv = (t && t.inventory) || {};
+    const pill = p.operator ? "This machine" : p.agent ? (t && !t.on_tracker ? "Not on the tracker" : up ? "Agent online" : "Agent gone") : up ? "Reachable" : st ? "Not reachable" : "Not probed yet";
+    const sign = t && t.on_tracker ? `agent ${t.state}` + (t.silent_s != null ? `, last sign ${Math.round(t.silent_s)} s ago` : ", no sign since the tracker started") : p.operator ? "it gives the orders; it runs no agent of its own" : "no agent of this name on the tracker";
+    const home = t && t.home ? t.home.label + (t.home.with.length ? `, with ${t.home.with.join(", ")}` : t.home.known ? ", no other host of the list" : "") : NA;
+    const memNow = t && t.memory ? `${(t.memory.available_bytes / 1e9).toFixed(1)} of ${(t.memory.total_bytes / 1e9).toFixed(1)} GB free, ${ageOf(t.memory.age_s)}` : "not read";
     const fails = p.join ? p.join.checks.filter(c => c.status === "FAIL") : [];
     const result = h("div");
     const check = h("button", { onclick: async () => {
-      check.disabled = true; put(result, h("div", { class: "muted small" }, "Logging in and loading torch. This takes a few seconds."));
+      check.disabled = true; put(result, h("div", { class: "muted small" }, p.agent ? "Reading the hashes its agent announced." : "Logging in and loading torch. This takes a few seconds."));
       try {
         const r = await api.post("/api/peers/check", { peer: p.name });
-        put(result, h("div", { class: "callout" + (r.ok && r.engine_matches ? "" : " bad") }, r.ok
+        put(result, h("div", { class: "callout" + (r.ok && r.engine_matches && (!r.agent || r.all_match) ? "" : " bad") }, r.ok && r.agent
+          ? [h("div", null, `The code its agent announced, against this machine: ${r.code.text}. No login was made.`),
+            h("div", null, r.all_match ? "Engine, networking and compute files are equal. A run accepts it." : "A run refuses a host whose engine or networking files differ. Pull the repository there; its agent then joins again.")]
+          : r.ok
           ? [h("div", null, `torch ${r.torch} on ${r.device}, answered in ${dur(r.seconds)}.`),
             h("div", null, r.engine_matches ? "Engine files match this machine. Preflight will accept it." : "Engine files differ from this machine. Preflight will refuse the run. Pull the repository there.")]
           : "The check failed: " + r.error));
       } catch (e) { put(result, h("div", { class: "callout bad" }, e.message)); }
       check.disabled = false;
-    } }, "Check engine");
+    } }, p.agent ? "Check code" : "Check engine");
     return h("section", { class: "card peer" },
-      h("h3", null, p.name, h("span", { class: "pill " + (up ? "good" : st ? "bad" : "") }, p.operator ? "This machine" : up ? "Reachable" : st ? "Not reachable" : "Not probed yet"),
-        p.operator ? h("span", { class: "chip" }, "operator") : null, h("span", { class: "chip" }, p.backend === "metal" ? "Metal" : p.backend === "cuda" ? "CUDA" : (p.backend || "unknown"))),
+      h("h3", null, p.name, h("span", { class: "pill " + (up ? "good" : st ? "bad" : "") }, pill),
+        p.operator ? h("span", { class: "chip" }, "operator") : null, t && !p.operator ? h("span", { class: "chip" }, t.reach) : null,
+        h("span", { class: "chip" }, p.backend === "metal" ? "Metal" : p.backend === "cuda" ? "CUDA" : (p.backend || "unknown"))),
       h("dl", { class: "kv" },
-        h("dt", null, "Host"), h("dd", null, p.host || NA, f.os ? ` · ${f.os}${f.wsl === "1" ? " (WSL2)" : ""}` : ""),
-        h("dt", null, "GPU"), h("dd", null, f.gpu ? f.gpu.split(",").slice(0, 2).join(",") : p.backend === "metal" ? "Apple GPU (Metal)" : NA),
+        h("dt", null, "Host"), h("dd", null, p.host || NA, f.os ? ` · ${f.os}${f.wsl === "1" ? " (WSL2)" : ""}` : inv.os ? ` · ${inv.os}${inv.wsl ? " (WSL2)" : ""}` : ""),
+        h("dt", null, "GPU"), h("dd", null, f.gpu ? f.gpu.split(",").slice(0, 2).join(",") : inv.gpu ? String(inv.gpu) : inv.chip ? String(inv.chip) : p.backend === "metal" ? "Apple GPU (Metal)" : NA),
         h("dt", null, "Memory"), h("dd", null, p.mem_gb ? `${p.mem_gb} GB` : NA),
         h("dt", null, "Address"), h("dd", { class: "mono" }, p.bind || NA, f.link_type ? h("span", { class: "muted" }, "  " + f.link_type) : null),
-        h("dt", null, "Software"), h("dd", null, f.torch ? `torch ${f.torch.split(" ")[0]}` : "torch unknown", f.sha ? `, repository ${f.sha}` : ""),
-        h("dt", null, "Last seen"), h("dd", null, p.operator ? "always, it runs this page" : up ? `now, ${st.ms.toFixed(0)} ms to connect` : ago(p.seen && p.seen.last_ok), !up && st ? h("div", { class: "muted small" }, st.detail) : null),
+        h("dt", null, "Software"), h("dd", null, f.torch ? `torch ${f.torch.split(" ")[0]}` : inv.torch ? `torch ${String(inv.torch).split(" ")[0]}` : "torch unknown", f.sha ? `, repository ${f.sha}` : ""),
+        h("dt", null, "Last seen"), h("dd", null, p.operator ? "always, it runs this page" : up ? (st.ms != null ? `now, ${st.ms.toFixed(0)} ms to connect` : "now, " + st.detail) : ago(p.seen && p.seen.last_ok), !up && st ? h("div", { class: "muted small" }, st.detail) : null),
+        t ? [h("dt", null, "On the tracker"), h("dd", null, sign),
+          h("dt", null, "Home"), h("dd", null, home),
+          h("dt", null, "Code"), h("dd", null, t.code ? (p.operator ? "the operator's own" : `against this machine: ${t.code.text}`) : "not announced"),
+          h("dt", null, "Power"), h("dd", null, t.power || "not read"),
+          h("dt", null, "Free memory"), h("dd", null, memNow)] : null,
         h("dt", null, "Runs"), h("dd", null, p.runs.count ? [`${p.runs.count} (${p.runs.completed} completed), last `, h("a", { href: "#/runs/" + p.runs.last_id }, when(Date.parse(p.runs.last) / 1000))] : "none yet")),
       p.operator ? null : [strip(p.strip, { hours: workerHours }),
         h("div", { class: "small muted" }, p.probes ? `Reachable in ${Math.round(p.uptime * 100)}% of ${p.probes} probes` : "No probe in this window")],
       p.join ? h("details", { style: { marginTop: "10px" } },
         h("summary", null, `Join report of ${p.join.date ? p.join.date.slice(0, 10) : "unknown date"}: ${fails.length ? fails.length + " check" + (fails.length > 1 ? "s" : "") + " failed" : "all checks passed or were skipped"}`),
         dataTable([{ label: "Check", get: c => c.name }, { label: "Result", get: c => c.status }, { label: "Message", get: c => c.message }], p.join.checks))
+        : p.agent ? h("div", { class: "small muted", style: { marginTop: "10px" } }, "It joined through its agent, so this machine holds no join report of it.")
         : h("div", { class: "small muted", style: { marginTop: "10px" } }, "No join report from this machine. ", h("a", { href: "#/connect" }, "Run the join tool on it.")),
       records(p, up),
       h("div", { class: "row", style: { marginTop: "12px" } }, check), result);
@@ -343,19 +375,29 @@ async function pageWorkers(main) {
     try { reg = await api.get("/api/registry"); } catch (e) { reg = { exists: false, hosts: {}, enroll: {} }; }
     const up = d.peers.filter(reachable), down = d.peers.filter(p => !reachable(p));
     navCounts();
-    put(body, enrollStatus(),
+    tk = d.tracker || tk;
+    const pairCols = [{ label: "Pair", get: x => `${x.a} and ${x.b}` }, { label: "Path a run takes now", get: x => x.path ? (PATH_NAME[x.path] || x.path) : "none measured that still holds" },
+      { label: "Round trip", num: true, get: x => x.rtt_ms == null ? NA : ms(x.rtt_ms) }, { label: "MB/s there", num: true, get: x => x.out_mb_per_s == null ? NA : x.out_mb_per_s.toFixed(1) },
+      { label: "MB/s back", num: true, get: x => x.back_mb_per_s == null ? NA : x.back_mb_per_s.toFixed(1) }, { label: "Measured", get: x => ageOf(x.age_s).replace(" old", " ago") + (x.stale.length ? ` (stale: ${x.stale.join("; ")})` : "") },
+      { label: "Paths measured", get: x => x.measured.map(k => PATH_NAME[k] || k).join("; ") + (x.failed.length ? `. Failed: ${x.failed.map(k => PATH_NAME[k] || k).join("; ")}` : "") },
+      { label: "Homes", get: x => x.one_home ? "one home" : "two homes, or not known" }];
+    put(body, trackerNote(tk), enrollStatus(),
+      reg.source ? h("div", { class: "muted small", style: { marginBottom: "10px" } }, `Registry: ${reg.source}, read through a copy on this machine, ${reg.pulled || "not pulled yet"}.` + (reg.error ? ` The last pull failed: ${reg.error}.` : "")) : null,
       h("div", { class: "tiles" },
         tile("Reachable now", String(up.length), `of ${d.peers.length} machines`),
-        tile("Memory reachable", up.reduce((a, p) => a + (Number(p.mem_gb) || 0), 0).toFixed(0), "sum of the memory in peers.yaml", "GB"),
-        tile("Probe", d.probing ? `every ${Math.round(d.interval_s)} s` : "off", d.probing ? "TCP connect to the ssh port" : "started with --probe-interval 0")),
+        tile("Memory reachable", up.reduce((a, p) => a + (Number(p.mem_gb) || 0), 0).toFixed(0), tk ? "peers.yaml, and what an agent announced" : "sum of the memory in peers.yaml", "GB"),
+        tile("Probe", d.probing ? `every ${Math.round(d.interval_s)} s` : "off", d.probing ? (tk ? "ssh port, or the agent's state on the tracker" : "TCP connect to the ssh port") : "started with --probe-interval 0")),
       h("div", { class: "section-title" }, h("h2", null, "Available"), h("span", null, `${up.length} machine${up.length === 1 ? "" : "s"}`)),
       up.length ? h("div", { class: "peer-grid" }, up.map(card)) : h("div", { class: "empty" }, "No machine answers."),
       h("div", { class: "section-title" }, h("h2", null, "Not available"), h("span", null, down.length ? "known machines that do not answer now" : "every known machine answers")),
       down.length ? h("div", { class: "peer-grid" }, down.map(card)) : null,
+      tk ? h("section", { class: "card stack", style: { marginTop: "22px" } }, h("h2", null, "Links between the hosts"),
+        h("p", { class: "sub small" }, "From the last link measurement of each pair in the tracker's registry. A join measures them; a plan measures a stale one again."),
+        (d.pairs || []).length ? h("div", { class: "scroll" }, dataTable(pairCols, d.pairs)) : h("div", { class: "empty" }, "No link of these hosts was measured yet.")) : null,
       h("div", { class: "row", style: { marginTop: "22px" } }, h("a", { class: "btn", href: "#/connect" }, "Connect another device")));
   }
   await draw();
-  timers.push(setInterval(draw, 60000));
+  timers.push(setInterval(draw, tk ? 15000 : 60000));
   timers.push(setInterval(() => { if ((reg.enroll || {}).running) draw(); }, 10000));
 }
 
@@ -366,6 +408,13 @@ async function pageConnect(main) {
   let os = "unix", chosen = null, previewed = null;
   const listenBox = h("div"), inboxBox = h("div"), reportBox = h("div"), applyBox = h("div"), cmdBox = h("div", { class: "stack" });
   const s1 = h("div", { class: "step" }), s3 = h("div", { class: "step" }), s4 = h("div", { class: "step" });
+  const tk = d.tracker, agentBox = h("div"), before = new Set(((tk && tk.hosts) || []).map(x => x.host));
+  function paintAgents(t) {
+    const rows = (t && t.hosts) || [];
+    put(agentBox, rows.length ? dataTable([{ label: "Host", get: x => x.host + (before.has(x.host) ? "" : "  (new)") }, { label: "Agent", get: x => x.state },
+      { label: "Last sign", get: x => x.silent_s == null ? "none since the tracker started" : `${Math.round(x.silent_s)} s ago` }, { label: "Machine", get: x => x.machine || NA }], rows)
+      : h("div", { class: "empty" }, t && !t.ok ? "The tracker does not answer." : "No host has announced to the tracker yet. This list refreshes by itself."));
+  }
 
   function paintCmd() {
     const cmd = inv[os];
@@ -438,12 +487,23 @@ async function pageConnect(main) {
     h("p", { class: "muted small" }, "On a machine that is already set up, drop --install (or -Install). A machine that cannot reach this one writes the report to a file: copy it into ~/.nocturne/join on this machine.")));
   s3.append(h("div", null, h("h2", null, "Pick the report"), inboxBox, reportBox));
   s4.append(h("div", null, h("h2", null, "Add the machine to the peer list"), h("p", { class: "sub" }, "This edits ~/.ssh/config and ~/.nocturne/peers.yaml through the join tool. Preview first."), applyBox));
-  main.append(head("Connect a device", "Four steps. The join tool does the work; this page calls it and shows what it says."),
+  main.append(head("Connect a device", tk ? "Through the tracker: one line on the new machine, at any home. On this LAN over ssh: the four steps below." : "Four steps. The join tool does the work; this page calls it and shows what it says."));
+  if (tk) {
+    main.append(trackerNote(tk), h("section", { class: "card stack", style: { marginBottom: "18px" } }, h("h2", null, "Join through the tracker"),
+      h("p", { class: "sub" }, "Paste this line in a terminal on the new machine (macOS, Linux, or WSL2 on Windows). It starts an agent that dials out to the tracker. The machine appears in the list below, and under Workers, by itself. docs/GUEST_JOIN.md says what the line does."),
+      h("pre", { class: "cmd" }, tk.line), h("div", { class: "row" }, copyBtn(tk.line), h("span", { class: "muted small" }, `The address in the line is ${tk.address}. The tracker has no sign in. Security is deferred by ADR-009, not forgotten.`)),
+      h("details", null, h("summary", { class: "small" }, "The line that leaves"), h("pre", { class: "cmd" }, tk.leave), h("div", { class: "row" }, copyBtn(tk.leave))),
+      h("h3", { class: "small" }, "Hosts of the tracker now"), agentBox),
+      h("div", { class: "section-title" }, h("h2", null, "A machine on this LAN, over ssh"), h("span", null, "four steps")));
+    paintAgents(tk);
+  }
+  main.append(
     h("div", { class: "callout", style: { marginBottom: "18px" } }, "Run this only on a network you trust. The join script opens ssh and ports 50070 to 50079 to the local network and authorizes this machine's key. The receiver has no authentication. Security is deferred by ADR-009, not forgotten."),
     h("div", { class: "steps" }, s1, s2, s3, s4));
   paintCmd(); paintListener(d.listener); paintInbox(d.inbox); paintReport();
   timers.push(setInterval(async () => {
     const n = await api.get("/api/join");
+    if (tk) paintAgents(n.tracker);
     if (!document.activeElement || document.activeElement.tagName !== "BUTTON") paintListener(n.listener);
     if (JSON.stringify(n.inbox.map(r => r.file)) !== JSON.stringify(d.inbox.map(r => r.file))) { d.inbox = n.inbox; paintInbox(n.inbox); }
   }, 3000));
@@ -534,6 +594,7 @@ async function pageRun(main) {
       h("div", { class: c ? "callout" : "callout bad" }, why),
       decision.badge && decision.badge.text.startsWith("estimated") ? h("div", { class: "callout" + (decision.badge.cls === "bad" ? " bad" : "") },
         `This plan is ${decision.badge.text}: ${decision.badge.why}. Plan again after the Workers page shows the profile.`) : null,
+      decision.registry_note ? h("div", { class: "muted small" }, `Profiles and links of this plan: ${decision.registry_note}.`) : null,
       s.allow_extra_hosts ? h("div", { class: "callout" }, "More machines than needed were allowed (--allow-extra-hosts). This is for experiments. The run record says so.") : null,
       c ? [stagesView(c.stages, s.requester),
         h("div", { class: "tiles" },
@@ -607,7 +668,8 @@ async function pageRun(main) {
       return h("div", { class: "mrow" },
         h("input", { type: "checkbox", checked: st.on, disabled: m.operator, "aria-label": "Use " + m.name, onchange: ev => { st.on = ev.target.checked; decideSoon(); } }),
         h("div", null, h("b", null, m.name), " ", h("span", { class: "chip" }, m.device), " ",
-          m.operator ? h("span", { class: "muted small" }, "this machine: holds the model, coordinates") : h("span", { class: "pill " + (m.reachable ? "good" : "bad") }, m.reachable ? "Reachable" : "Not reachable"),
+          m.operator ? h("span", { class: "muted small" }, "this machine: holds the model, coordinates") : h("span", { class: "pill " + (m.reachable ? "good" : "bad") }, m.agent ? (m.reachable ? "Agent online" : "Agent gone") : m.reachable ? "Reachable" : "Not reachable"),
+          md.tracker && !m.operator ? [" ", h("span", { class: "chip" }, m.reach)] : null,
           h("div", { class: "muted small" }, m.budget_note)),
         h("label", { class: "field" }, "Budget, GB", h("input", { type: "number", min: 0.5, max: 512, step: 0.1, value: st.budget, style: { width: "84px" }, oninput: ev => { st.budget = Number(ev.target.value); if (st.budget >= 0.5) decideSoon(); } })));
     });
@@ -675,7 +737,7 @@ async function pageRun(main) {
       let file = form.placement;
       if (form.source === "model" && !v2) { const c = chosen(); file = (await api.post("/api/placements/save", { name: c.name, yaml: c.yaml })).file; }
       const r = await api.post("/api/runs/launch", form.source === "model" && v2 ? { ...spec(), plan: decision.plan } : { ...spec(), placement: file });
-      put(msg, h("div", { class: "callout" }, "Started ", h("b", { class: "mono" }, r.run_id), ". When it ends it appears under ", h("a", { href: `#/runs/${r.session}/${r.run_id}` }, "Runs"), "."));
+      put(msg, h("div", { class: "callout" }, "Started ", h("b", { class: "mono" }, r.run_id), r.net ? " as a net mode run, through the tracker" : "", ". When it ends it appears under ", h("a", { href: `#/runs/${r.session}/${r.run_id}` }, "Runs"), "."));
       started = r; await pollActive();
     } catch (e) { put(msg, h("div", { class: "callout bad" }, e.message)); }
     gate();
@@ -685,7 +747,9 @@ async function pageRun(main) {
     if (started && !list.find(a => a.run_id === started.run_id)) { const r = started; started = null; cache.runsAt = 0; location.hash = `#/runs/${r.session}/${r.run_id}`; }
   });
 
-  main.append(head("New run", "Choose a model and the machines. The planner decides how to split it. The run is recorded like any other, under experiments/dashboard."), liveArea(h("div")),
+  main.append(head("New run", "Choose a model and the machines. The planner decides how to split it. The run is recorded like any other, under experiments/dashboard."), trackerNote(md.tracker) || "",
+    md.tracker ? h("p", { class: "muted small", style: { marginBottom: "12px" } }, "The planner reads the profiles and links of every ticked host from the tracker's registry. A run with a host behind an agent starts as a net mode run (hybrid_run --tracker).") : "",
+    liveArea(h("div")),
     h("div", { class: "split", style: { marginTop: "16px" } },
       h("div", { class: "stack" }, sourceBox, h("section", { class: "card stack" }, h("h2", null, "Prompts"), promptBox)),
       h("div", { class: "stack" },
@@ -741,6 +805,34 @@ async function pageRuns(main) {
   draw();
 }
 
+// The network part of a net mode run (docs/INTERNET.md sections 5 to 9): the path of each pair, the routers, the relay.
+function networkCard(n) {
+  const f = n.final, relay = n.relay;
+  const answer = a => !a ? "not asked" : a.status === "complete" ? `${a.backend || "the router"} answered: ${a.entries} mapping${a.entries === 1 ? "" : "s"}, ${a.ours} of them ours` + (a.held.length ? `; the run holds port ${a.held.join(", ")}` : "")
+    : `${a.status || "no answer"}${a.why ? ": " + a.why : ""}`;
+  const left = r => r.clean === true ? "nothing of this run left" : r.clean === false ? `left on the router: ${r.left.join(", ") || "not listed"}` : "not known" + (r.cleanup_why ? `: ${r.cleanup_why}` : "");
+  const ports = r => Object.entries(r.ports).map(([port, v]) => `${port} ${v}`).join("; ") || "none asked";
+  const steps = x => x.steps.filter(st => st.ok || (st.why && st.why !== "off")).map(st => `${PATH_NAME[st.step] || st.step}: ${st.ok ? "taken" : st.why}`).join("; ");
+  return h("section", { class: "card stack" }, h("h2", null, "Network"),
+    h("p", { class: "sub small" }, `A net mode run: ${n.agent_hosts.length ? n.agent_hosts.join(", ") + " behind an agent" : "no host behind an agent"}. Steps of the ladder that were allowed: ${n.steps.map(k => PATH_NAME[k] || k).join("; ") || "not recorded"}. No address is shown here.`),
+    f ? h("div", { class: "callout" + (f.before_first_request ? "" : " bad") }, f.before_first_request
+      ? `Every link was on its final path ${f.gap_s == null ? "" : dur(f.gap_s) + " "}before the first request. The last one to settle was ${f.last_link}.`
+      : `Not every link was on its final path before the first request (last: ${f.last_link || "not known"}). The token rate of this run is not clean.`,
+      f.without_moment.length || f.one_end.length ? ` Links with no moment recorded: ${f.without_moment.join(", ") || "none"}. Links timed at one end only: ${f.one_end.join(", ") || "none"}.` : "",
+      f.rule ? h("div", { class: "small muted" }, "Rule: " + f.rule + ".") : null)
+      : h("div", { class: "callout bad" }, "The record does not say when the links took their final path."),
+    h("h3", { class: "small" }, "The path of each pair"),
+    h("div", { class: "scroll" }, dataTable([{ label: "Link", get: x => x.link }, { label: "Kind", get: x => x.kind }, { label: "Hosts", get: x => (x.hosts || []).join(" and ") },
+      { label: "Ranks", get: x => (x.ranks || []).join(" and ") }, { label: "Path", get: x => PATH_NAME[x.path] || x.path }, { label: "Dialed by", get: x => x.dialed_by || NA },
+      { label: "Time to connect", num: true, get: x => x.total_s == null ? NA : ms(x.total_s * 1000) }, { label: "Bytes through the relay", num: true, get: x => x.relay_bytes ? bytes(x.relay_bytes) : "0 B" },
+      { label: "Moved off the relay", get: x => x.moved ? (x.on_relay_s == null ? "yes" : `yes, after ${ms(x.on_relay_s * 1000)}`) : x.path === "relay" ? "no, it stayed" : "no" }, { label: "Why this path", get: steps }], n.paths)),
+    h("h3", { class: "small" }, "What each router answered"),
+    n.routers.length ? h("div", { class: "scroll" }, dataTable([{ label: "Host", get: r => r.host }, { label: "Ports of the run", get: ports },
+      { label: "Before", get: r => answer(r.before) }, { label: "During", get: r => answer(r.during) }, { label: "After", get: r => answer(r.after) },
+      { label: "Removed", get: r => r.removed.join(", ") || "none" }, { label: "After the run", get: left }], n.routers)) : h("div", { class: "muted small" }, "No router was asked for a port in this run."),
+    relay ? h("p", { class: "muted small" }, `Relay: ${bytes(relay.bytes)} passed through it, of a cap of ${bytes(relay.cap_bytes)}; ${relay.links == null ? "links through it not counted" : relay.links + " link" + (relay.links === 1 ? "" : "s") + " through it"}; closed: ${relay.closed || "not recorded"}.`) : null);
+}
+
 // The timeline of one run: two lanes per device, drawn by /lanes.js (the renderer of timeline.html), and the table under it.
 function lanesCard(session, runId) {
   const box = h("div", null, h("p", { class: "muted small" }, "Reading the recorded timeline. A long TP run takes some seconds.")), tbl = h("div", { class: "scroll" });
@@ -773,9 +865,10 @@ async function pageRunDetail(main, session, runId) {
       outcomePill(r.outcome), r.has_card ? h("a", { class: "btn", href: file("run_card.html"), target: "_blank", rel: "noopener" }, "Open run card") : null,
       r.files.includes("timeline.html") ? h("a", { class: "btn", href: file("timeline.html"), target: "_blank", rel: "noopener" }, "Open timeline") : null, h("a", { class: "btn", href: "#/runs" }, "All runs")),
     r.error ? h("div", { class: "callout bad", style: { marginBottom: "16px" } }, h("b", null, "Error. "), String(r.error)) : "",
+    r.record_from === "masked copy" ? h("div", { class: "callout", style: { marginBottom: "16px" } }, "The record of this run is the masked copy kept under away/records of its session: the run went through a public address, so its record.json and operator log are not in the repository.") : "",
     h("div", { class: "stack" },
       h("div", { class: "tiles" },
-        tile("Total time", dur(r.wall_s), "from start to the last line of the operator log"),
+        tile("Total time", dur(r.wall_s), r.has_log === false ? "the operator log is not kept with this run" : "from start to the last line of the operator log"),
         tile("Load", dur(r.load_s), r.shipped_bytes ? `${bytes(r.shipped_bytes)} of weights shipped` : r.shipped_bytes === 0 ? "weights came from the slice cache" : "weights read locally"),
         tile("Generation", dur(r.gen_s), r.first_token_s != null ? `first token after ${dur(r.first_token_s)} (median)` : "prefill not recorded"),
         tile("Per decode step", ms(r.ms_per_step), r.tok_per_s ? `${r.tok_per_s.toFixed(2)} tokens per second, pooled` : null),
@@ -797,6 +890,7 @@ async function pageRunDetail(main, session, runId) {
         draw: w => stackedRows(w, stateRows, stateSeries, { fmt: ms, labelW: 130 }),
         table: { cols: [{ label: "Device", get: x => x.label }, ...stateSeries.map((p, i) => ({ label: p.label, num: true, get: x => ms(x.parts[i]) })),
           { label: "Wait split", get: x => x.split }], rows: stateRows } }) : null,
+      r.network ? networkCard(r.network) : null,
       r.has_timeline ? lanesCard(session, runId) : null,
       chartCard({ title: "Time per decode step, by rank", legend: PARTS,
         note: "Each rank's step, split into what it did. Wait for input is mostly the time the other stages compute, so it is not network time alone.",

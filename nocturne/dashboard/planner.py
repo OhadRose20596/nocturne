@@ -132,6 +132,7 @@ def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, 
     if not jobs.machines.acquire(blocking=False):       # the same lock as the start of a run: neither starts while the other holds it
         raise JobError("another plan is being made, or a run is starting; the link probe uses one port")
     try:
+        note = None
         busy = jobs.active_runs()
         if busy:
             raise JobError(f"run {busy[0]['run_id']} is in flight; a plan probes the links and may time the machines that run is measuring. Plan when it has ended")
@@ -140,8 +141,11 @@ def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, 
             got = view.refresh()
             if got.get("error"):
                 raise JobError(f"the tracker's registry could not be read ({got['error']}); the plan would rest on the copy of {view.reg.age_text()}. Plan when the tracker answers")
-            v["registry_note"] = "the tracker's registry" + "".join(f"; {h}: {x['profiles']} profiles sent to the tracker" for h, x in sent["hosts"].items() if x["profiles"])
-        return _decide(v, peers_path, run, extra)
+            note = "the tracker's registry" + "".join(f"; {h}: {x['profiles']} profiles sent to the tracker" for h, x in sent["hosts"].items() if x["profiles"])
+        out = _decide(v, peers_path, run, extra)
+        if note and isinstance(out, dict):
+            out["registry_note"] = note
+        return out
     finally:
         jobs.machines.release()
 
