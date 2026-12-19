@@ -1,5 +1,6 @@
 """What the operator of a run pushes to the tracker for the read only page (docs/INTERNET.md section 14): the line of a
 run in flight and the pages of a finished run. Run: .venv/bin/python -m pytest tests/tracker/test_pushed.py"""
+import json
 import os
 
 import httpx
@@ -106,9 +107,73 @@ def test_past_the_cap_the_runs_pushed_first_are_removed(tmp_path):
     with pytest.raises(ValueError, match="too large"):
         p.put_page("s", "R2", "timeline.html", b"x" * 2501)
     clock.t += 1
-    gone = p.put_run("s", "R3", ROW)["removed"] + p.put_page("s", "R3", "timeline.html", b"x" * 2400)["removed"]
-    assert gone == ["s/R1", "s/R2"]                                 # the run just written stays, even alone over the cap
-    assert [r["run_id"] for r in p.runs()] == ["R3"]
+    meta = len(json.dumps(dict(ROW, run_id="R3", session="s", pushed_at=clock.t)))
+    gone = p.put_run("s", "R3", ROW)["removed"] + p.put_page("s", "R3", "timeline.html", b"x" * (2500 - meta - 10))["removed"]
+    assert gone == ["s/R1", "s/R2"] and [r["run_id"] for r in p.runs()] == ["R3"]            # the run just written stays; the older ones made room
+
+
+def used(root):
+    return sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+
+
+def test_review_m1_the_cap_is_never_passed_and_a_run_that_does_not_fit_removes_nothing(tmp_path, monkeypatch):
+    clock = Clock()
+    p = Pushed(tmp_path / "pages", cap_bytes=1024, now=clock)
+    p.put_run("s", "R1", ROW)
+    p.put_page("s", "R1", "run_card.html", b"x" * 700)
+    clock.t += 1
+    assert p.put_run("s", "R2", ROW)["removed"] == ["s/R1"]                                  # the line of a run counts: R1 goes before the line of R2 is written
+    p.put_page("s", "R2", "run_card.html", b"x" * 700)
+    with pytest.raises(ValueError, match="does not fit under the cap of the pages"):         # the second page does not fit beside the first
+        p.put_page("s", "R2", "timeline.html", b"x" * 700)
+    assert used(tmp_path / "pages") <= 1024 and [(r["run_id"], r["pages"]) for r in p.runs()] == [("R2", ["run_card.html"])]
+    q = Pushed(tmp_path / "small", cap_bytes=100, now=clock)
+    with pytest.raises(ValueError, match="does not fit under the cap"):                      # a line alone that is larger than the cap
+        q.put_run("s", "R1", ROW)
+    assert not (tmp_path / "small" / "s" / "R1").exists()
+    clock.t += 1
+    monkeypatch.setattr(pushed.shutil, "rmtree", lambda *a, **k: None)                       # a run that cannot be removed frees nothing
+    with pytest.raises(ValueError, match="older runs could not be removed"):
+        p.put_run("s", "R3", ROW)
+    assert [r["run_id"] for r in p.runs()] == ["R2"] and p.page("s", "R2", "run_card.html") == b"x" * 700 and used(tmp_path / "pages") <= 1024
+    monkeypatch.undo()
+    assert p.put_run("s", "R3", ROW)["removed"] == ["s/R2"] and used(tmp_path / "pages") <= 1024
+
+
+def test_review_m2_no_write_scan_or_removal_goes_through_a_link(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "R1").mkdir(parents=True)
+    (outside / "R1" / "meta.json").write_text(json.dumps(dict(ROW, session="s", run_id="R1", pushed_at=1.0)))
+    (outside / "R1" / "keep.txt").write_text("not the tracker's")
+    p = Pushed(tmp_path / "pages")
+    p.put_run("t", "R0", ROW)
+    os.symlink(outside, tmp_path / "pages" / "s")                                            # a session folder that is a link
+    for call in (lambda: p.put_run("s", "R1", ROW), lambda: p.put_page("s", "R1", "run_card.html", b"x")):
+        with pytest.raises(ValueError, match="a link in the folder of the pages is not followed"):
+            call()
+    assert p.remove("s", "R1") is False and (outside / "R1" / "keep.txt").exists() and [r["run_id"] for r in p.runs()] == ["R0"]
+    assert p.page("s", "R1", "run_card.html") is None and not (outside / "R1" / "run_card.html").exists()
+    os.symlink(outside / "R1", tmp_path / "pages" / "t" / "R9")                              # a run folder that is a link
+    with pytest.raises(ValueError, match="a link in the folder"):
+        p.put_run("t", "R9", ROW)
+    assert p.remove("t", "R9") is False and [r["run_id"] for r in p.runs()] == ["R0"]
+    target = tmp_path / "target.html"                                                        # the temporary file and the target are never written through a link
+    target.write_text("private")
+    os.symlink(target, tmp_path / "pages" / "t" / "R0" / "run_card.html.part")
+    os.symlink(target, tmp_path / "pages" / "t" / "R0" / "timeline.html")
+    p.put_page("t", "R0", "run_card.html", b"<p>card</p>")
+    p.put_page("t", "R0", "timeline.html", b"<p>time</p>")
+    assert target.read_text() == "private" and p.page("t", "R0", "timeline.html") == b"<p>time</p>" and p.page("t", "R0", "run_card.html") == b"<p>card</p>"
+    os.symlink(target, tmp_path / "pages" / "t" / "R0" / "meta.json.part")
+    p.put_run("t", "R0", ROW)
+    assert target.read_text() == "private"
+    if os.name == "posix":
+        assert (tmp_path / "pages").stat().st_mode & 0o077 == 0 and (tmp_path / "pages" / "t" / "R0" / "run_card.html").stat().st_mode & 0o077 == 0
+    linked = Pushed(tmp_path / "root_link")
+    os.symlink(outside, tmp_path / "root_link")                                              # the pages folder itself is a link
+    with pytest.raises(ValueError, match="a link in the folder"):
+        linked.put_run("R1", "x", ROW)
+    assert linked.runs() == [] and linked.remove("R1", "x") is False
 
 
 # ---- over HTTP --------------------------------------------------------------------------------------------------------

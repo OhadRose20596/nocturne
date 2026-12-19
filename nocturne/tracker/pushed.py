@@ -105,16 +105,28 @@ class Pushed:
             return [dict({k: v for k, v in line.items() if k != "t"}, age_s=round(t - line["t"], 1), pushed=True) for line in self._live.values()]
 
     # ---- finished runs -----------------------------------------------------------------------------------------------
-    def _run_dir(self, session: str, run_id: str) -> Path:
-        return self.dir / _name(session, "session") / _name(run_id, "run_id")
+    def _real(self, d: Path) -> bool:
+        """No link on the way to the folder of a run: the pages folder, the session folder and the run folder."""
+        return not any(p.is_symlink() for p in (self.dir, d.parent, d))
+
+    def _run_dir(self, session: str, run_id: str, make: bool = False) -> Path:
+        """The folder of a run, reached through real folders only. make: create what is missing, for the owner alone."""
+        d = self.dir / _name(session, "session") / _name(run_id, "run_id")
+        if not self._real(d):
+            raise ValueError("a link in the folder of the pages is not followed")
+        if make:
+            self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for p in (d.parent, d):
+                p.mkdir(exist_ok=True, mode=0o700)
+        return d
 
     def put_run(self, session: str, run_id: str, body: dict) -> dict:
         meta = clean_run(body, session, run_id)
-        d = self._run_dir(session, run_id)
         with self._lock:
-            d.mkdir(parents=True, exist_ok=True)
-            self._write(d / "meta.json", json.dumps(dict(meta, pushed_at=self.now())).encode())
-            removed = self._trim(keep=d)
+            d = self._run_dir(session, run_id)
+            data = json.dumps(dict(meta, pushed_at=self.now())).encode()
+            removed = self._room(d, "meta.json", len(data))
+            self._write(self._run_dir(session, run_id, make=True) / "meta.json", data)
         return {"ok": True, "removed": removed}
 
     def put_page(self, session: str, run_id: str, name: str, data: bytes) -> dict:
@@ -122,43 +134,64 @@ class Pushed:
             raise ValueError("only run_card.html and timeline.html are kept")
         if len(data) > MAX_PAGE or len(data) > self.cap:
             raise ValueError("the page is too large")
-        d = self._run_dir(session, run_id)
         with self._lock:
-            if not (d / "meta.json").is_file():
+            d = self._run_dir(session, run_id)
+            if (d / "meta.json").is_symlink() or not (d / "meta.json").is_file():
                 raise ValueError("send the line of the run before its pages")
+            removed = self._room(d, name, len(data))
             self._write(d / name, data)
-            removed = self._trim(keep=d)
         return {"ok": True, "bytes": len(data), "removed": removed}
 
     @staticmethod
     def _write(path: Path, data: bytes) -> None:
+        """Through a new file of its own beside the target, never through a link, then in place of the target."""
         tmp = path.with_name(path.name + ".part")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()                # what an interrupted write left; a link is removed, not followed
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)           # a link at the target is replaced, not written through
+
+    @staticmethod
+    def _size(d: Path, but: str | None = None) -> int:
+        return sum(p.lstat().st_size for p in d.iterdir() if p.name != but and not p.is_symlink() and p.is_file()) if d.is_dir() else 0
 
     def _metas(self) -> list:
         out = []
-        for f in self.dir.glob("*/*/meta.json") if self.dir.is_dir() else []:
+        if self.dir.is_symlink() or not self.dir.is_dir():
+            return out
+        for f in self.dir.glob("*/*/meta.json"):
+            if f.is_symlink() or not self._real(f.parent):
+                continue
             try:
                 m = json.loads(f.read_text())
             except (OSError, ValueError):
                 continue
-            if isinstance(m, dict) and m.get("session") == f.parent.parent.name and m.get("run_id") == f.parent.name and not f.parent.is_symlink():
+            if isinstance(m, dict) and m.get("session") == f.parent.parent.name and m.get("run_id") == f.parent.name:
                 out.append((m, f.parent))
         return out
 
-    def _trim(self, keep: Path) -> list:
-        """Under the cap again: the runs pushed first go first, the one just written stays. The names removed."""
-        rows = [(m.get("pushed_at") or 0, d, sum(p.stat().st_size for p in d.iterdir() if p.is_file())) for m, d in self._metas()]
-        total, removed = sum(r[2] for r in rows), []
-        for _, d, size in sorted(rows, key=lambda r: r[0]):
+    def _room(self, d: Path, name: str, size: int) -> list:
+        """Make room before `size` bytes are written to d/name, so that the folder never passes the cap: the line and the
+        pages of every run count. A run that does not fit alone is refused before anything is removed. Else the runs
+        pushed first go first, the run being written stays, and a folder that could not be removed frees nothing.
+        The names removed. ValueError when the write cannot fit."""
+        own = self._size(d, but=name) + size
+        if own > self.cap:
+            raise ValueError(f"the run does not fit under the cap of the pages: {own} bytes, the cap is {self.cap}")
+        others = sorted(((m.get("pushed_at") or 0, o, self._size(o)) for m, o in self._metas() if o != d), key=lambda r: r[0])
+        total, removed = own + sum(r[2] for r in others), []
+        for _, o, n in others:
             if total <= self.cap:
                 break
-            if d == keep:
+            shutil.rmtree(o, ignore_errors=True)
+            if o.exists():
                 continue
-            shutil.rmtree(d, ignore_errors=True)
-            total -= size
-            removed.append(f"{d.parent.name}/{d.name}")
+            total -= n
+            removed.append(f"{o.parent.name}/{o.name}")
+        if total > self.cap:
+            raise ValueError("the folder of the pages is over its cap and older runs could not be removed")
         return removed
 
     def runs(self) -> list:
@@ -175,15 +208,15 @@ class Pushed:
             return None
         d = self.dir / session / run_id
         f = d / name
-        if f.is_symlink() or not f.is_file() or f.resolve().parent != d.resolve() or self.dir.resolve() not in d.resolve().parents:
+        if not self._real(d) or f.is_symlink() or not f.is_file() or f.resolve().parent != d.resolve() or self.dir.resolve() not in d.resolve().parents:
             return None
         return f.read_bytes()
 
     def remove(self, session: str, run_id: str) -> bool:
-        d = self._run_dir(session, run_id)
+        d = self.dir / _name(session, "session") / _name(run_id, "run_id")
         with self._lock:
             self._live.pop((session, run_id), None)
-            if not d.is_dir() or d.is_symlink():
+            if not self._real(d) or not d.is_dir():
                 return False
             shutil.rmtree(d, ignore_errors=True)
         return True
