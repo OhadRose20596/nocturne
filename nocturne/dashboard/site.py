@@ -1,8 +1,11 @@
 """The run explorer as a static site, from one command (docs/DASHBOARD.md section 15): index.html, lanes.js, index.json
 with the work and latency numbers per run, and the data of each run as JSON text in parts of at most 15 MB.
-Usage: python -m nocturne.dashboard.site --site DIR RUN_DIR [RUN_DIR ...] [--presets FILE]
+Usage: python -m nocturne.dashboard.site --site DIR RUN_DIR [RUN_DIR ...] [--presets FILE] [--unchecked-inputs]
 A site is public: the build fails, and writes nothing, when an address, a home folder path, a prompt text or an
 output text would go into it. Host names, device names, timings, bytes, the model name and run ids do go in.
+The texts of all runs (prompts, warm-up prompts, outputs) are looked for in every file of the site. A run whose prompt
+text is not known on this machine (no job.json, no prompt set with its id) stops the build, unless --unchecked-inputs.
+A text under 16 characters is matched as a whole value, and one with a letter also as a whole phrase in the texts of the page.
 The run data comes from the engine's explorer.export; this module is outside the engine folder and its hash."""
 import argparse
 import hashlib
@@ -24,7 +27,7 @@ LANES_JS = Path(timeline.__file__).with_name("lanes.js")
 PART_BYTES = 15 * 1000 * 1000       # artifact hosting serves no gzip; GitHub refuses a file over 100 MB
 WHOLE = 10 ** 12                    # spans: the site always holds the whole inference window of a run
 MIN_TEXT = 16                       # a prompt or output text this long is looked for anywhere; a shorter one as a whole string
-IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+IPV4 = run_index.PUBLIC4          # four numbers with dots; a full stop after it or before it does not hide it
 IPV6 = run_index.ADDRESS6           # in full or with "::", and a hardware address
 HOME = re.compile(r"/(?:Users|home)/[^/\s\"]+")
 SPLIT = {"single": "single", "PP": "pp", "TP": "tp", "hybrid": "hybrid", "unknown": "unknown"}
@@ -82,28 +85,63 @@ def strings(obj) -> set:
     return out
 
 
+def job_prompts(run_dir: Path) -> dict | None:
+    """{request id: its prompt text} of the job of a run, the counted requests and the warm-up ones. None: no job here, or not readable."""
+    job = run_dir / "job.json"
+    try:
+        if not job.is_file() or not timeline.contained(job, run_dir):
+            return None
+        d = json.loads(job.read_text())
+        return {str(q.get("id")): q["prompt"] for k in ("prompts", "warmup") for q in d.get(k) or [] if isinstance(q.get("prompt"), str)}
+    except (ValueError, OSError, AttributeError, TypeError):
+        return None
+
+
 def run_texts(run_dir: Path, rec: dict, sets: dict | None = None) -> set:
-    """The prompt texts and the output texts of a run: what must never be in a site."""
+    """The prompt texts, the warm-up prompt texts and the output texts of a run: what must never be in a site."""
     out = {p["text"] for p in rec.get("prompts") or [] if isinstance(p.get("text"), str)}
     sets = run_index.load_prompt_sets() if sets is None else sets
-    out |= {sets[p["id"]] for p in rec.get("prompts") or [] if p.get("id") in sets}
-    job = run_dir / "job.json"
-    if job.is_file() and timeline.contained(job, run_dir):
-        try:
-            out |= {q["prompt"] for q in json.loads(job.read_text()).get("prompts") or [] if isinstance(q.get("prompt"), str)}
-        except (ValueError, OSError):
-            pass
+    ids = [p.get("id") for p in rec.get("prompts") or []] + list((rec.get("warmup") or {}).get("requests") or [])
+    out |= {sets[i] for i in ids if i in sets}
+    out |= set((job_prompts(run_dir) or {}).values())
     return {t for t in out if t.strip()}
 
 
-def leaks(what: str, text: str, obj, secret: set) -> list:
-    """Why a piece of the site must not be published: a list of reasons, empty when it may. The reasons name no secret."""
+def unknown_inputs(run_dir: Path, rec: dict, sets: dict | None = None) -> list:
+    """The request ids of a run, warm-up ones too, whose prompt text is not known here: not in its job.json (missing or
+    not readable) and not in a prompt set. The site cannot be checked for a text this machine does not hold."""
+    sets = run_index.load_prompt_sets() if sets is None else sets
+    job = job_prompts(run_dir) or {}
+    ids = [p.get("id") for p in rec.get("prompts") or []] + list((rec.get("warmup") or {}).get("requests") or [])
+    return [str(i) for i in ids if str(i) not in job and i not in sets]
+
+
+def short_id(text: str) -> str:
+    """The name of a short text in a message and in the reviewed list of the presets file: never the text itself."""
+    return hashlib.sha256(text.strip().encode()).hexdigest()[:12]
+
+
+def leaks(what: str, text: str, obj, secret: set, phrases: bool = False, reviewed=()) -> list:
+    """Why a piece of the site must not be published: a list of reasons, empty when it may. The reasons name no secret.
+    A long text (MIN_TEXT characters and more) is looked for inside every string value as it was before it was written
+    (decoded), and in the written text as it is and as JSON writes it. A short text is looked for as a whole value;
+    with `phrases` (the texts of the page, written by a person) also as a whole phrase inside a longer value, unless
+    its short_id is in `reviewed` (the presets file says a person looked at it: a common word, not a quote of the run).
+    A short text with no letter (the answer "12" of an arithmetic prompt) is a whole value only: a number inside a date
+    or a count is not a quote of a run."""
     why = [f"{what}: an address or a home folder path ({len(found)} found)" for found in [addresses(text)] if found]
     held = strings(obj) if obj is not None else set()
-    n_long = sum(1 for t in secret if len(t.strip()) >= MIN_TEXT and (t.strip() in text or json.dumps(t.strip())[1:-1] in text))
-    n_short = sum(1 for t in secret if len(t.strip()) < MIN_TEXT and t.strip() in held)
+    long_ = [t.strip() for t in secret if len(t.strip()) >= MIN_TEXT]
+    n_long = sum(1 for t in long_ if t in text or json.dumps(t)[1:-1] in text or any(t in h for h in held))
+    short = {t.strip() for t in secret if len(t.strip()) < MIN_TEXT}
+    n_short = sum(1 for t in short if t in held)
     if n_long or n_short:
         why.append(f"{what}: {n_long + n_short} prompt or output text(s) of the runs")
+    inside = sorted(short_id(t) for t in short if phrases and t not in held and short_id(t) not in reviewed and any(c.isalpha() for c in t)
+                    and any(re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", h) for h in held))
+    if inside:
+        why.append(f"{what}: {len(inside)} short prompt or output text(s) of the runs inside a longer text ({', '.join(inside)}). When such a text is "
+                   "a common word and not a quote of a run, list its name under reviewed_short_texts in the presets file")
     return why
 
 
@@ -218,7 +256,8 @@ def one_run(run_dir: Path, sets: dict | None = None) -> dict:
         if row[k] is None:
             raise SiteError(f"{run_dir}: the run has no {k.replace('_', ' ')} (no token, or a timeline with no critical compute)")
     data = dict(data, about=about_of(row, rec), lanes=rounded(data["lanes"]))
-    return {"row": row, "obj": data, "text": json.dumps(data, separators=(",", ":")), "secret": run_texts(run_dir, rec, sets)}
+    return {"row": row, "obj": data, "text": json.dumps(data, separators=(",", ":")), "secret": run_texts(run_dir, rec, sets),
+            "unknown": unknown_inputs(run_dir, rec, sets)}
 
 
 def load_presets(path: str | Path | None) -> dict:
@@ -244,11 +283,14 @@ def page_data(presets: dict, rows: list, log=print) -> dict:
             "how_to_read": presets.get("how_to_read")}
 
 
-def build(site: str | Path, run_dirs: list, presets: str | Path | None = None, log=print, sets: dict | None = None, part_bytes: int = PART_BYTES) -> dict:
-    """Write the site. Every piece is checked before the first file is written; SiteError names what stopped it."""
+def build(site: str | Path, run_dirs: list, presets: str | Path | None = None, log=print, sets: dict | None = None, part_bytes: int = PART_BYTES,
+          unchecked_inputs: bool = False) -> dict:
+    """Write the site. Every piece is checked before the first file is written; SiteError names what stopped it.
+    Every piece is checked for the texts of all the runs of the site, not of its own run alone."""
     site, pre = Path(site), load_presets(presets)
     names = pre.get("runs") or {}
-    rows, texts, why, secret, seen = [], {}, [], set(), set()
+    reviewed = {str(x) for x in pre.get("reviewed_short_texts") or []}
+    rows, texts, why, secret, seen, pieces, unknown = [], {}, [], set(), set(), [], []
     for d in run_dirs:
         d = Path(d).resolve()
         one = one_run(d, sets)
@@ -263,7 +305,9 @@ def build(site: str | Path, run_dirs: list, presets: str | Path | None = None, l
         parts = split_text(one["text"], part_bytes)
         row.update({"parts": len(parts), "mb": round(len(one["text"]) / 1e6, 1)})
         secret |= one["secret"]
-        why += leaks(f"run {row['id']}", one["text"], one["obj"], one["secret"])
+        pieces.append((f"run {row['id']}", one["text"], one["obj"]))
+        if one["unknown"]:
+            unknown.append(f"{row['id']} ({len(one['unknown'])} of its requests)")
         rows.append(row)
         texts[row["id"]] = parts
         log(f"[site] {row['id']}: {row['tokens']} tokens, {row['tokens_per_s']:.2f} tokens per second, {row['mb']} MB in {len(parts)} part(s)")
@@ -275,8 +319,16 @@ def build(site: str | Path, run_dirs: list, presets: str | Path | None = None, l
     keys = [p["key"] for p in data["presets"]]
     readme = README.format(title=data["title"], n=len(rows), part=part_bytes // 10 ** 6, mb=round(total / 1e6), preset=keys[0] if keys else "KEY",
                            presets=", ".join(f"`{k}`" for k in keys) or "none")
-    why += (leaks("index.json", index, rows, secret) + leaks("index.html", html, data, secret) + leaks("lanes.js", lanes, None, set())
-            + leaks("README.md", readme, None, secret))
+    if unknown and not unchecked_inputs:
+        raise SiteError("nothing was written, the prompt text of some requests is not known on this machine (no job.json in the run folder that "
+                        "can be read, no prompt set with the id), so the site cannot be checked for it: " + "; ".join(unknown)
+                        + ". Build where the job.json files are, or pass --unchecked-inputs to build without that check")
+    for what, text, obj in pieces:
+        why += leaks(what, text, obj, secret)
+    why += (leaks("index.json", index, rows, secret, True, reviewed) + leaks("index.html", html, data, secret, True, reviewed)
+            + leaks("lanes.js", lanes, None, secret) + leaks("README.md", readme, [readme], secret, True, reviewed))
+    if unknown:
+        log(f"[site] not checked for the prompt texts of: {'; '.join(unknown)} (--unchecked-inputs)")
     if why:
         raise SiteError("nothing was written, the site would hold what must stay private: " + "; ".join(why))
     (site / "runs").mkdir(parents=True, exist_ok=True)
@@ -300,9 +352,11 @@ def main(argv=None) -> int:
     ap.add_argument("--site", required=True, help="the folder to write: index.html, lanes.js, index.json, runs/")
     ap.add_argument("run_dirs", nargs="+", help="run folders recorded with --timeline")
     ap.add_argument("--presets", help=f"the texts, labels and presets of the page (default {PRESETS.name} beside this module)")
+    ap.add_argument("--unchecked-inputs", action="store_true", help="build also when the prompt text of a run is not known on this machine "
+                    "(no job.json, no prompt set): the site is then not checked for that text")
     a = ap.parse_args(argv)
     try:
-        build(a.site, a.run_dirs, a.presets)
+        build(a.site, a.run_dirs, a.presets, unchecked_inputs=a.unchecked_inputs)
     except SiteError as e:
         print(f"[site] {e}", file=sys.stderr)
         return 1

@@ -15,9 +15,14 @@ S14 = REPO / "experiments" / "session14_trust" / "runs"
 SECRET = "Tell me which mountain is the tallest on the moon, please."
 
 
-def run_folder(tmp_path, run_id="A_r1", session="sess", **over):
-    """A recorded pipeline run of two hosts in <session>/runs/<run_id>, times in tenths of a second."""
-    return write_run(tmp_path / session / "runs", run_id, tok=0.75, scale=1e7, **over)
+def run_folder(tmp_path, run_id="A_r1", session="sess", job=True, **over):
+    """A recorded pipeline run of two hosts in <session>/runs/<run_id>, times in tenths of a second, with the job that
+    holds the prompt text of each of its requests (job False: a run folder that came without one)."""
+    d = write_run(tmp_path / session / "runs", run_id, tok=0.75, scale=1e7, **over)
+    if job:
+        ids = [p["id"] for p in json.loads((d / "record.json").read_text())["prompts"]]
+        (d / "job.json").write_text(json.dumps({"prompts": [{"id": i, "prompt": f"The input text of request {i} of {run_id}, which stays here."} for i in ids]}))
+    return d
 
 
 def presets_file(tmp_path, **over):
@@ -208,3 +213,95 @@ def test_the_numbers_of_recorded_runs_are_those_of_the_site_made_by_hand_on_2026
     for k, v in want.items():
         assert one["row"][k] == (pytest.approx(v, rel=6e-4) if isinstance(v, float) else v), k
     assert site.leaks("run", one["text"], one["obj"], one["secret"]) == [] and len(one["secret"]) >= 10
+
+
+# ---- review of part 7, H3: four texts the build let through, and a run whose prompt text is not known here -------------
+def guide(tmp_path, text, **more):
+    return presets_file(tmp_path, how_to_read=text, **more)
+
+
+def refused(tmp_path, a, presets, match, **kw):
+    out = tmp_path / "site"
+    with pytest.raises(site.SiteError, match=match) as e:
+        site.build(out, a if isinstance(a, list) else [a], presets, log=lambda s: None, sets={}, **kw)
+    assert not out.exists()
+    return str(e.value)
+
+
+def test_h3_a_warm_up_prompt_is_a_text_of_the_run(tmp_path):
+    warm = "Count slowly from one to nine and then stop, as a warm-up."
+    a = run_folder(tmp_path, job=False)
+    (a / "job.json").write_text(json.dumps({"prompts": [{"id": "p1", "prompt": SECRET}], "warmup": [{"id": "warmup_1", "prompt": warm, "n": 8}]}))
+    assert warm in site.run_texts(a, json.loads((a / "record.json").read_text()), {})
+    refused(tmp_path, a, guide(tmp_path, "The runs began with: " + warm), "index.html: 1 prompt or output text")
+
+
+def test_h3_a_short_prompt_inside_a_longer_text_of_the_page_stops_the_build_until_a_person_reviewed_it(tmp_path):
+    a = run_folder(tmp_path, job=False)
+    (a / "job.json").write_text(json.dumps({"prompts": [{"id": "p1", "prompt": "Say hello"}]}))
+    name = site.short_id("Say hello")
+    why = refused(tmp_path, a, guide(tmp_path, "We asked it: Say hello, and it did."), "1 short prompt or output text.*inside a longer text")
+    assert name in why and "Say hello" not in why                       # the reason names the text by a hash, never by its words
+    refused(tmp_path, a, presets_file(tmp_path, runs={"A_r1": {"label": "the Say hello run"}}), "index.json: 1 short prompt")
+    out = tmp_path / "site"
+    site.build(out, [a], guide(tmp_path, "The runs say hello in other words. Sayhello is one word."), log=lambda s: None, sets={})   # another case, no whole phrase
+    shutil.rmtree(out)
+    site.build(out, [a], guide(tmp_path, "We asked it: Say hello, and it did.", reviewed_short_texts=[name]), log=lambda s: None, sets={})
+    assert (out / "index.html").is_file()
+
+
+def test_h3_a_long_prompt_is_found_however_the_page_writes_it(tmp_path):
+    tagged = "Explain what the </script> tag does in a page, in two lines."
+    a = run_folder(tmp_path, job=False)
+    (a / "job.json").write_text(json.dumps({"prompts": [{"id": "p1", "prompt": tagged}]}))
+    refused(tmp_path, a, guide(tmp_path, "One prompt was: " + tagged), "index.html: 1 prompt or output text")
+
+
+@pytest.mark.parametrize("text", ["The worker answered from 10.20.30.40.", "It moved from 10.20.30.40. Then it stopped.", "(10.20.30.40)", "addr=10.20.30.40,"])
+def test_h3_an_address_at_the_end_of_a_sentence_is_an_address(tmp_path, text):
+    assert site.addresses(text) == ["10.20.30.40"]
+    refused(tmp_path, run_folder(tmp_path), guide(tmp_path, text), "index.html: an address")
+
+
+def test_h3_four_numbers_inside_a_longer_dotted_number_are_not_an_address():
+    assert site.addresses("version 1.2.3.4.5 and 0.1.2.3.4 and 11.22.33.44.") == ["11.22.33.44"]
+    assert site.addresses("1.2.3.400 and 300.1.1.1") == []
+
+
+def test_h3_the_texts_of_every_run_are_looked_for_in_the_data_of_every_run(tmp_path, monkeypatch):
+    a, b = run_folder(tmp_path, "A_r1"), run_folder(tmp_path, "B_r1", job=False)
+    (b / "job.json").write_text(json.dumps({"prompts": [{"id": "p1", "prompt": SECRET}]}))
+    real = explorer.export
+    monkeypatch.setattr(site.explorer, "export", lambda d, *x, **k: dict(real(d, *x, **k), **({"scope": "copied: " + SECRET} if Path(d).name == "A_r1" else {})))
+    why = refused(tmp_path, [a, b], presets_file(tmp_path), "run A_r1: 1 prompt or output text")       # the text of B inside the data of A
+    assert SECRET not in why
+
+
+def test_h3_a_run_whose_prompt_text_is_not_known_here_stops_the_build(tmp_path):
+    a = run_folder(tmp_path, job=False)
+    rec = json.loads((a / "record.json").read_text())
+    ids = [p["id"] for p in rec["prompts"]]
+    assert site.unknown_inputs(a, rec, {}) == ids and site.unknown_inputs(a, rec, {i: "known from a set" for i in ids}) == []
+    why = refused(tmp_path, a, presets_file(tmp_path), "the prompt text of some requests is not known on this machine")
+    assert f"A_r1 ({len(ids)} of its requests)" in why and "--unchecked-inputs" in why
+    (a / "job.json").write_text("{ not json")                           # a job that cannot be read is no job
+    refused(tmp_path, a, presets_file(tmp_path), "not known on this machine")
+    (a / "job.json").write_text(json.dumps({"prompts": [{"id": i, "prompt": "The input text of a request, long enough."} for i in ids]}))
+    rec["warmup"] = {"n": 1, "requests": ["warmup_1"]}                  # a warm-up request the job does not hold
+    (a / "record.json").write_text(json.dumps(rec))
+    assert site.unknown_inputs(a, rec, {}) == ["warmup_1"]
+    said = []
+    out = tmp_path / "site"
+    site.build(out, [a], presets_file(tmp_path), log=said.append, sets={}, unchecked_inputs=True)
+    assert (out / "index.html").is_file() and any("not checked for the prompt texts of: A_r1 (1 of its requests)" in s for s in said)
+    assert site.main(["--site", str(tmp_path / "s2"), str(a), "--presets", str(presets_file(tmp_path))]) == 1
+    assert site.main(["--site", str(tmp_path / "s2"), str(a), "--presets", str(presets_file(tmp_path)), "--unchecked-inputs"]) == 0
+
+
+def test_h3_a_short_answer_with_no_letter_is_matched_as_a_whole_value_only(tmp_path):
+    prompts = [{"id": "p1", "kind": "short", "prompt_n": 4, "tokens": [1], "text": "12"}]
+    a = run_folder(tmp_path, prompts=prompts)
+    out = tmp_path / "site"
+    site.build(out, [a], guide(tmp_path, "Recorded on 2026-12-12 with 12 tokens."), log=lambda s: None, sets={})      # a number in a date is no quote
+    shutil.rmtree(out)
+    refused(tmp_path, a, guide(tmp_path, "12"), "index.html: 1 prompt or output text")                              # the whole value still is
