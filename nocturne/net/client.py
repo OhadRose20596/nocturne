@@ -1,8 +1,14 @@
 """The HTTP client of the tracker (docs/INTERNET.md section 3), for the worker agent and for the operator. httpx only.
 Outbound connections only. The tracker has no sign in: security is deferred by ADR-009."""
+import json
+import os
+import re
 import time
+from pathlib import Path
 
 import httpx
+
+OPERATOR_KEYS = "~/.nocturne/operator_keys.json"
 
 
 class TrackerError(RuntimeError):
@@ -21,12 +27,27 @@ def parse(addr: str) -> tuple:
     return host.strip("[]"), int(port)
 
 
+def operator_key(host: str, port: int, path: str | None = None) -> str | None:
+    """The operator key this machine holds for the tracker at host:port (ADR-011), or None. The file is
+    {"HOST:PORT": "64 hex digits"}, readable by its user only; a key is sent to the tracker it is written for and to
+    no other. NOCTURNE_OPERATOR_KEYS names another file."""
+    try:
+        v = json.loads(Path(os.path.expanduser(path or os.environ.get("NOCTURNE_OPERATOR_KEYS") or OPERATOR_KEYS)).read_text())
+        k = v.get(f"{host}:{int(port)}")
+        return k if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class Tracker:
     def __init__(self, host: str, port: int, timeout: float = 20.0, key: str | None = None):
-        """`key`: the worker key of an agent; it rides on every request and binds the agent's name to it at the tracker."""
+        """`key`: the worker key of an agent; it rides on every request and binds the agent's name to it at the tracker.
+        Without one, the operator key this machine holds for that tracker rides instead, when it holds one (ADR-011)."""
         self.host, self.port = host, int(port)
         self.base = f"http://{'[' + host + ']' if ':' in host else host}:{self.port}"
-        self.http = httpx.Client(base_url=self.base, timeout=timeout, trust_env=False, headers={"X-Nocturne-Worker": key} if key else None)
+        op = None if key else operator_key(host, self.port)
+        self.http = httpx.Client(base_url=self.base, timeout=timeout, trust_env=False,
+                                 headers={"X-Nocturne-Worker": key} if key else {"X-Nocturne-Operator": op} if op else None)
 
     def call(self, method: str, path: str, timeout: float | None = None, **kw):
         try:

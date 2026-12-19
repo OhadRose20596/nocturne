@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from ..net import orders
-from ..net.client import Tracker, TrackerError
+from ..net.client import Tracker, TrackerError, parse
 from ..net.ladder import address_kind
 from ..net.portmap import PortMapper
 from . import AGENT_VERSION
@@ -70,6 +70,24 @@ def read_config(path: Path) -> dict:
         return v if isinstance(v, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def write_config(path: Path, **changes) -> dict:
+    """Change keys of the agent's config and keep every other one. The file is replaced in one step."""
+    cfg = dict(read_config(path), **changes)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+    return cfg
+
+
+def config_tracker(path: Path) -> tuple | None:
+    """The tracker address of the config, (host, port), or None when it names none or the text is not HOST:PORT."""
+    t = read_config(path).get("tracker")
+    try:
+        return parse(t) if isinstance(t, str) else None
+    except ValueError:
+        return None
 
 
 def marked(text: str, mark: str):
@@ -137,6 +155,7 @@ class Agent:
         self.lock = threading.Lock()
         self.running: set = set()           # ids of the orders in flight here; the tracker sends again what is not among them
         self.taken: set = set()             # every id ever taken: an order never runs twice
+        self.held: tuple | None = None      # a tracker the config names that the agent has not moved to yet
 
     # ---- helpers -----------------------------------------------------------------------------------------------------
     def env(self) -> dict:
@@ -181,6 +200,33 @@ class Agent:
     def execute(self, op: str, args: dict):
         a = orders.check(op, args)
         return getattr(self, "do_" + op)(a)
+
+    def retarget(self) -> bool:
+        """Follow the tracker address of the config (--retarget writes it; docs/INTERNET.md section 4). Not while a rank
+        runs here or an order is in flight: their job belongs to the tracker that gave it. The name is not given back
+        at the old tracker, and the slice cache is not touched."""
+        new = config_tracker(self.dir / "config.json")
+        if new is None or new == self.tracker_addr:
+            self.held = None
+            return False
+        why = ("a rank of a run is alive here" if any(self.alive().values()) else "an order is in flight" if self.running
+               else f"{self.busy} runs" if self.busy else None)
+        if why:
+            if self.held != new:
+                self.log(f"[agent] the config names the tracker {new[0]}:{new[1]}; the move waits: {why}")
+            self.held = new
+            return False
+        with self.lock:
+            gone = self.mapper.remove_all()
+        if gone:
+            self.log(f"[agent] removed the port mappings of {gone} before the move")
+        old = self.tracker
+        self.tracker_addr, self.tracker = new, Tracker(*new, key=worker_key(self.dir, self.name))
+        self.lan = own_addresses(new) or self.lan
+        self.observed, self.held = None, None
+        self.log(f"[agent] the tracker is now {self.tracker.base} (it was {old.base}); announcing there")
+        old.close()
+        return True
 
     def do_fixed_test(self, a: dict) -> dict:
         """The compute benchmark of every asked shape and, when asked, the device summary, posted to the registry one
@@ -457,10 +503,13 @@ class Agent:
             self.running.discard(o["id"])
 
     def serve(self) -> None:
-        """Until stopped. Reconnects by itself: 1, 2, 4 ... 60 s between tries, and announces again after every gap."""
-        backoff, announced = 1.0, False
+        """Until stopped. Reconnects by itself: 1, 2, 4 ... 60 s between tries, and announces again after every gap.
+        It never gives up, and every failed try is one log line."""
+        backoff, announced, tries = 1.0, False, 0
         while not self.stopping.is_set():
             try:
+                if self.retarget():
+                    backoff, announced, tries = 1.0, False, 0
                 self.sweep_mappings()
                 if not announced:
                     r = self.announce()
@@ -479,16 +528,17 @@ class Agent:
                     self.taken.add(o["id"])
                     self.running.add(o["id"])
                     threading.Thread(target=self._order, args=(o,), daemon=True).start()
-                backoff = 1.0
+                backoff, tries = 1.0, 0
                 with self.lock:
                     self.mapper.renew_due()
             except TrackerError as e:
-                announced = False
-                self.log(f"[agent] {e}; trying again in {backoff:.0f} s")
+                announced, tries = False, tries + 1
+                self.log(f"[agent] {e}; try {tries} failed, trying again in {backoff:.0f} s")
                 self.stopping.wait(backoff)
                 backoff = min(backoff * 2, BACKOFF_MAX_S)
             except Exception as e:      # noqa: BLE001 - the agent must not die of one bad answer
-                self.log(f"[agent] {type(e).__name__}: {e}")
+                tries += 1
+                self.log(f"[agent] {type(e).__name__}: {e}; try {tries} failed, trying again in {backoff:.0f} s")
                 self.stopping.wait(backoff)
                 backoff = min(backoff * 2, BACKOFF_MAX_S)
 

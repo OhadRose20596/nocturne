@@ -29,13 +29,14 @@ TRACKER_VERSION = 1
 class State:
     def __init__(self, reg: Registry, relay, front=None, poll_s: float = POLL_S, gone_s: float = GONE_S, blob_dir: str = "~/.nocturne/tracker/blobs",
                  catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print,
-                 torch: str | None = None, keys_path: str | None = None, bench_at_join: bool = False):
+                 torch: str | None = None, keys_path: str | None = None, bench_at_join: bool = False, operator_key: str | None = None):
         self.reg, self.relay, self.front, self.log = reg, relay, front, log
         self.poll_s, self.gone_s = float(poll_s), float(gone_s)
         self.blob_dir = Path(os.path.expanduser(blob_dir))
         self.catalog = list(catalog or [])          # fixed test items every host is asked for: [{"shape_key", "mode", "shape"}]
         self.bench_at_join = bool(bench_at_join)    # off: a join is cold, the announce asks for no benchmark (docs/PLANNER.md 13.2)
         self.own_addrs = set(own_addrs)
+        self.operator_key = operator_key or None    # ADR-011: a request that carries it counts as one from the tracker host. None: off
         self.public = public                        # HOST:PORT guests reach the tracker at, for the join line
         self.torch = torch                          # the coordinator's torch version; the join script installs exactly it
         self.runs_dirs = [Path(os.path.expanduser(str(d))) for d in runs_dirs]
@@ -107,7 +108,16 @@ class State:
 
     def is_local(self, request: Request) -> bool:
         p = self.peer(request)
-        return address_kind(p) == "loopback" or p in self.own_addrs
+        return address_kind(p) == "loopback" or p in self.own_addrs or self.is_operator(request)
+
+    def is_operator(self, request: Request) -> bool:
+        """ADR-011: the operator of a run may sit on another machine than the tracker. Its requests carry the operator
+        key of this tracker and are then treated as the tracker host's own. The key travels in clear text like the job
+        token and the worker key (ADR-009): it is not a sign in. Without --operator-key no key is accepted."""
+        if not self.operator_key:
+            return False
+        got = str((getattr(request, "headers", None) or {}).get("x-nocturne-operator") or "")
+        return hmac.compare_digest(got.encode(), self.operator_key.encode())
 
     def need_local(self, request: Request) -> None:
         if not self.is_local(request):

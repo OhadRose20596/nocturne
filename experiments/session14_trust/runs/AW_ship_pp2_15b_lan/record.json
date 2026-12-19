@@ -1,0 +1,646 @@
+{
+ "schema": "session6_hybrid/1",
+ "run_id": "AW_ship_pp2_15b_lan",
+ "date": "2026-12-19T07:32:56+0200",
+ "placement": {
+  "file": "experiments/session14_trust/placements/AW_pp2_15b_m5_air.yaml",
+  "sha256": "ac9e1116aac107da6b8200664764df469e17fd36185462338777423855423312",
+  "yaml": "# Session 14 part 5 (away run), C1 and C2: 1.5B bf16, PP 2, the M5 and the Air, split in the middle by hand (the planner prefers one host for this model)\nmodel: qwen2.5-1.5b-bf16\ncoordinator: {host: m5}\nreduce_dtype: float32\nmax_seq_len: 4096\nprefill_max: 256\ngranule: 128\nstages:\n  - name: s0\n    layers: [0, 14]\n    embed: true\n    ranks:\n      - {host: m5, device: mps, port: 50070}\n  - name: s1\n    layers: [14, 28]\n    lm_head: true\n    ranks:\n      - {host: air, device: mps, port: 50071}\n"
+ },
+ "git": {
+  "sha": "692f8163160444f33ea25e492363ef3552195dea",
+  "dirty": false
+ },
+ "args": {
+  "placement": "experiments/session14_trust/placements/AW_pp2_15b_m5_air.yaml",
+  "session_dir": "experiments/session14_trust",
+  "run_id": "AW_ship_pp2_15b_lan",
+  "peers": "/Users/orosentswaig/.nocturne/peers_away.yaml",
+  "subset": 8,
+  "tokens": 32,
+  "long": 1,
+  "fixed": 256,
+  "reduce_dtype": null,
+  "reference": null,
+  "save_reference": false,
+  "transformers": false,
+  "transformers_dir": null,
+  "tokenizer_dir": null,
+  "force": false,
+  "mps_fraction_cap": false,
+  "timeline": false,
+  "ship_weights": true,
+  "cache_dir": null,
+  "verify_cache": false,
+  "stall_timeout": 300.0,
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "workload": null,
+  "warmup": 0,
+  "link_probe": false,
+  "link_probe_mib": 8,
+  "cold_cache": false,
+  "network": "wifi",
+  "dtype": null,
+  "tracker": "192.168.1.219:50080",
+  "paths": "relay",
+  "ship_only": true
+ },
+ "outcome": "shipped",
+ "model": {
+  "key": "qwen2.5-1.5b-bf16",
+  "dir": "~/models/hf/Qwen2.5-1.5B-Instruct",
+  "sha256": {
+   "config.json": "98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670",
+   "generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
+   "model.safetensors": "dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee",
+   "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+   "tokenizer_config.json": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
+   "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  }
+ },
+ "coordinator": {
+  "host": "m5",
+  "hostname": "MMF4FWRG4R",
+  "operator_hostname": "MMF4FWRG4R",
+  "remote": false,
+  "run_dir": "/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/AW_ship_pp2_15b_lan"
+ },
+ "workload": {
+  "id": "66a6bab2eb667e3bf82bfa61479e1a566d0ea8d541c5c5da5914328b1c92aa9b",
+  "prompts": 9,
+  "tokens_asked": 512
+ },
+ "reduce_dtype": "float32",
+ "planned": [
+  {
+   "gid": 0,
+   "name": "s0/0",
+   "stage": 0,
+   "stage_name": "s0",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "m5",
+   "device": "mps",
+   "port": 50070,
+   "layers": [
+    0,
+    14
+   ],
+   "q0": 0,
+   "q1": 12,
+   "m0": 0,
+   "m1": 8960,
+   "kv0": 0,
+   "kv1": 2,
+   "embed_rows": [
+    0,
+    151936
+   ],
+   "head_rows": null,
+   "final_norm": false,
+   "budget": null,
+   "planned": {
+    "weights": 1777086464,
+    "kv": 58720256,
+    "workspace": 50659328,
+    "total": 1886466048,
+    "layer_bytes": 93595648,
+    "vocab_bytes": 466747392,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1886466048
+   }
+  },
+  {
+   "gid": 1,
+   "name": "s1/0",
+   "stage": 1,
+   "stage_name": "s1",
+   "group_rank": 0,
+   "group_size": 1,
+   "host": "air",
+   "device": "mps",
+   "port": 50071,
+   "layers": [
+    14,
+    28
+   ],
+   "q0": 0,
+   "q1": 12,
+   "m0": 0,
+   "m1": 8960,
+   "kv0": 0,
+   "kv1": 2,
+   "embed_rows": null,
+   "head_rows": [
+    0,
+    151936
+   ],
+   "final_norm": true,
+   "budget": null,
+   "planned": {
+    "weights": 1777089536,
+    "kv": 58720256,
+    "workspace": 51570944,
+    "total": 1887380736,
+    "layer_bytes": 93595648,
+    "vocab_bytes": 466747392,
+    "kv_heads_replicated": 0,
+    "mps_floor": 1073741824,
+    "footprint": 1887380736
+   }
+  }
+ ],
+ "planner_host": "MMF4FWRG4R",
+ "planned_hosts": {
+  "m5": {
+   "ranks": [
+    "s0/0"
+   ],
+   "planned": 1886466048,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 2096181248,
+   "budget": null,
+   "unchecked": false
+  },
+  "air": {
+   "ranks": [
+    "s1/0"
+   ],
+   "planned": 1887380736,
+   "processes": 1,
+   "process_overhead": 209715200,
+   "total": 2097095936,
+   "budget": null,
+   "unchecked": false
+  }
+ },
+ "frames": {
+  "predicted": {
+   "token": 0,
+   "embed": 0,
+   "layers": 0,
+   "hops": 1,
+   "head": 1,
+   "total": 2
+  }
+ },
+ "preflight": {
+  "hosts": {
+   "air": {
+    "os": "Darwin",
+    "caffeinate": "on",
+    "awdl": "up",
+    "vpn_state": "disconnected",
+    "engine_sha256": "1ef69edc03ea527154f0393023c53f50396a9a4276e7904eefda8340cc0ff0f5",
+    "timesync": {
+     "host": "Mac",
+     "os": "Darwin",
+     "at": "2026-12-19T07:32:59+0200",
+     "at_unix": 1797658379.2939,
+     "sntp": {
+      "server": "time.apple.com",
+      "server_ip": "17.253.14.45",
+      "stratum": 1,
+      "samples": 4,
+      "asked": 4,
+      "offset_s": 0.0028542280197143555,
+      "delay_s": 0.05988478660583496,
+      "bound_s": 0.02994239330291748,
+      "spread_s": 0.0020281076431274414
+     },
+     "os_service": {
+      "tool": "sntp",
+      "source": "time.apple.com",
+      "offset_s": -0.000482,
+      "err_s": 0.062107
+     },
+     "last_set": {
+      "at": "2026-11-28T09:40:18+0200",
+      "server": "time.apple.com",
+      "how": "sntp -sS time.apple.com"
+     }
+    },
+    "hostname": "Mac",
+    "agent": true
+   },
+   "m5": {
+    "os": "Darwin",
+    "caffeinate": "on",
+    "awdl": "up",
+    "vpn_state": "disconnected",
+    "engine_sha256": "1ef69edc03ea527154f0393023c53f50396a9a4276e7904eefda8340cc0ff0f5",
+    "timesync": {
+     "host": "MMF4FWRG4R",
+     "os": "Darwin",
+     "at": "2026-12-19T07:33:00+0200",
+     "at_unix": 1797658380.46688,
+     "sntp": {
+      "server": "time.apple.com",
+      "server_ip": "17.253.108.125",
+      "stratum": 1,
+      "samples": 4,
+      "asked": 4,
+      "offset_s": 0.06357145309448242,
+      "delay_s": 0.07146739959716797,
+      "bound_s": 0.035733699798583984,
+      "spread_s": 0.0024950504302978516
+     },
+     "os_service": {
+      "tool": "sntp",
+      "source": "time.apple.com",
+      "offset_s": 0.062205,
+      "err_s": 0.058295
+     },
+     "last_set": null
+    },
+    "transformers": "5.21.0",
+    "model_sha256": {
+     "config.json": "98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670",
+     "generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
+     "model.safetensors": "dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee",
+     "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+     "tokenizer_config.json": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
+     "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    }
+   }
+  },
+  "coordinator": "m5",
+  "ship_weights": true
+ },
+ "collected": {
+  "air": [
+   "rank_s1_0.log"
+  ]
+ },
+ "commands": [
+  {
+   "host": "m5",
+   "cmd": "hostname"
+  },
+  {
+   "host": "m5",
+   "cmd": "mkdir -p '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/AW_ship_pp2_15b_lan' && cat > '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/AW_ship_pp2_15b_lan'/job.json"
+  },
+  {
+   "host": "m5",
+   "cmd": "umask 077 && mkdir -p ~/.nocturne/net && cat > ~/.nocturne/net/AW_ship_pp2_15b_lan.token && chmod 600 ~/.nocturne/net/AW_ship_pp2_15b_lan.token"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/AW_ship_pp2_15b_lan/job.json' --tag AW_ship_pp2_15b_lan --plan-only"
+  },
+  {
+   "host": "m5",
+   "cmd": "/Users/orosentswaig/dev/nocturne-torch/bin/python -u -m nocturne.engines.torch_tp.coordinate --job '/Users/orosentswaig/Library/Mobile Documents/com~apple~CloudDocs/Documents/\u05d0\u05d5\u05e0\u05d9\u05d1\u05e8\u05e1\u05d9\u05d8\u05d4/\u05e4\u05e8\u05d5\u05d9\u05d9\u05e7\u05d8 \u05d2\u05de\u05e8/nocturne/experiments/session14_trust/runs/AW_ship_pp2_15b_lan/job.json' --tag AW_ship_pp2_15b_lan"
+  },
+  {
+   "host": "m5",
+   "cmd": "pkill -f -- '--tag AW_ship_pp2_15b_lan( |$)'"
+  }
+ ],
+ "load_s": 16.61533498764038,
+ "shipping": {
+  "model_sha256": "e4f02a8fb321c42ab392f75dee76a55b1463fa8538cea5223415d1eb09f98eef",
+  "model_files": {
+   "config.json": "98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670",
+   "generation_config.json": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6",
+   "model.safetensors": "dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee",
+   "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+   "tokenizer_config.json": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
+   "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  },
+  "kind": "safetensors",
+  "manifest_s": 0.024709701538085938,
+  "slices_hashed": 0,
+  "ranks": {
+   "s1/0": {
+    "manifest_bytes": 1777089536,
+    "manifest_slices": 170,
+    "shipped_bytes": 467947520,
+    "shipped_slices": 50,
+    "chunks": 150,
+    "ship_s": 15.483964920043945,
+    "t0_mono_ns": 5801119474583,
+    "t1_mono_ns": 5816603246250,
+    "received_bytes": 467947520,
+    "received_slices": 50,
+    "cache_bytes": 1309142016,
+    "duplicate_bytes": 0,
+    "hash_checks": 50,
+    "cache_verified_slices": 120,
+    "recv_s": 15.491358995437622,
+    "cache_dir": "/Users/ohadrosentswaig/.nocturne/cache/e4f02a8fb321c42ab392f75dee76a55b1463fa8538cea5223415d1eb09f98eef"
+   }
+  },
+  "ship_s": 15.483964920043945,
+  "agrees_with_preflight": true
+ },
+ "torch_coordinator": "2.14.1",
+ "overlap": {
+  "slots": 1,
+  "prefill_chunk": 0,
+  "tp_interleave": 1,
+  "async_send": false,
+  "on": false
+ },
+ "network": {
+  "tracker": "192.168.1.219:50080",
+  "steps": [
+   "relay"
+  ],
+  "agent_hosts": [
+   "air"
+  ],
+  "candidates": {
+   "air": {
+    "host": "air",
+    "lan": [
+     "192.168.1.219"
+    ],
+    "observed": "127.0.0.1",
+    "mapped": {}
+   },
+   "m5": {
+    "host": "m5",
+    "lan": [
+     "192.168.1.242"
+    ],
+    "observed": "192.168.1.242",
+    "mapped": {}
+   }
+  },
+  "mapping": {},
+  "paths": [
+   {
+    "link": "c1",
+    "kind": "control",
+    "ranks": [
+     "s0/0",
+     "s1/0"
+    ],
+    "hosts": [
+     "m5",
+     "air"
+    ],
+    "path": "relay",
+    "relay_local": true,
+    "dialed_by": "m5",
+    "bootstrap_s": 0.021596583000246028,
+    "total_s": 0.037521625000408676,
+    "steps": [
+     {
+      "step": "lan",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "mapped",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "reverse",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "punch",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "relay",
+      "ok": true,
+      "s": 0.0
+     }
+    ],
+    "bytes": null,
+    "relay_bytes": 468006573,
+    "ends": 2,
+    "moved": false,
+    "stamped_by": "s0/0",
+    "ends_timed": 2,
+    "relay_up_wall_ns": 1797658383494931000,
+    "final_wall_ns": 1797658383510843000,
+    "on_relay_s": 0.015912,
+    "final_mono_ns": null
+   },
+   {
+    "link": "d0.1",
+    "kind": "data",
+    "ranks": [
+     "s0/0",
+     "s1/0"
+    ],
+    "hosts": [
+     "m5",
+     "air"
+    ],
+    "path": "relay",
+    "relay_local": true,
+    "dialed_by": "air",
+    "bootstrap_s": 0.0005573750240728259,
+    "total_s": 0.021159542025998235,
+    "steps": [
+     {
+      "step": "lan",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "mapped",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "reverse",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "punch",
+      "ok": false,
+      "s": 0.0,
+      "why": "off"
+     },
+     {
+      "step": "relay",
+      "ok": true,
+      "s": 0.0
+     }
+    ],
+    "bytes": null,
+    "relay_bytes": 642,
+    "ends": 2,
+    "moved": false,
+    "stamped_by": "s0/0",
+    "ends_timed": 2,
+    "relay_up_wall_ns": 1797658384330327000,
+    "final_wall_ns": 1797658384339707000,
+    "on_relay_s": 0.009379167,
+    "final_mono_ns": null
+   }
+  ],
+  "relay": {
+   "bytes": 468007215,
+   "cap_bytes": 68719476736,
+   "closed": "ended"
+  },
+  "final": {
+   "first_request_mono_ns": null,
+   "last_final_mono_ns": null,
+   "last_link": null,
+   "gap_s": null,
+   "before_first_request": null,
+   "links_without_moment": [
+    "c1",
+    "d0.1"
+   ],
+   "links_with_one_end": [],
+   "rule": "a link takes its final path inside the connect phase and never changes it; tokens per second count requests only"
+  },
+  "relayed_links": 2,
+  "warning": "relayed links carry their bytes through the tracker host: the rate of such a pair is the tracker host's, not the pair's own"
+ },
+ "clock": {
+  "s0/0": {
+   "start": {
+    "offset_mono_ns": 0,
+    "offset_wall_ns": 0,
+    "rtt_ns": 0,
+    "rtt_median_ns": 0,
+    "rounds": 0,
+    "at_mono_ns": 0,
+    "at_wall_ns": 0
+   },
+   "end": {
+    "offset_mono_ns": 0,
+    "offset_wall_ns": 0,
+    "rtt_ns": 0,
+    "rtt_median_ns": 0,
+    "rounds": 0,
+    "at_mono_ns": 0,
+    "at_wall_ns": 0
+   },
+   "drift": null,
+   "host": "m5",
+   "os": {
+    "os_predicted_ns": 0,
+    "gap_ns": 0,
+    "disagree": false,
+    "same_host": true
+   }
+  },
+  "s1/0": {
+   "start": null,
+   "end": null,
+   "drift": null,
+   "host": "air"
+  }
+ },
+ "prompts": [],
+ "config": {
+  "model": {
+   "key": "qwen2.5-1.5b-bf16",
+   "sha256": "e4f02a8fb321c42ab392f75dee76a55b1463fa8538cea5223415d1eb09f98eef"
+  },
+  "split": "pp",
+  "stages": [
+   {
+    "rank": "s0/0",
+    "stage": "s0",
+    "host": "m5",
+    "device": "mps",
+    "layers": [
+     0,
+     14
+    ],
+    "group_size": 1,
+    "group_rank": 0,
+    "head": false,
+    "embed": true,
+    "head_rows": null,
+    "embed_rows": [
+     0,
+     151936
+    ],
+    "heads": [
+     0,
+     12
+    ],
+    "mlp_rows": [
+     0,
+     8960
+    ]
+   },
+   {
+    "rank": "s1/0",
+    "stage": "s1",
+    "host": "air",
+    "device": "mps",
+    "layers": [
+     14,
+     28
+    ],
+    "group_size": 1,
+    "group_rank": 0,
+    "head": true,
+    "embed": false,
+    "head_rows": [
+     0,
+     151936
+    ],
+    "embed_rows": null,
+    "heads": [
+     0,
+     12
+    ],
+    "mlp_rows": [
+     0,
+     8960
+    ]
+   }
+  ],
+  "options": {
+   "slots": 1,
+   "prefill_chunk": 0,
+   "tp_interleave": 1,
+   "async_send": false
+  },
+  "dtype": {
+   "reduce": "float32",
+   "activation": "bfloat16"
+  },
+  "workload": {
+   "id": "66a6bab2eb667e3bf82bfa61479e1a566d0ea8d541c5c5da5914328b1c92aa9b",
+   "name": "9 prompts, 512 tokens asked",
+   "file": null,
+   "file_sha256": null,
+   "prompts": 9,
+   "source": "record"
+  },
+  "warmup": 0,
+  "probe_mib": null,
+  "cache": "partly or fully sent",
+  "network": "wifi",
+  "link_probe": null,
+  "git": "692f8163160444f33ea25e492363ef3552195dea",
+  "git_dirty": false,
+  "engine_sha256": [
+   "1ef69edc03ea527154f0393023c53f50396a9a4276e7904eefda8340cc0ff0f5"
+  ],
+  "coordinator": "m5"
+ }
+}

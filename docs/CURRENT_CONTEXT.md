@@ -1,6 +1,17 @@
 # Nocturne. Current project context
 
-Updated: 2026-12-13. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+Updated: 2026-12-19. This is a handoff note. It is not an ADR and not an experiment report. Older context is kept below.
+
+## State on 2026-12-19, morning (session 14 part 5, part A of `05_AWAY_RUN.md`: the Air is the tracker, the M5 is the requester)
+
+1. **Ohad changed the layout during part A.** No address research between the homes. His words: "make the air the always awake tracker for now and in Lior I'll just be the requestor". Recorded as ADR-011 (accepted by Ohad, Lior has not signed). It amends point 5 of ADR-010: the operator may sit on another machine than the tracker when it holds the tracker's operator key. How it works: `docs/INTERNET.md` section 13. The record: `experiments/session14_trust/VERIFY_INTERNET.md` section 10.
+2. The layout now: the tracker and a worker agent on the Air at Ohad's home, started from Terminal with `scripts/18_tracker_host.sh` (on the Air: `~/.nocturne/bin/tracker_host.sh`). One port of Ohad's router goes to the Air, TCP 50080, by hand (the router has no UPnP and no NAT-PMP). The M5 is operator and coordinator anywhere. Lior's machine joins with the one line. Nothing is forwarded at Lior's.
+3. What to do at Lior's home, command by command: `experiments/session14_trust/AWAY_CHECKLIST.md`. Private values are on the M5 in `~/.nocturne/away.env` and `~/.nocturne/operator_keys.json`. The repo has a path without Hebrew: `~/nocturne_repo`.
+4. Rehearsed at home on the LAN: a 1.5B PP2 run of the M5 and the Air through the Air's tracker, the M5 as remote operator, 0 bytes shipped, identical tokens. The Air's cache holds every slice of the planned placements (1.5B PP2, 7B PP2, 7B whole layers 6 to 28, the TP2 share).
+5. **Not shown yet:** the tracker port reached from outside the home. The forward and the phone test are Ohad's steps and were open when part A was written. No run between two homes exists yet.
+6. New code: the agent's `--retarget` and its tracker address in the config; the operator key; one fix of the operator's tracker address. Networking hash `80afab2f2052`; engine and compute hashes unchanged. Every agent of another host joins again before a run. No Codex review and no mutation check of this code yet.
+7. Traps of the morning: a process started over ssh on a Mac loses the local network when the ssh session ends, so the tracker and the agent on the Air are started from Terminal. `ps -o lstart` differs between a Terminal and ssh by locale. The Air's idle sleep timer is 1 minute, only `caffeinate` keeps it awake. macOS 27.3 was offered to the Air that morning and automatic install was still on at 07:46.
+8. Limits of this layout: `plan --auto` reads the registry of the operator's machine while the agents are known to the tracker's registry (use the files of `netlinks`); the tracker's page shows no runs.
 
 ## State on 2026-12-13, 00:30 (session 14 part 2, `02_VALIDATE.md`: V1 to V5 run on the M5, the Air, gtx and the Surface)
 

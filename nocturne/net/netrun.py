@@ -58,6 +58,11 @@ def is_own_address(addr: str) -> bool:
         s.close()
 
 
+def tracker_is_here(addr: str) -> bool:
+    """Is the tracker on this machine? Not so for an operator that holds the operator key of a tracker elsewhere (ADR-011)."""
+    return address_kind(addr) == "loopback" or is_own_address(addr)
+
+
 def merged_peers(peers: dict, placement_hosts: set, tracker_hosts: dict) -> dict:
     """peers.yaml with an entry for every placement host that is known only to the tracker, marked `agent: true`. A host
     of peers.yaml is reached through its agent only when its own entry says `agent: true`."""
@@ -292,7 +297,8 @@ class NetOperator(Operator):
         self.tr = Tracker(*tracker)
         who = self.tr.whoami()
         if not who.get("local"):
-            raise RuntimeError(f"the operator must run on the tracker host: {self.tr.base} sees this machine as {who.get('observed')}")
+            raise RuntimeError(f"the operator must run on the tracker host, or hold its operator key (docs/INTERNET.md section 3): "
+                               f"{self.tr.base} sees this machine as {who.get('observed')}")
         self.who, self.tracker_addr, self.steps, self.cap_bytes = who, (tracker[0], int(tracker[1])), list(steps), cap_bytes
         self.tracker_hosts = {h["host"]: h for h in self.tr.hosts()["hosts"]}
         y = yaml.safe_load(Path(placement_path).read_text())
@@ -330,6 +336,8 @@ class NetOperator(Operator):
 
     def tracker_for(self, host: str) -> list:
         """The tracker's address as a process on `host` reaches it. An agent uses its own and ignores this."""
+        if not tracker_is_here(self.tracker_addr[0]):       # ADR-011: the tracker is elsewhere; a shell host dials it as the operator does
+            return [self.tracker_addr[0], self.tracker_addr[1]]
         if self.is_local(host):
             return ["127.0.0.1", self.tracker_addr[1]]
         outside = [a for a in self.who.get("bind") or [] if address_kind(a) != "loopback"]

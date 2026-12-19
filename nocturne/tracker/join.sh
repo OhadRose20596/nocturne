@@ -25,7 +25,7 @@ say() { printf '%s\n' "[nocturne] $*"; }
 size_of() { if [ -e "$1" ]; then du -sh "$1" 2>/dev/null | cut -f1; else echo "0"; fi; }
 made() { [ -f "$MARK" ] && { grep -q "^made_$1=1\$" "$MARK" || grep -q '^made_root=1$' "$MARK"; }; }
 flag() { if [ -e "$2" ]; then echo "made_$1=0"; else echo "made_$1=1"; fi; }
-started() { ps -p "$1" -o lstart= 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; }
+started() { LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; }
 is_agent() {
   if [ -f "$AGENT/agent.start" ]; then [ -n "$(started "$1")" ] && [ "$(started "$1")" = "$(cat "$AGENT/agent.start")" ]
   else ps -p "$1" -o command= 2>/dev/null | grep -q 'nocturne\.worker_agent'; fi

@@ -152,6 +152,75 @@ def test_forwarding_headers_do_not_make_an_outside_request_local(tt):
             assert c.get(tt.url + "/api/blobs/j/w1").status_code == 403
 
 
+# ---- the operator on another machine (ADR-011) --------------------------------------------------------------------------
+OPKEY = "0f" * 32
+
+
+def test_the_operator_key_makes_an_outside_request_the_tracker_hosts(tt, tmp_path):
+    tt.st.front.peers = Outside()
+    order = {"host": "w1", "op": "status", "args": {"tag": "t"}}
+    with httpx.Client(trust_env=False, headers={"X-Nocturne-Operator": OPKEY}) as c:       # no key is set on this tracker: the header is only text
+        assert c.get(tt.url + "/api/whoami").json()["local"] is False
+        assert c.post(tt.url + "/api/orders", json=order).status_code == 403
+    tt.st.operator_key = OPKEY
+    with httpx.Client(trust_env=False) as c:                                                # an outside caller without the key
+        assert c.get(tt.url + "/api/whoami").json()["local"] is False
+        assert c.post(tt.url + "/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 403
+    for wrong in ("0f" * 31, "0f" * 33, "0e" * 32, ""):
+        with httpx.Client(trust_env=False, headers={"X-Nocturne-Operator": wrong}) as c:
+            assert c.post(tt.url + "/api/orders", json=order).status_code == 403
+            assert c.get(tt.url + "/api/blobs/j/w1").status_code == 403
+    with httpx.Client(trust_env=False, headers={"X-Nocturne-Operator": OPKEY}) as c:
+        who = c.get(tt.url + "/api/whoami").json()
+        assert who["local"] is True and who["observed"] == "203.0.113.9"                    # the operator's own address, as the tracker sees it
+        assert c.post(tt.url + "/api/jobs", json={"job": "j", "token": TOKEN}).status_code == 200
+        assert c.get(tt.url + "/api/jobs/j").status_code == 200
+        assert c.post(tt.url + "/api/orders", json=order).status_code in (200, 409)        # allowed: w1 has no agent here, so the order itself may be refused
+        assert c.post(tt.url + "/api/registry/link", json={"a": "w1", "b": "w2", "path": "relay", "link": {"rtt_ms": 1.0}}).status_code != 403
+        assert c.delete(tt.url + "/api/jobs/j").status_code == 200
+    with httpx.Client(trust_env=False, headers={"X-Nocturne-Worker": OPKEY}) as c:          # the operator key is not a worker key and the reverse
+        assert c.post(tt.url + "/api/orders", json=order).status_code == 403
+
+
+def test_the_operator_key_file_is_made_once_private_and_checked(tmp_path):
+    f = tmp_path / "t" / "operator.key"
+    assert tracker_main.operator_key(None) is None
+    k = tracker_main.operator_key(str(f))
+    assert len(k) == 64 and int(k, 16) >= 0 and oct(f.stat().st_mode & 0o777) == "0o600"
+    assert tracker_main.operator_key(str(f)) == k                                           # the same key at the next start
+    f.write_text("short\n")
+    with pytest.raises(ValueError, match="64 hex digits"):
+        tracker_main.operator_key(str(f))
+
+
+def test_the_client_sends_the_operator_key_only_to_its_own_tracker(tmp_path, monkeypatch):
+    from nocturne.net import client
+    keys = tmp_path / "operator_keys.json"
+    keys.write_text(json.dumps({"84.1.2.3:50080": OPKEY, "10.0.0.9:50080": "not a key"}))
+    monkeypatch.setenv("NOCTURNE_OPERATOR_KEYS", str(keys))
+    assert client.operator_key("84.1.2.3", 50080) == OPKEY
+    assert client.operator_key("84.1.2.3", 50081) is None and client.operator_key("10.0.0.9", 50080) is None
+    assert Tracker("84.1.2.3", 50080).http.headers.get("x-nocturne-operator") == OPKEY
+    assert "x-nocturne-operator" not in Tracker("127.0.0.1", 50080).http.headers           # another tracker: nothing is sent
+    w = Tracker("84.1.2.3", 50080, key=KEY).http.headers                                     # an agent sends its worker key, never the operator's
+    assert w.get("x-nocturne-worker") == KEY and "x-nocturne-operator" not in w
+    monkeypatch.setenv("NOCTURNE_OPERATOR_KEYS", str(tmp_path / "none.json"))
+    assert client.operator_key("84.1.2.3", 50080) is None
+
+
+def test_a_remote_operator_with_the_key_runs_an_order_through_the_agent(tt, agent, tmp_path, monkeypatch):
+    keys = tmp_path / "operator_keys.json"
+    keys.write_text(json.dumps({f"127.0.0.1:{tt.port}": OPKEY}))
+    monkeypatch.setenv("NOCTURNE_OPERATOR_KEYS", str(keys))
+    tt.st.operator_key = OPKEY
+    tt.st.front.peers = Outside()                               # from now on every new connection is one from another network
+    with pytest.raises(TrackerError, match="403"):
+        Tracker("127.0.0.1", tt.port, key=KEY).order("w1", "status", {"tag": "x"})
+    op = Tracker("127.0.0.1", tt.port)                          # the operator's client reads the key file by itself
+    assert op.whoami()["local"] is True
+    assert op.run("w1", "status", {"tag": "x"}, 15) == {"ranks": {}}
+
+
 def test_a_request_the_front_has_no_record_of_is_not_local(tt):
     class Forgetful(dict):
         def __setitem__(self, port, peer):
@@ -527,6 +596,142 @@ def test_agent_reconnects_after_the_tracker_restarts(tmp_path, monkeypatch):
     assert c.wait(oid, 10)["state"] == "done"
     a.stop()
     t2.stop()
+
+
+# ---- another tracker without a new join (session 14 part 5: docs/INTERNET.md section 4, point 10) -------------------------
+def online(c, host="w1"):
+    return any(h["host"] == host and h["state"] == "online" for h in c.hosts()["hosts"])
+
+
+def until(cond, s=10.0):
+    end = time.time() + s
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return bool(cond())
+
+
+@pytest.fixture()
+def second(tmp_path):
+    (tmp_path / "second").mkdir()
+    t = TrackerThread(tmp_path / "second")
+    c = Tracker("127.0.0.1", t.port, key=KEY)
+    yield SimpleNamespace(t=t, c=c, addr=f"127.0.0.1:{t.port}")
+    c.close()
+    t.stop()
+
+
+def test_an_agent_follows_the_tracker_address_of_its_config(tt, tr, agent, second, tmp_path):
+    from nocturne.worker_agent.__main__ import main as worker_main
+    root = tmp_path / "home" / ".nocturne"
+    (root / "cache" / "model").mkdir(parents=True)
+    (root / "cache" / "model" / "slice").write_bytes(b"z" * 4096)
+    cfgp = root / "agent" / "config.json"
+    cfgp.write_text(json.dumps({"map_ports": False, "mapped": {"50071": ["84.1.2.3", 40071]}}))
+    key = (root / "agent" / "worker.json").read_text()
+    assert online(tr) and not online(second.c)
+    assert worker_main(["--retarget", second.addr, "--root", str(root), "--wait-s", "0"]) == 0        # no pid file of a join here
+    assert json.loads(cfgp.read_text()) == {"map_ports": False, "mapped": {"50071": ["84.1.2.3", 40071]}, "tracker": second.addr}
+    assert until(lambda: online(second.c))
+    assert sum(f"the tracker is now http://{second.addr} (it was http://127.0.0.1:{tt.port})" in line for line in agent.logs) == 1
+    assert second.c.wait(second.c.order("w1", "status", {"tag": "x"}), 10)["state"] == "done"         # it takes orders there
+    assert until(lambda: not online(tr))                                                             # and is gone at the old one
+    assert (root / "agent" / "worker.json").read_text() == key                                       # the same worker key: no new join
+    assert (root / "cache" / "model" / "slice").read_bytes() == b"z" * 4096                          # the slice cache is not touched
+    assert not (root / "agent" / "config.json.tmp").exists()
+
+
+def test_the_retarget_command_waits_for_the_running_agent_to_report_the_move(tt, second, tmp_path, capsys):
+    import os
+    from nocturne.worker_agent.__main__ import main as worker_main
+    root = tmp_path / "home" / ".nocturne"
+    (root / "agent").mkdir(parents=True)
+    logf = root / "agent" / "agent.log"
+
+    def log(*x):
+        with logf.open("a") as f:
+            f.write(" ".join(str(v) for v in x) + "\n")
+
+    a = Agent(("127.0.0.1", tt.port), "w1", sys.executable, root, log, map_ports=False)
+    a.inventory = {"os": "Test"}
+    th = threading.Thread(target=a.serve, daemon=True)
+    th.start()
+    try:
+        assert until(lambda: a.observed)
+        (root / "agent" / "agent.pid").write_text(str(os.getpid()))
+        assert worker_main(["--retarget", second.addr, "--root", str(root), "--wait-s", "15"]) == 0
+        assert f"moved to {second.addr}" in capsys.readouterr().out
+        assert a.tracker_addr == ("127.0.0.1", second.t.port) and until(lambda: online(second.c))
+        with pytest.raises(SystemExit):
+            worker_main(["--retarget", "no-port", "--root", str(root)])
+        assert json.loads((root / "agent" / "config.json").read_text())["tracker"] == second.addr      # a bad address changes nothing
+    finally:
+        a.stop()
+        th.join(5)
+
+
+def test_an_agent_does_not_move_while_a_rank_of_a_run_is_alive(tt, tr, agent, second, tmp_path):
+    from nocturne.worker_agent.agent import write_config
+    root = tmp_path / "home" / ".nocturne"
+    tr.add_job("run1", TOKEN)
+    tr.run("w1", "start_rank", {"tag": "run1", "name": "s1/0", "port": 50071, "device": "cpu", "listen": ["127.0.0.1"], "net": net_block(50071)}, 30)
+    write_config(root / "agent" / "config.json", tracker=second.addr)
+    time.sleep(5.0)                                             # more than two polls of 2 s
+    assert online(tr) and not online(second.c) and agent.tracker_addr == ("127.0.0.1", tt.port)
+    assert sum("the move waits: a rank of a run is alive here" in line for line in agent.logs) == 1
+    assert tr.run("w1", "stop_run", {"tag": "run1"}, 30)["ended"] == ["s1/0"]
+    assert until(lambda: online(second.c))
+    assert agent.tracker_addr == ("127.0.0.1", second.t.port)
+
+
+def test_an_agent_keeps_trying_a_tracker_that_does_not_answer_and_logs_every_try(tmp_path, monkeypatch):
+    import re
+    from nocturne.worker_agent import agent as agent_mod
+    monkeypatch.setattr(agent_mod, "BACKOFF_MAX_S", 2.0)
+    logs = []
+    a = Agent(("127.0.0.1", free_port()), "w1", sys.executable, tmp_path / "home" / ".nocturne", logs.append, map_ports=False)
+    a.inventory = {"os": "Test"}
+    th = threading.Thread(target=a.serve, daemon=True)
+    th.start()
+    time.sleep(5.6)                                             # tries at 0, 1, 3 and 5 s
+    a.stop()
+    th.join(5)
+    tries = [re.search(r"try (\d+) failed, trying again in (\d+) s", line).groups() for line in logs if "trying again" in line]
+    assert tries[:4] == [("1", "1"), ("2", "2"), ("3", "2"), ("4", "2")] and all("does not answer" in line for line in logs if "trying again" in line)
+
+
+def test_the_agent_starts_at_the_tracker_of_its_config_and_a_start_with_an_address_writes_it(tmp_path, monkeypatch):
+    from nocturne.worker_agent import __main__ as wm
+    seen = []
+
+    class Fake:
+        def __init__(self, tracker, *a, **k):
+            seen.append(tracker)
+            self.mapper, self.name, self.python = SimpleNamespace(cleanup_stale=lambda: []), "w1", "py"
+            self.tracker, self.stopping = SimpleNamespace(base="http://x"), threading.Event()
+
+        def serve(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(wm, "Agent", Fake)
+    monkeypatch.setattr(wm.signal, "signal", lambda *a: None)
+    root = tmp_path / ".nocturne"
+    with pytest.raises(SystemExit):                             # no address anywhere
+        wm.main(["--root", str(root)])
+    (root / "agent" / "config.json").write_text(json.dumps({"name": "w1", "tracker": "not an address"}))
+    with pytest.raises(SystemExit):
+        wm.main(["--root", str(root)])
+    assert wm.main(["--root", str(root), "--tracker", "10.0.0.5:50080"]) == 0
+    assert json.loads((root / "agent" / "config.json").read_text()) == {"name": "w1", "tracker": "10.0.0.5:50080"}
+    assert wm.main(["--retarget", "84.1.2.3:50080", "--root", str(root), "--wait-s", "0"]) == 0
+    assert wm.main(["--root", str(root)]) == 0                  # a start without --tracker: the address of the config
+    assert wm.main(["--root", str(root), "--tracker", "10.0.0.5:50080"]) == 0       # the last word wins
+    assert seen == [("10.0.0.5", 50080), ("84.1.2.3", 50080), ("10.0.0.5", 50080)]
+    assert json.loads((root / "agent" / "config.json").read_text())["tracker"] == "10.0.0.5:50080"
 
 
 def test_an_order_is_never_run_twice(tt, tr, agent):

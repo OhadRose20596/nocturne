@@ -1,0 +1,19 @@
+# Session 14 part 5 (away run), C2: 7B bf16, PP 2, the M5 and the Air. Split by hand so that the Air's stage (8 layers and the output layer, 4.9 GB) fits its 6 GB budget
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 13.0, air: 6.0}
+stages:
+  - name: s0
+    layers: [0, 20]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [20, 28]
+    lm_head: true
+    ranks:
+      - {host: air, device: mps, port: 50071}

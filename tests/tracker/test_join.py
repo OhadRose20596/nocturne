@@ -28,7 +28,7 @@ def marker(**made) -> str:
 
 
 def lstart(pid: int) -> str:
-    return " ".join(subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True).stdout.split())
+    return " ".join(subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, env=dict(os.environ, LC_ALL="C")).stdout.split())
 
 
 def scratch_home(tmp_path, made_cache=1, made_runs=1):

@@ -316,3 +316,66 @@ Both on the M5, 2026-12-09, qwen2.5-1.5b-bf16, PP 2, both ranks on mps, working 
 - **`I0_review_guest_r1`, a host that only the tracker knows.** A scratch tracker on `127.0.0.1:50181` and a scratch agent named `guest`. Completed, 264 tokens, identical to the R0 reference on 2 of 2 prompts and on the long prompt, 2.0 frames and 3112 bytes per decode step. The two prompts it shares with `I0_guest_cold_r1` have equal tokens. Both links stayed on the relay (`lan` failed after 3.01 s, the firewall of section 7). Every link was on its final path 5.68 s before the first request, with a record from both ends of both links. 1.777 GB of weights went through the relay. Three run files of the guest's rank came back through the tracker, and nothing went to `from_guest/`.
 - **On the live tracker of that run:** a poll for the orders of `guest` with no worker key got 403, and so did a poll with another key. The agent announced both code hashes and the operator accepted them. After the run `~/.nocturne/net` on the operator's side was empty (no token file, no peer list). The worker key is in no file of the run folder. The 64 hex strings in `record.json` are hashes of the model, of the engine and of the workload.
 - Not shown by these runs: any mapping, since none was asked. The mapping paths are covered by the tests with fake routers only (section 9.4).
+
+## 10. Part 5, part A: the away layout, built and rehearsed at Ohad's home (2026-12-19)
+
+The prompt is `05_AWAY_RUN.md`. Part A ran on the M5 and the Air on the home Wi-Fi, 06:58 to 07:55 (read from the clock). The M5's work VPN was on the whole time (the LAN route was not affected). The layout changed during the part, on Ohad's word.
+
+### 10.1 What Ohad decided, and what it replaced
+
+- Step A1 asked for Lior's public address and the WAN address of his router. Ohad's answer: no such research between the homes; the machines should find each other like BitTorrent peers.
+- Asked which address the Air should hold, he answered: "make the air the always awake tracker for now and in Lior I'll just be the requestor". This is the alternative of section D of the prompt. It is recorded as ADR-011 (accepted by Ohad, Lior has not signed), which amends point 5 of ADR-010.
+- So step A5 as written (point the Air's agent at Lior's tracker) was not done. The Air's agent points at the Air's own tracker on loopback.
+
+### 10.2 What was built
+
+| piece | code | test |
+|---|---|---|
+| The agent follows a tracker address in its config; `--retarget HOST:PORT`; a start without `--tracker` reads the config | `nocturne/worker_agent/agent.py`, `__main__.py` | `tests/tracker/test_tracker.py`: the agent moves between two trackers with the same key and an untouched cache; the command waits for the move; no move while a rank is alive; the start reads and writes the config |
+| Every failed try is one numbered log line; the agent never gives up | `agent.py` (`serve`) | a tracker that does not answer: tries 1 to 4 with waits 1, 2, 2, 2 s under a cap of 2 s |
+| The operator key: `--operator-key FILE` on the tracker, `~/.nocturne/operator_keys.json` on the operator's machine | `nocturne/tracker/app.py`, `__main__.py`, `nocturne/net/client.py` | an outside request with the key is the tracker host's; a wrong key, no key, a worker key, and a key at a tracker without the option are refused; the client sends the key to its own tracker only; a remote operator runs an order through an agent |
+| A process of the operator's machine dials a tracker that is elsewhere at the operator's address, not on loopback | `nocturne/net/netrun.py`, `netlinks.py` | `tests/bench/test_session14_net.py` |
+| One script for a host that is tracker and worker | `scripts/18_tracker_host.sh` | run on the Air |
+| The start time of a process is read in the C locale | `nocturne/tracker/join.sh`, the script above | the join tests |
+
+`--retarget` was built for step A5 before the layout changed. It stays: it is how an agent moves to another tracker without a new join.
+
+Hashes after the part, equal on the M5 and the Air: engine `1ef69edc03ea`, compute `dad1580611c2`, networking `80afab2f2052` (it was `d0e1b5bc6724`). The engine and compute hashes did not change. Every agent of another host must join again before it runs with this code.
+
+### 10.3 The steps of part A
+
+| step | result |
+|---|---|
+| A1 | Not done as written (10.1). The check moved to Ohad's line: the home's public address is not in a private or carrier range. His router answers neither UPnP nor NAT-PMP (`portmap list` on the Air: "UPnP: Miniupnpc Unknown Error; NAT-PMP: the router did not answer"), so its WAN address was not read. The port forward and the test from outside decide |
+| A2 | The Air's cache by model, before: 7B bf16 19.7 GiB, 32B Q4_K_M 6.1 GiB, 7B Q8_0 4.7 GiB, 1.5B bf16 3.6 GiB, 1.5B Q8_0 1.3 GiB; 6.5 GiB free. Ohad said yes to deleting the three that are not bf16 (12.2 GiB). After the join and the shipping: 7B bf16 21 GiB, 1.5B bf16 4.1 GiB, 18 GiB free |
+| A3 | Tracker on the M5 at `192.168.1.242:50080`. The Air joined with the one line as `air` in 21 s (torch 2.14.1, Python 3.12 under `~/.nocturne`). The name was accepted (the registry held `air` for the same machine). The three hashes on the Air equal the M5's |
+| A4 | Shipped over the LAN with `--ship-only` through the Air's tracker: 1.5B PP2 (Air 14 to 28): 0.468 GB sent, 1.309 GB were cached. 7B PP2 (Air 20 to 28 and the output layer): all 4.819 GB were cached. 7B layers 6 to 20 (a ship only placement, so any stage of the Air inside 6 to 28 is cached): 0.932 GB sent. 7B TP2 share 7 of 28: all 3.808 GB cached. Then the run `AW_lan_pp2_15b_relay_r1`, see 10.4 |
+| A5 | Replaced by 10.1. The retry rule was seen on the Air by accident: the agent of the first join lost the LAN (10.5) and logged tries 1 to 9 with waits 1, 2, 4, 8, 16, 32, 60, 60, 60 s. Its cache was not touched |
+| A6 | `pmset -g` on the Air at 07:46: `sleep 1 (sleep prevented by Claude, powerd, caffeinate, caffeinate)`, `displaysleep 10 (display sleep prevented by caffeinate)`, `womp 1`, `powernap 1`, `standby 1`, `hibernatemode 3`; AC power, battery 91 percent, lid open. The idle sleep timer is 1 minute, so only `caffeinate` keeps the Air awake. `AutomaticallyInstallMacOSUpdates` read 1 at 07:46 and macOS 27.3 was offered that morning; turning it off is Ohad's step |
+| A7 | `AWAY_CHECKLIST.md`, for the new layout. The repo is reached at `~/nocturne_repo` (a symlink) |
+
+### 10.4 The rehearsal run on the LAN
+
+`AW_lan_pp2_15b_relay_r1`, 2026-12-19 07:35, working tree on commit `692f816` with the changes of this part. qwen2.5-1.5b-bf16, PP 2: M5 layers 0 to 14, Air 14 to 28, both mps. Tracker on the Air (`192.168.1.219:50080`), the M5 as operator with the operator key, the Air's rank started by its agent. `--paths relay --workload W1 --warmup 1 --link-probe --timeline --network wifi`. A function check of the layout, not a result row.
+
+- Completed. 320 tokens, 11.29 tokens per second over the workload. Identical to the R0 reference on 8 of 8.
+- Shipped bytes 0; 1.777 GB served from the Air's cache.
+- Both links: `relay (tracker on one end's host)`, final 8.33 s before the first request. 656 frames checked at both ends, none differs.
+- Link probe of the control link: round trip 8.0 ms median, 31.6 MB/s out, 23.4 MB/s back.
+- The Air's tracker and agent ran inside an ssh session that was kept open for this run (10.5).
+
+### 10.5 Found
+
+- **macOS takes the local network from a process started over ssh, seconds after the ssh session ends.** Seen on the Air (macOS 27.2.1): a detached Python got "No route to host" for the M5's LAN address 5 s after the session closed, while a public address kept answering. The agent of the first join lost its tracker that way. Started from Terminal on the Air, a process keeps the local network. `docs/INTERNET.md` section 13.
+- **A first try through the Air's tracker failed**: the operator told the M5's coordinator that the tracker was on 127.0.0.1. True only when the tracker is on the operator's machine. Fixed in `netrun.py` and `netlinks.py`, with a test.
+- **The start script compared process start times across locales.** `ps -o lstart` prints "Sat Dec 19" over ssh and "Sat 19 Dec" in a Terminal with the en-IL locale. Ohad's start in Terminal did not recognize the tracker I had started over ssh, left it running, and the new tracker could not bind. Fixed (C locale, and the command line is checked); `join.sh` had the same comparison and has the same fix.
+- `--ship-only` through an agent reported "0 slices verified by hash" for placements whose slices were all cached. Whether cached slices are hashed again in net mode was not checked.
+- The planner from the registry on the LAN refused the Air once more for the 4.0 s probe limit (the known trap of part 2), and for 1.5B it prefers one host. The two PP2 placements of the away run are split by hand and say so in their first line.
+
+### 10.6 Not done, not shown
+
+- No run between two homes yet. The tracker port was not reached from outside the home during this part: the router forward is Ohad's step, and it was not in at 07:55 (a request to the home's public address from the M5 through the work VPN timed out; a phone on cellular got no answer either).
+- State of the Air at 07:55: tracker pid 92908 and agent pid 92919, started by Ohad from Terminal at 07:48:55. From the M5 over the LAN: `healthz` ok, the M5 is the operator, `air` online with the three hashes of the M5, a `preflight` order answered. `AutomaticallyInstallMacOSUpdates` still read 1.
+- `plan --auto` in this layout (the registry is on the tracker's machine) was not rehearsed.
+- The mapped and reverse steps were not used: `--paths relay` only. No router was asked for a mapping.
+- No mutation check and no Codex review of the operator key code.

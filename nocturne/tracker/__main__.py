@@ -1,10 +1,12 @@
 """Start the tracker: the one process with a public port (HTTP API, pages and the relay on the same port).
-Usage: .venv/bin/python -m nocturne.tracker --bind ADDR --port P [--public HOST:PORT] [--poll-s 25] [--gone-s 90] [--relay-cap-gib 64]"""
+Usage: .venv/bin/python -m nocturne.tracker --bind ADDR --port P [--public HOST:PORT] [--operator-key FILE] [--poll-s 25] [--gone-s 90] [--relay-cap-gib 64]"""
 import argparse
 import asyncio
 import ipaddress
 import json
 import os
+import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -43,6 +45,24 @@ def coordinator_torch(a) -> str:
     return torch_pin(r.stdout.strip())
 
 
+def operator_key(path: str | None) -> str | None:
+    """The operator key of --operator-key FILE (ADR-011): 64 hex digits in a file only its user can read. A missing file
+    is made with a random key. None: no file was named, and only the tracker host itself is the operator."""
+    if not path:
+        return None
+    f = os.path.expanduser(path)
+    if not os.path.exists(f):
+        os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as out:
+            out.write(secrets.token_hex(32) + "\n")
+    key = open(f).read().strip()
+    if re.fullmatch(r"[0-9a-f]{64}", key) is None:
+        raise ValueError(f"--operator-key {path}: the file must hold 64 hex digits")
+    os.chmod(f, 0o600)
+    return key
+
+
 async def serve(a, log=print, ready=None) -> None:
     relay = Relay(cap_bytes=int(a.relay_cap_gib * (1 << 30)), pair_s=a.pair_s, log=log)
     inner = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -50,7 +70,8 @@ async def serve(a, log=print, ready=None) -> None:
     front = Front(relay, inner.getsockname(), log=log)
     catalog = json.loads(open(os.path.expanduser(a.catalog)).read()) if a.catalog else []
     st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log,
-               torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json", bench_at_join=a.bench_at_join)
+               torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json", bench_at_join=a.bench_at_join,
+               operator_key=operator_key(getattr(a, "operator_key", None)))
     if ready is not None:
         ready(st)
     app = build_app(st)
@@ -64,6 +85,9 @@ async def serve(a, log=print, ready=None) -> None:
     log(f"[tracker] listening on {', '.join(f'{b}:{a.port}' for b in binds)}: HTTP API, pages and the relay on one port. "
         f"No sign in; security is deferred by ADR-009. Registry {st.reg.path}; relay cap {a.relay_cap_gib:g} GiB per job; "
         f"agents poll every {a.poll_s:g} s, gone after {a.gone_s:g} s")
+    if st.operator_key:
+        log(f"[tracker] an operator key is on ({a.operator_key}): a request that carries it is treated as this host's own, so a run can be "
+            f"operated from another machine (ADR-011). The key travels in clear text; security is deferred by ADR-009")
     log(f"[tracker] guests install torch {st.torch}, the coordinator's version" if st.torch else
         "[tracker] no --torch and no --engine-python: the join script refuses to install; a guest cannot join")
 
@@ -86,6 +110,9 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=50080)
     ap.add_argument("--public", default=None, help="HOST:PORT guests reach the tracker at (the router's outside address and the forwarded port); "
                     "used in the join line. Default: the address of each request")
+    ap.add_argument("--operator-key", default=None, metavar="FILE", help="let the operator of a run sit on another machine (ADR-011): a "
+                    "request that carries the key of FILE (64 hex digits, made when the file is missing) is treated as this host's own. "
+                    "Default: off, only this host gives orders. The key travels in clear text (ADR-009)")
     ap.add_argument("--poll-s", type=float, default=POLL_S, help="how long an agent's order poll is held; it is also its heartbeat")
     ap.add_argument("--gone-s", type=float, default=GONE_S, help="a host silent for this long is shown as gone")
     ap.add_argument("--relay-cap-gib", type=float, default=64.0, help="bytes one job may send through the relay before its links are closed")

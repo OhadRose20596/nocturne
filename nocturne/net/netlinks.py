@@ -96,6 +96,9 @@ class Prober:
 
     def tracker_for(self, host: str) -> list:
         from .ladder import address_kind
+        from .netrun import tracker_is_here
+        if not tracker_is_here(self.tracker_addr[0]):       # ADR-011: the tracker is elsewhere; a shell host dials it as the operator does
+            return [self.tracker_addr[0], self.tracker_addr[1]]
         if self.local(host):
             return ["127.0.0.1", self.tracker_addr[1]]
         outside = [a for a in self.who.get("bind") or [] if address_kind(a) != "loopback"]

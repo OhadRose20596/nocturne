@@ -1144,3 +1144,14 @@ PP `m5 0-10, air 10-18, gtx 18-28`, the same layout at every K. All 13 completed
 | 6 | 16.69, 15.25, with the budget of gtx at 6.6 GB; at 6.5 GB the run is refused (6.528 GB planned) | 22.95 | 20.41 |
 
 The rate rises to K 3 or 4 and not after. The model says the same: from K 4 the compute of the M5 (44 ms per token) is the limit. The step from K 3 to K 4 is inside the spread between runs at K 3 (13.9 to 18.6 over eight runs). The planner is 8 to 31 percent above the median of the runs at every K.
+
+## 2026-12-19: session 14 part 5, part A, a function check of the away layout on the home LAN (not a result row)
+
+Folder `experiments/session14_trust/runs/`, placement `experiments/session14_trust/placements/AW_pp2_15b_m5_air.yaml`. Hosts: the M5 (MMF4FWRG4R, mps, torch 2.14.1; operator and coordinator) and the Air (mps, torch 2.14.1 in the venv of the join; tracker and worker agent), home Wi-Fi. Working tree on commit `692f816` with the changes of the part: engine hash `1ef69edc03ea`, networking hash `80afab2f2052`. Model qwen2.5-1.5b-bf16, PP 2: M5 layers 0 to 14, Air 14 to 28. Workload W1, `--warmup 1 --link-probe --timeline --paths relay --network wifi`. The record is `experiments/session14_trust/VERIFY_INTERNET.md` section 10.
+
+| run | tracker | operator | path of both links | shipped bytes | tokens | workload tok/s | identity |
+|---|---|---|---|---|---|---|---|
+| AW_lan_pp2_15b_relay_r1 | the Air, `--operator-key` | the M5, with the key | relay, tracker on the Air | 0 (1.777 GB from the Air's cache) | 320 | 11.29 | 8 of 8 |
+
+One run. It shows that the layout of ADR-011 works on one LAN. It is not a rate between homes.
+

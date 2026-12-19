@@ -1,0 +1,24 @@
+# Session 14 part 5 (away run): for --ship-only alone, never for a run. It puts the whole layers 6 to 20 of 7B bf16 into the Air's cache,
+# so that with AW_pp2_7b (layers 20 to 28) any stage of the Air inside layers 6 to 28 that the planner chooses at Lior's home ships nothing
+model: qwen2.5-7b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+host_budget_gb: {m5: 13.0, air: 9.0}
+stages:
+  - name: s0
+    layers: [0, 6]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [6, 20]
+    ranks:
+      - {host: air, device: mps, port: 50071}
+  - name: s2
+    layers: [20, 28]
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50072}

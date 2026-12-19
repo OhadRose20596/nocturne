@@ -906,3 +906,18 @@ def test_the_operator_renews_its_own_mappings_while_a_run_lasts(tmp_path, monkey
     mapper.renew_due, op.renew_stop.wait = renew, wait
     op.finish()
     assert op.renew_stop.is_set()
+
+
+def test_a_shell_host_dials_the_tracker_the_operator_uses_when_the_tracker_is_elsewhere(monkeypatch):
+    """ADR-011: with the tracker on another machine, a process of the operator's own host must not look for it on loopback."""
+    from types import SimpleNamespace
+    from nocturne.net import netlinks, netrun
+    assert netrun.tracker_is_here("127.0.0.1") and not netrun.tracker_is_here("203.0.113.9") and not netrun.tracker_is_here("no.such.name.invalid")
+    op = SimpleNamespace(tracker_addr=("203.0.113.9", 50080), who={"bind": ["192.168.1.219"], "local": True}, agent_hosts={"air"}, is_local=lambda h: h == "m5")
+    assert netrun.NetOperator.tracker_for(op, "m5") == ["203.0.113.9", 50080]
+    assert netrun.NetOperator.tracker_for(op, "gtx") == ["203.0.113.9", 50080]
+    here = SimpleNamespace(tracker_addr=("127.0.0.1", 50080), who={"bind": ["192.168.1.242"], "local": True}, agent_hosts={"air"}, is_local=lambda h: h == "m5")
+    assert netrun.NetOperator.tracker_for(here, "m5") == ["127.0.0.1", 50080]          # the tracker on the operator's machine: as before
+    assert netrun.NetOperator.tracker_for(here, "gtx") == ["192.168.1.242", 50080]
+    pr = SimpleNamespace(tracker_addr=("203.0.113.9", 50080), who={"bind": ["192.168.1.219"]}, local=lambda h: h == "m5", agent=lambda h: h == "air")
+    assert netlinks.Prober.tracker_for(pr, "m5") == ["203.0.113.9", 50080]

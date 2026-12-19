@@ -27,9 +27,12 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
   15_join.sh, 15_join.ps1  run on a new machine: check, fix, write a report (docs/JOIN.md)
   16_join_apply.py       operator side: invite | listen | apply a join report to ssh config and peers.yaml
   17_timesync.sh, .ps1   clock offset of this host to one NTP server; --set steps the clock (sudo). docs/MEASUREMENT.md
+  18_tracker_host.sh     start, stop or show the tracker and the worker agent on one host that is both (ADR-011, docs/INTERNET.md section 13)
 nocturne/     Python package (O5): requester/ (stub)
   tracker/               the tracker (docs/INTERNET.md): HTTP API, order channel, relay, read only page, join script. No torch. python -m nocturne.tracker --bind ADDR
+                         --operator-key FILE lets the operator of a run sit on another machine (ADR-011)
   worker_agent/          the agent of a volunteer host: outbound only, runs a fixed list of orders with the engine Python. python -m nocturne.worker_agent --tracker HOST:PORT
+                         --retarget HOST:PORT moves a running agent to another tracker without a new join
   registry/              append-only SQLite store of hosts, profiles, device summaries and links per (pair, path) (store.py; docs/PLANNER.md section 13)
                          freshness (pure: when a record is stale), estimate (pure: a profile for a shape not measured, the gate per family), checks (pure: what still
                          runs at request time), catalog (the shapes of the fixed test), enroll (the cold join: inventory, free memory, links; and the fixed test, the benchmarks, on the operator's word)

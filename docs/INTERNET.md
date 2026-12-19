@@ -58,7 +58,7 @@ HTTP API (JSON):
 | `GET /`, `/api/view/active`, `/api/view/runs`, `/view/files/{session}/{run}/run_card.html` and `timeline.html` | anyone | The read only page, section 10 |
 | `GET /api/whoami` | anyone | The address the tracker sees the caller at, and whether the caller is the tracker host |
 
-"The tracker host only" means the request came from a loopback address of the tracker's machine, or from the address the tracker is bound to. The tracker knows the real peer of every HTTP request, because its own front end accepted the connection.
+"The tracker host only" means the request came from a loopback address of the tracker's machine, or from the address the tracker is bound to, or carries the operator key of a tracker that was started with one (ADR-011, section 13). The tracker knows the real peer of every HTTP request, because its own front end accepted the connection.
 The inner HTTP server takes no client address from a request header: `X-Forwarded-For` and `Forwarded` are ignored (`proxy_headers` is off). A request on a connection the front end has no record of is treated as a stranger's.
 
 **A host name belongs to the first key that announces it.** An agent makes a random key once (`~/.nocturne/agent/worker.json`, readable by its user only) and sends it with every request in the header `X-Nocturne-Worker`. The tracker stores a digest of it beside the registry (`<registry>.workers.json`), so the binding survives a restart. A request for that host with another key, or with none, gets 403: it takes no orders, posts no results, uploads no run files and writes no profile for the host. So a caller who only knows a worker's name does not get the job token that a `start_rank` order carries. The key is not a login. It travels in the clear like the job token (ADR-009), and whoever is first to announce a free name holds it. `--leave` gives the name back; the tracker host can release a name whose key is lost.
@@ -82,14 +82,15 @@ Settings, all on the command line:
 | `--torch` | none | the torch version of the coordinator, for example `2.14.1`. The join script installs exactly it |
 | `--engine-python` | none | instead of `--torch`: the engine Python of this host. The tracker asks it for its torch version once, at start |
 | `--catalog` | none | a JSON list of `{shape_key, mode, shape}`: shapes of the fixed test, beside those of the registry |
+| `--operator-key` | none | a file with 64 hex digits, made when it is missing. A request that carries this key is treated as the tracker host's own, so the operator of a run may sit on another machine (ADR-011, section 13). Off without the option |
 | `--bench-at-join` | off | ask an agent for the fixed test when it announces: every item the registry lacks or holds stale. Off: a join is cold and runs no benchmark (Ohad, 2026-12-12) |
 
 With neither `--torch` nor `--engine-python` the join script installs nothing and says why. Leaving still works.
 
 When `--bind` is not a loopback address the tracker also listens on `127.0.0.1`, so the operator on the same machine always reaches it. `--bind` must be one numeric address. "All addresses" is refused in every spelling (`0.0.0.0`, `0`, `::`, `0::0` and the like), because the address is resolved before it is compared.
 
-**Where it runs now.** On the M5 at Ohad's home, with one port forwarded on the home router by hand, or by UPnP. That is the only port of the system that must face the internet. Later it moves to a public host. The address is a setting everywhere.
-The operator of a net mode run sits on the same machine (ADR-010, accepted 2026-12-09): `hybrid_run --tracker` and `nocturne.net.netlinks` run on the M5.
+**Where it runs now.** Until 2026-12-19: on the M5 at Ohad's home, with one port forwarded on the home router by hand, or by UPnP. That is the only port of the system that must face the internet. Later it moves to a public host. The address is a setting everywhere.
+The operator of a net mode run sits on the tracker's machine (ADR-010, accepted 2026-12-09), or on another machine that holds the tracker's operator key (ADR-011, accepted by Ohad 2026-12-19). Section 13 is that second layout: the tracker on the Air at Ohad's home, the M5 as the requester anywhere.
 
 ## 4. The worker agent
 
@@ -122,6 +123,9 @@ There is no order that runs a shell command.
 7. A rank may listen only on loopback and on the host's own addresses. The agent refuses any other listen address. It always uses its own tracker address, not one an order names.
 8. It announces two hashes of the code it runs: the engine (`engines/torch_tp/*.py`) and the networking code (`net/*.py`, `worker_agent/*.py`). The operator compares both with its own before it asks any router for a mapping, and refuses a host whose code differs. The host installs the code again with the join line.
 9. When it stops it takes no new order. An order that waited for the agent's lock while it stopped maps nothing and starts nothing. Then every rank is ended and every mapping removed.
+
+10. **Another tracker without a new join** (session 14 part 5, 2026-12-19). The agent keeps its tracker address in `~/.nocturne/agent/config.json` (`"tracker": "HOST:PORT"`). A start with `--tracker` writes it. A start without `--tracker` reads it. `python -m nocturne.worker_agent --retarget HOST:PORT` writes a new address and exits. The running agent reads the config before every poll and before every try, so it moves by itself, within one poll or one wait. Nothing is stopped and nothing is installed. The worker key, the name and the slice cache stay as they are. The agent does not move while a rank of a run is alive on the host or an order is in flight; it logs that once and moves after. Port mappings it still holds are removed before the move. The name is not given back at the old tracker, where the host shows as gone. The last word wins: a later start with `--tracker` writes its own address again.
+11. It never gives up on a tracker that does not answer. Every failed try is one log line with its number and the wait before the next (1, 2, 4 up to 60 s).
 
 The model weights of an agent host are always shipped. Such a host needs no model file.
 
@@ -256,6 +260,7 @@ State on 2026-12-09, after section 2 of the part, Ohad's answers before section 
 |---|---|---|
 | Tracker: announce, heartbeat, hosts, registry API, order channel, relay, jobs, blobs | `nocturne/tracker/`, `nocturne/registry/`, `nocturne/net/relay.py` | built, tested on loopback |
 | Worker agent and its orders | `nocturne/worker_agent/`, `nocturne/net/orders.py` | built, tested on loopback (macOS). Not run on Linux or WSL2 |
+| Another tracker without a new join (`--retarget`, the address in the agent's config) | `nocturne/worker_agent/` | built 2026-12-19, tested on loopback with two trackers |
 | Handshake and ladder: `lan`, `mapped`, `reverse`, `relay` | `nocturne/net/handshake.py`, `ladder.py`, `connector.py`, net mode in `hybrid.py` | built. Every step tested with fake hosts on loopback. `lan` and `relay` used by real runs on the M5 |
 | `punch` (TCP hole punching) | | not built. The step reports "not built" |
 | Port mapping: UPnP, NAT-PMP, by hand; the router's table before and after a run | `nocturne/net/portmap.py` | built, tested against a fake router only. No real router was asked. PCP is not built (a PCP router answers NAT-PMP). Ohad allowed real mappings for section 3 (2026-12-09): his and Lior's home routers, run ports only, with the table recorded before and after every run |
@@ -267,7 +272,7 @@ State on 2026-12-09, after section 2 of the part, Ohad's answers before section 
 
 Limits that a reader must know:
 
-- The operator of a net mode run must run on the tracker's machine, because only that machine may give orders. The coordinator must be on a host the operator reaches over a shell (its own machine, or ssh).
+- The operator of a net mode run must run on the tracker's machine, or hold its operator key (section 13). The coordinator must be on a host the operator reaches over a shell (its own machine, or ssh).
 - The home of a host without an agent is guessed: the operator's machine, and ssh hosts in the same /24 as it, are taken to share the tracker's home.
 - On macOS the application firewall blocks an incoming connection to a Python that the user has not allowed. The `lan` step then fails after 3 s and the link goes on to the next step. Seen on the M5.
 - The WSL2 answer of section 4 is from documentation. It was not run.
@@ -275,3 +280,26 @@ Limits that a reader must know:
 - The operator's own mapper has no outside observer of its public address (the tracker is on the same machine). Carrier NAT is seen there only when the router's outside address is itself in a private or shared range.
 - A reading of a UPnP table cannot tell "no more entries" from a call that timed out (`miniupnpc` returns nothing in both cases). That is why the cleanup check needs the control: the same reading must have shown the run's mappings while the run held them.
 - Known and not fixed in this part (the review's medium findings M1, M2, M3, M10 in part, M11): a stranger can hold connections open without a token (no admission limit, several timeouts in place of one deadline); closing a job does not wake a relay half that still waits for its pair; an order whose result could not be posted five times stays "sent", and an agent that restarts may run such an order again (a `map_ports` order that runs again after its run ended leaves a mapping until the agent's sweep removes it, within 30 minutes); uploaded run files have no quota or expiry beyond 512 MiB per upload; the fixed test bounds its JSON, not the memory its shapes ask for. Each has its reason in the review file.
+
+## 13. The tracker on a machine that stays, the requester anywhere (ADR-011, 2026-12-19)
+
+Built on 2026-12-19 for the away run (`experiments/session14_trust/05_AWAY_RUN.md`, `AWAY_CHECKLIST.md`). Run at Ohad's home on the LAN only. Not yet run between two homes.
+
+**The layout.** The tracker runs on the Air at Ohad's home. The Air is always awake and is also a worker. One port of Ohad's router is forwarded by hand to the Air (TCP 50080). The M5 is the requester: operator and coordinator, on any network. Every other machine joins with the one line and dials out only.
+
+**The operator key.** `python -m nocturne.tracker ... --operator-key FILE` makes the key file when it is missing (64 hex digits, readable by its user only). A request with the header `X-Nocturne-Operator` and that key is treated as the tracker host's own: it may give orders, open and close jobs, write links, read collected run files and release a name. The operator's machine holds the key in `~/.nocturne/operator_keys.json`, a map from `HOST:PORT` to the key. `nocturne.net.client.Tracker` sends the key only to the tracker it is written for. An agent sends its worker key and never the operator key. A wrong key, or a key at a tracker started without the option, is only text: the request stays a stranger's.
+It is not a sign in. The key travels in clear text (ADR-009). Whoever reads it can give the agents of that tracker the orders of the fixed list. A new key file and a restart of the tracker end an old key.
+
+**One script on the tracker's machine.** `scripts/18_tracker_host.sh start --name NAME` starts the tracker on the LAN address of the machine and on loopback, then the worker agent against `127.0.0.1`, and keeps the Mac awake while they run. `stop` ends both, `status` shows them. It needs a join first (the venv, the code) and installs `fastapi` and `uvicorn` into that venv. Run it in Terminal on that machine, not over ssh: see the limit below.
+
+**What changes for a run.**
+- The tracker sees the operator at its real address, so the home of the operator's machine is right without a guess. A host in the same home as the operator (same address at the tracker) takes the LAN step with it.
+- The agent of the tracker's own machine is seen at `127.0.0.1`. It is in no other host's home, and its router mapping is not offered (the router's outside address differs from what the tracker saw). Its links take the relay, which is a loopback hop on that machine: the bytes cross the internet once, directly between the two homes. The record says `relay (the tracker is on one end's host)`.
+- A process of the operator's machine dials the tracker at the address the operator was given, not on loopback.
+
+**Limits.**
+- The planner reads the registry of the operator's machine. The agents' inventories and the links of `netlinks` are stored in the tracker's registry, on the other machine. So `plan --auto` for hosts that only the tracker knows needs the files of `netlinks --out`, `--peers-out` and `--profiles-out` in this layout.
+- The read only page of the tracker shows the workers. It shows no runs: the run index is on the operator's machine.
+- macOS, found on the Air on 2026-12-19: a process started over ssh loses the local network a few seconds after the ssh session ends (connections to LAN addresses fail with "No route to host"; the internet and loopback still work). An agent started that way cannot reach a tracker on the LAN, cannot ask its router for a mapping, and its ranks cannot take the LAN step. Started from Terminal on the machine, it keeps the local network. The join line pasted into Terminal is not affected.
+- Ohad's router answers neither UPnP nor NAT-PMP (2026-12-19, asked from the Air, read only). The tracker port is forwarded by hand, and no host in that home gets a mapped run port.
+- A slice cache check: `--ship-only` through an agent reported "0 slices verified by hash" for a placement whose slices were all cached. Whether cached slices were hashed again in that mode was not checked.
