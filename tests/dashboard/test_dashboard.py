@@ -51,6 +51,16 @@ def test_log_end_adds_a_day_when_the_clock_wraps():
     assert runs.log_end("no stamps here", start) is None
 
 
+def test_log_end_does_not_take_a_plan_line_a_second_before_the_start_for_midnight():
+    start = runs.parse_date("2026-12-19T16:20:19+0200")
+    end = runs.log_end("16:20:18 [plan] m5: answered\n16:20:20 [hybrid] start\n16:20:33 [run] run card\n", start)
+    assert end - start == pytest.approx(14.0)                           # it read 24 h and 14 s
+    late = runs.parse_date("2026-12-19T23:59:59+0200")
+    assert runs.log_end("23:59:58 [plan] a\n00:00:05 [run] b\n", late) - late == pytest.approx(6.0)
+    early = runs.parse_date("2026-12-20T00:00:01+0200")
+    assert runs.log_end("23:59:59 [plan] a\n00:00:05 [run] b\n", early) - early == pytest.approx(4.0)
+
+
 def test_summarize_reduces_a_record_without_reading_files():
     s = runs.summarize(record(), session="sess", prompt_text={"a": "what is 1+1"}, end_ts=runs.parse_date("2026-11-28T10:02:00+0200"))
     assert s["id"] == "sess/T1" and s["model"] == "M-Q8_0" and s["mode"] == "PP" and s["hosts"] == ["m5", "air"]

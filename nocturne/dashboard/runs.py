@@ -55,9 +55,14 @@ def parse_date(text: str) -> float | None:
         return None
 
 
+def _seconds(hms: tuple) -> int:
+    return hms[0] * 3600 + hms[1] * 60 + hms[2]
+
+
 def log_end(log_text: str, start_ts: float) -> float | None:
     """Wall time of the last stamped line of coordinator.log. The log holds HH:MM:SS only, so days are counted from
-    the start: every time the clock goes backwards between two lines, one day is added."""
+    the start: every time the clock goes back by more than half a day between two lines, one day is added. A small
+    step back is not midnight: the lines of the plan are written a second before the start the record names."""
     start = datetime.fromtimestamp(start_ts)
     day, prev, last = 0, (start.hour, start.minute, start.second), None
     for line in log_text.splitlines():
@@ -65,8 +70,9 @@ def log_end(log_text: str, start_ts: float) -> float | None:
         if not m:
             continue
         cur = tuple(int(x) for x in m.groups())
-        if cur < prev:
-            day += 1
+        back = _seconds(prev) - _seconds(cur)
+        if abs(back) > 12 * 3600:           # across midnight: forward in time, or a plan line of the evening before
+            day += 1 if back > 0 else -1
         prev, last = cur, cur
     if last is None:
         return None
