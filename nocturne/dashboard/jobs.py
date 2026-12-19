@@ -266,7 +266,7 @@ def operator_python(peers: dict) -> str:
     return sys.executable
 
 
-def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, view=None) -> dict:
+def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, view=None, registry: str | None = None) -> dict:
     """Validate a launch request and turn it into the command, the run id and the prompt list. Starts nothing.
     `placement`: a placement file. `plan`: a plan of the partition planner (planner.py); the run then plans by itself
     (hybrid_run --auto) from the same request and link numbers, and records its prediction.
@@ -302,7 +302,7 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, 
     from . import planner
     source = ["--auto"] + planner.plan_args(plan["request"], plan["links"]) if plan else ["--placement", pl["file"]]
     argv = [operator_python(peers), "-m", "nocturne.dashboard.launch_run"] + source + [
-        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path] + planner.via_tracker(hosts, view)
+        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path] + planner.via_tracker(hosts, view, registry)
     if params.get("timeline", True):
         argv.append("--timeline")
     if not params.get("ship_weights", True):
@@ -329,20 +329,20 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, 
     return {"argv": argv, "run_id": run_id, "placement": pl, "prompts": prompts, "net": bool(behind)}
 
 
-def launch(params: dict, store: Store, runs: list[dict], peers_path: str = PEERS_PATH, view=None) -> dict:
+def launch(params: dict, store: Store, runs: list[dict], peers_path: str = PEERS_PATH, view=None, registry: str | None = None) -> dict:
     if not machines.acquire(blocking=False):
         raise JobError("a plan is being made: it probes the links and may time the machines this run would use. Start the run when the plan is there")
     try:
-        return _launch(params, store, runs, peers_path, view)
+        return _launch(params, store, runs, peers_path, view, registry)
     finally:
         machines.release()
 
 
-def _launch(params: dict, store: Store, runs: list[dict], peers_path: str, view=None) -> dict:
+def _launch(params: dict, store: Store, runs: list[dict], peers_path: str, view=None, registry: str | None = None) -> dict:
     busy = active_runs()
     if busy:
         raise JobError(f"run {busy[0]['run_id']} is in flight (pid {busy[0]['pid']}); one run at a time, the ranks share ports")
-    b = build(params, peers_path, view=view) if view is not None else build(params, peers_path)
+    b = build(params, peers_path, **dict({"view": view} if view is not None else {}, **({"registry": registry} if registry else {})))
     if not Path(b["argv"][0]).exists():
         raise JobError(f"the engine python {b['argv'][0]} does not exist (peers.yaml, `python` of the operator peer)")
     JOBS.mkdir(parents=True, exist_ok=True)

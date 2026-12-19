@@ -133,3 +133,18 @@ def test_h8_a_plan_sends_the_records_of_its_own_hosts_only(tmp_path):
         assert sorted(view.upload_own(local.path)["hosts"]) == ["gtx", "m5"] and list(tt.st.reg.host_profiles("gtx")) == [("shapeA", "default")]
     finally:
         tt.stop()
+
+
+# ---- M6: a registry file of its own is never taken for the registry of a tracker on another machine ----------------------
+def test_m6_a_plain_registry_file_is_refused_for_a_tracker_on_another_machine(tmp_path):
+    from nocturne.dashboard.trackerview import TrackerView
+    peers = tmp_path / "peers.yaml"
+    peers.write_text(PEERS)
+    own = Registry(str(tmp_path / "own.sqlite"))
+    own.put_host({"host": "m5", "device": "mps", "hostname": "M5.local"})
+    with pytest.raises(RuntimeError, match="holds a registry of its own, and the tracker 203.0.113.7:50080 is on another machine"):
+        TrackerView(("203.0.113.7", 50080), str(peers), own.path, own_code={"engine": "e", "net": "n", "compute": "c"})
+    here = TrackerView(("127.0.0.1", 50080), str(peers), own.path, own_code={"engine": "e", "net": "n", "compute": "c"})      # the page on the tracker host
+    assert type(here.reg) is Registry and here.registry == own.path
+    far = TrackerView(("203.0.113.7", 50080), str(peers), str(tmp_path / "copy.sqlite"), own_code={"engine": "e", "net": "n", "compute": "c"})
+    assert type(far.reg).__name__ == "Mirror"

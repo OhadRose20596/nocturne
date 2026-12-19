@@ -438,6 +438,20 @@ def fake_planner(seen):
     return run
 
 
+def test_review_m6_without_a_tracker_the_plan_and_the_run_read_the_registry_file_the_page_was_started_with(plan_env, tmp_path):
+    model, peers = plan_env
+    seen, reg = {}, str(tmp_path / "scratch_registry.sqlite")
+    d = planner.decide({"model": model}, peers, run=fake_planner(seen), registry=reg)
+    a = seen["argv"]
+    assert a[a.index("--registry") + 1] == reg and "--tracker" not in a
+    argv = jobs.build({"plan": d["plan"], "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, peers, now=0, registry=reg)["argv"]
+    assert argv[argv.index("--registry") + 1] == reg and "--tracker" not in argv
+    planner.decide({"model": model}, peers, run=fake_planner(seen))
+    assert "--registry" not in seen["argv"] and planner.via_tracker(["m5"], None) == [] and planner.via_tracker(["m5"], None, reg) == ["--registry", reg]
+    app = App(Store(str(tmp_path / "state.sqlite")), peers, probe_interval=0, registry=reg, background_enroll=False)
+    assert app.registry == reg and App(Store(str(tmp_path / "s2.sqlite")), peers, probe_interval=0, background_enroll=False).registry is None
+
+
 def test_the_page_request_puts_this_machine_first_and_checks_k_and_budgets(plan_env):
     model, peers = plan_env
     v = planner.request({"model": model, "k": 3, "machines": [{"name": "gtx", "budget_gb": 6.5}, {"name": "nobody"}, {"name": "m5"}]}, peers)

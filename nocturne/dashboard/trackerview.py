@@ -125,6 +125,9 @@ class TrackerView:
         self._tr, self._snap, self._lock = client, None, threading.Lock()
         path = os.path.expanduser(registry or mirror.copy_path(self.addr))
         # a file that already holds a registry of its own is the tracker's file itself (the page runs on the tracker host)
+        if os.path.exists(path) and not mirror.is_copy(path) and not mirror.tracker_is_here(self.addr[0]):
+            raise RuntimeError(f"{path} holds a registry of its own, and the tracker {self.text} is on another machine: the page reads the tracker's "
+                               f"registry through a copy, and this file is not one. Give another file with --registry, or none")
         self.reg = Registry(path) if os.path.exists(path) and not mirror.is_copy(path) else mirror.Mirror(path, self.addr, client=client, gap_s=5.0)
         self.registry = self.reg.path
         self.own_code = own_code or dict(code_hashes(), compute=compute_hash())

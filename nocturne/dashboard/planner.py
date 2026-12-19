@@ -112,11 +112,12 @@ def read(plan_id: str) -> dict:
             "placement": placement, "links": str(d / "links.json")}
 
 
-def via_tracker(hosts: list, view) -> list:
+def via_tracker(hosts: list, view, registry: str | None = None) -> list:
     """What a plan or a run of these hosts adds in tracker mode: the registry is the tracker's (the page's copy of
-    it), and the tracker itself when a host is behind an agent. JobError when such a host needs an order the page may not give."""
+    it), and the tracker itself when a host is behind an agent. JobError when such a host needs an order the page may not give.
+    With no tracker: the registry file the page was started with (--registry), so the page, the plan and the run read one file."""
     if view is None:
-        return []
+        return ["--registry", registry] if registry else []
     known = view.peers()["peers"]
     behind = [h for h in hosts if (known.get(h) or {}).get("agent")]
     if behind and not view.can_order():
@@ -138,13 +139,13 @@ def registry_note(sent: dict, got: dict) -> str:
     return note
 
 
-def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan, view=None) -> dict:
+def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan, view=None, registry: str | None = None) -> dict:
     """Ask the partition planner for one model on the ticked machines. Returns the table, the choice and a plan id; a
     run started with that id plans again from the same request, the cached compute profiles and the same link numbers.
     view (tracker mode): the copy of the tracker's registry is refreshed first, the records of the operator's own hosts
     go to the tracker, and the plan reads that one registry."""
     v = request(req, peers_path, latest, view.peers() if view is not None else None)
-    extra = via_tracker(v["hosts"], view)
+    extra = via_tracker(v["hosts"], view, registry)
     if not jobs.machines.acquire(blocking=False):       # the same lock as the start of a run: neither starts while the other holds it
         raise JobError("another plan is being made, or a run is starting; the link probe uses one port")
     try:

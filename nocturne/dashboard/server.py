@@ -71,6 +71,7 @@ class App:
             from .trackerview import TrackerView
             view = TrackerView(tracker, peers_path, registry)
         self.view = view
+        self.registry = registry if view is None else None      # the file the page was started with; in tracker mode the view names the registry
         self.enroller = regview.Enroller(peers_path, registry, background=background_enroll and bool(probe_interval), view=view)
         self.planner = "v1" if placement_v1 else "v2"       # v2: the partition planner (docs/PLANNER.md); v1: placement/auto.py
         models = peers.load_peers(peers_path).get("models") or {}
@@ -189,7 +190,7 @@ class App:
                 latest = self.store.latest()
                 if self.view:
                     latest = dict(latest, **{n: self.view.agent_probe(n) for n, p in self.view.peers()["peers"].items() if p.get("agent")})
-                return planner.decide(body, self.peers_path, latest, view=self.view)
+                return planner.decide(body, self.peers_path, latest, view=self.view, registry=self.registry)
             if path == "/api/registry/enroll":
                 if body.get("stop"):
                     return self.enroller.stop()
@@ -203,7 +204,7 @@ class App:
             if path == "/api/runs/launch":
                 if self.enroller.running():
                     raise jobs.JobError(f"an enroll is running ({self.enroller.what['text']}); it times the machines. Start the run when it has ended, or stop it on the Workers page")
-                return jobs.launch(body, self.store, self.index.all(), self.peers_path, view=self.view)
+                return jobs.launch(body, self.store, self.index.all(), self.peers_path, view=self.view, registry=self.registry)
             if path == "/api/runs/stop":
                 if not self.store.job(str(body.get("run_id"))):
                     return 400, {"error": "this page stops only the runs it started"}
