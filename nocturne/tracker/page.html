@@ -23,7 +23,7 @@ code { background: var(--plane); border: 1px solid var(--grid); border-radius: 6
 <p class="sub" id="regnote">The profiles and links a plan reads. A record is stale when the compute code, torch or the device changed, or after 30 days; a link after 6 hours.</p></section>
 <section><h2>Live run</h2><div id="live" class="sub">No run in flight.</div></section>
 <section><h2>Runs</h2><div class="scroll"><table id="runs"><thead><tr><th>Run</th><th>When</th><th>Model</th><th>Outcome</th><th class="num">ms per decode step</th><th>Pages</th></tr></thead><tbody></tbody></table></div>
-<p class="sub" id="runnote"></p></section>
+<p class="sub" id="runnote">A run card and a timeline show the prompts and the answers of the run. Anyone who reaches this page can open them.</p></section>
 <section><h2>Join as a worker</h2><p class="sub">Paste this line into a terminal on a Mac or a Linux machine. It installs under <code>~/.nocturne</code> only. The same line with <code>--leave</code> removes everything.</p>
 <p><code id="joinline"></code></p><p><code id="leaveline"></code></p></section>
 </main><script>
@@ -45,7 +45,9 @@ async function tick() {
   try { const d = await get("/api/view/active");
     $("#live").innerHTML = d.active.length ? d.active.map(a => { const pct = a.prompts_total ? Math.min(100, 100 * a.prompts_done / a.prompts_total) : 0;
       const ship = (a.ship || []).filter(s => s.need > 0).map(s => `<div style="margin:6px 0"><div class="sub">Weights to ${esc(s.rank)}: ${gb(s.sent)} of ${gb(s.need)}${s.mb_per_s != null ? ", " + s.mb_per_s.toFixed(2) + " MB/s" : ""}${s.done ? ", done" : s.left_s != null ? ", about " + dur(s.left_s) + " left" : ""}</div><div class="bar"><i style="width:${s.need ? Math.min(100, 100 * s.sent / s.need) : 100}%"></i></div></div>`).join("");
-      return `<div><b>${esc(a.run_id)}</b> <span class="sub">${esc(a.session)}, running for ${dur(a.elapsed_s)}</span>${ship}<div class="sub" style="margin-top:6px">${a.prompts_done} of ${a.prompts_total} prompts done, ${a.tokens_done} tokens</div><div class="bar"><i style="width:${pct}%"></i></div><pre>${esc((a.log || []).join("\n"))}</pre></div>`; }).join("") : esc(d.note || "No run in flight.");
+      const rate = a.tokens_per_s != null ? `, ${Number(a.tokens_per_s).toFixed(2)} tokens per second so far` : "";
+      const from = a.pushed ? `, sent by the operator ${Math.round(a.age_s || 0)} s ago` : "";
+      return `<div style="margin-bottom:14px"><b>${esc(a.run_id)}</b> <span class="sub">${esc(a.session)}, running for ${dur(a.elapsed_s)}${from}</span>${a.phase ? `<div style="margin-top:4px">Phase: <b>${esc(a.phase)}</b></div>` : ""}${ship}<div class="sub" style="margin-top:6px">${a.prompts_done ?? 0} of ${a.prompts_total ?? "?"} prompts done, ${a.tokens_done ?? 0} tokens${rate}</div><div class="bar"><i style="width:${pct}%"></i></div>${a.log ? `<pre>${esc(a.log.join("\n"))}</pre>` : ""}</div>`; }).join("") : esc(d.note || "No run in flight.");
   } catch (e) { $("#live").textContent = String(e); }
 }
 const old = s => s == null ? "age unknown" : s < 90 ? Math.round(s) + " s old" : s < 5400 ? Math.round(s / 60) + " minutes old" : s < 172800 ? Math.round(s / 3600) + " hours old" : Math.round(s / 86400) + " days old";

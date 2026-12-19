@@ -71,7 +71,8 @@ async def serve(a, log=print, ready=None) -> None:
     catalog = json.loads(open(os.path.expanduser(a.catalog)).read()) if a.catalog else []
     st = State(Registry(a.registry), relay, front, a.poll_s, a.gone_s, a.blob_dir, catalog, own_addrs={a.bind}, public=a.public, log=log,
                torch=coordinator_torch(a), keys_path=os.path.expanduser(a.registry) + ".workers.json", bench_at_join=a.bench_at_join,
-               operator_key=operator_key(getattr(a, "operator_key", None)))
+               operator_key=operator_key(getattr(a, "operator_key", None)),
+               pages_dir=getattr(a, "pages_dir", None) or "~/.nocturne/tracker/pages", pages_cap=int(float(getattr(a, "pages_cap_gib", 1.0)) * (1 << 30)))
     if ready is not None:
         ready(st)
     app = build_app(st)
@@ -119,6 +120,9 @@ def main(argv=None) -> int:
     ap.add_argument("--pair-s", type=float, default=600.0, help="how long one half of a relayed link waits for the other")
     ap.add_argument("--registry", default=DEFAULT_PATH)
     ap.add_argument("--blob-dir", default="~/.nocturne/tracker/blobs", help="where collected run files wait for the operator")
+    ap.add_argument("--pages-dir", default="~/.nocturne/tracker/pages", help="where the run pages the operator pushes are kept for the read only "
+                    "page (docs/INTERNET.md section 14); they hold the prompts and the answers of the runs, and anyone who reaches the port reads them")
+    ap.add_argument("--pages-cap-gib", type=float, default=1.0, help="the size the pushed run pages may take; past it the runs pushed first are removed")
     ap.add_argument("--torch", default=None, help="the coordinator's torch version, for example 2.14.1; the join script installs exactly it")
     ap.add_argument("--engine-python", default=None, help="the engine Python of this host; its torch version is what guests install "
                     "(instead of --torch)")

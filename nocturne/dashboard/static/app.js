@@ -63,13 +63,21 @@ const head = (title, text, ...actions) => h("div", { class: "head" }, h("div", n
 const copyBtn = text => { const b = h("button", { type: "button", onclick: async () => { await navigator.clipboard.writeText(text); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1500); } }, "Copy"); return b; };
 const ageOf = sec => sec == null ? "age unknown" : sec < 90 ? `${Math.round(sec)} s old` : sec < 5400 ? `${Math.round(sec / 60)} minutes old` : sec < 172800 ? `${Math.round(sec / 3600)} hours old` : `${Math.round(sec / 86400)} days old`;
 // Tracker mode (docs/DASHBOARD.md section 13): what the page reads from the tracker, and whether it may give an order.
-function trackerNote(t) {
+function guestWords(p, t) {
+  if (!p || !t || t.read_only) return null;
+  if (p.mode === "off") return "Guest view off: nothing of a run goes to the tracker's page (--publish off).";
+  const what = p.mode === "pages" ? "Guest view: the tracker's page shows the run in flight, and when a run ends its run card and its timeline. They hold the prompts and the answers of the run, and anyone who reaches the tracker's port can read them."
+    : "Guest view: the tracker's page shows the run in flight. No page of a finished run is sent (--publish live).";
+  return what + (p.error ? ` Last try: ${p.error}.` : p.live ? ` ${p.live} run${p.live > 1 ? "s" : ""} shown there now.` : "");
+}
+function trackerNote(t, push) {
   if (!t) return null;
   const first = t.ok ? `Tracker mode. The hosts and the registry of this page are those of the tracker at ${t.tracker}.`
     : `Tracker mode, but the tracker at ${t.tracker} does not answer${t.error ? " (" + t.error + ")" : ""}. The list is the last one it gave.`;
   return h("div", { class: "callout" + (t.ok ? "" : " bad"), style: { marginBottom: "16px" } }, h("div", null, first),
     h("div", { class: "small" }, t.read_only ? h("span", null, h("b", null, "Read only. "), `${t.why_read_only}. Join now, Benchmark, a plan and a run that need a host behind an agent are refused.`)
-      : "This machine holds the operator key: Join now, Benchmark, plans and runs go through the tracker. The key is the only check the tracker makes. Security is deferred by ADR-009, not forgotten."));
+      : "This machine holds the operator key: Join now, Benchmark, plans and runs go through the tracker. The key is the only check the tracker makes. Security is deferred by ADR-009, not forgotten."),
+    guestWords(push, t) ? h("div", { class: "small" }, guestWords(push, t)) : null);
 }
 const PATH_NAME = { lan: "direct, same home", mapped: "direct, mapped port", reverse: "direct, dialed back", punch: "direct, hole punched", relay: "relay", loopback: "same machine" };
 
@@ -128,6 +136,7 @@ function liveCard(a, onDone) {
       a.phase || a.net ? h("div", { class: "small" }, a.net ? h("span", { class: "chip" }, "through the tracker") : null, a.phase ? ` Now: ${a.phase}.` : "") : null), stop),
     h("div", null, h("div", { class: "progress", role: "progressbar", "aria-valuenow": Math.round(pct), "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", { style: { width: pct + "%" } })),
       h("div", { class: "row small muted", style: { marginTop: "6px" } }, h("span", null, `${a.prompts_done} of ${a.prompts_total} prompts done`), h("span", null, `${int(a.tokens_done)} tokens`),
+        a.tokens_per_s != null ? h("span", null, `${a.tokens_per_s.toFixed(2)} tokens per second so far`) : null,
         h("span", null, "running for " + dur(a.elapsed_s)), est != null ? h("span", null, est > 0 ? `about ${dur(est)} left by the estimate` : "past the estimate") : null)),
     ...shipBars(a.ship),
     h("details", null, h("summary", null, "Operator log, last lines"), h("pre", null, (a.log || []).slice(-14).join("\n") || "no output yet")));
@@ -274,8 +283,8 @@ let workerHours = 24;
 async function pageWorkers(main) {
   await loadRuns();
   const body = h("div");
-  let tk = null;
-  try { tk = (await api.get("/api/tracker")).tracker; } catch (e) { tk = null; }
+  let tk = null, tkPush = null;
+  try { const d = await api.get("/api/tracker"); tk = d.tracker; tkPush = d.push; } catch (e) { tk = null; }
   const probe = h("button", { onclick: async () => { probe.disabled = true; try { await api.post("/api/peers/probe"); } finally { probe.disabled = false; } draw(); } }, "Probe now");
   main.append(head("Workers", tk ? "Every machine in peers.yaml and every host the tracker knows, in one list. A machine over ssh is reachable when its ssh port answers; a host behind an agent when the tracker says its agent is online. No login is made."
     : "Every machine in peers.yaml on this operator. Reachable means its ssh port answers; no login is made. The history starts when this page first ran.",
@@ -381,7 +390,7 @@ async function pageWorkers(main) {
       { label: "MB/s back", num: true, get: x => x.back_mb_per_s == null ? NA : x.back_mb_per_s.toFixed(1) }, { label: "Measured", get: x => ageOf(x.age_s).replace(" old", " ago") + (x.stale.length ? ` (stale: ${x.stale.join("; ")})` : "") },
       { label: "Paths measured", get: x => x.measured.map(k => PATH_NAME[k] || k).join("; ") + (x.failed.length ? `. Failed: ${x.failed.map(k => PATH_NAME[k] || k).join("; ")}` : "") },
       { label: "Homes", get: x => x.one_home ? "one home" : "two homes, or not known" }];
-    put(body, trackerNote(tk), enrollStatus(),
+    put(body, trackerNote(tk, tkPush), enrollStatus(),
       reg.source ? h("div", { class: "muted small", style: { marginBottom: "10px" } }, `Registry: ${reg.source}, read through a copy on this machine, ${reg.pulled || "not pulled yet"}.` + (reg.error ? ` The last pull failed: ${reg.error}.` : "")) : null,
       h("div", { class: "tiles" },
         tile("Reachable now", String(up.length), `of ${d.peers.length} machines`),
@@ -747,7 +756,7 @@ async function pageRun(main) {
     if (started && !list.find(a => a.run_id === started.run_id)) { const r = started; started = null; cache.runsAt = 0; location.hash = `#/runs/${r.session}/${r.run_id}`; }
   });
 
-  main.append(head("New run", "Choose a model and the machines. The planner decides how to split it. The run is recorded like any other, under experiments/dashboard."), trackerNote(md.tracker) || "",
+  main.append(head("New run", "Choose a model and the machines. The planner decides how to split it. The run is recorded like any other, under experiments/dashboard."), trackerNote(md.tracker, md.push) || "",
     md.tracker ? h("p", { class: "muted small", style: { marginBottom: "12px" } }, "The planner reads the profiles and links of every ticked host from the tracker's registry. A run with a host behind an agent starts as a net mode run (hybrid_run --tracker).") : "",
     liveArea(h("div")),
     h("div", { class: "split", style: { marginTop: "16px" } },
@@ -836,6 +845,24 @@ function networkCard(n) {
     relay ? h("p", { class: "muted small" }, `Relay: ${bytes(relay.bytes)} passed through it, of a cap of ${bytes(relay.cap_bytes)}; ${relay.links == null ? "links through it not counted" : relay.links + " link" + (relay.links === 1 ? "" : "s") + " through it"}; closed: ${relay.closed || "not recorded"}.`) : null);
 }
 
+// The guest view of one finished run (section 16): is it on the tracker's read only page, put it there, take it off.
+function guestRow(session, runId) {
+  const box = h("div", { class: "row small", style: { marginBottom: "12px", alignItems: "center", gap: "10px" } });
+  const act = async (path, btn) => { btn.disabled = true; try { const g = await api.post(path, { session, run_id: runId }); if (g && g.error) alert(g.error); } catch (e) { alert(e.message); } draw(); };
+  async function draw() {
+    let d; try { d = await api.get("/api/published"); } catch (e) { return; }
+    if (!d.tracker) { put(box); box.style.display = "none"; return; }
+    const pages = d.published[`${session}/${runId}`];
+    const show = h("button", { type: "button", disabled: !d.can, title: d.can ? "" : "This machine holds no operator key the tracker accepts", onclick: () => {
+      if (confirm(`Show ${runId} on the tracker's page? Its run card and timeline hold the prompts and the answers of the run, and anyone who reaches the tracker's port can read them.`)) act("/api/runs/publish", show); } }, pages ? "Send again" : "Show on the tracker's page");
+    const hide = pages ? h("button", { type: "button", disabled: !d.can, onclick: () => act("/api/runs/unpublish", hide) }, "Remove from the tracker's page") : null;
+    put(box, h("span", { class: "muted" }, pages ? `On the tracker's page at ${d.tracker}` + (pages.length ? ` with ${pages.map(p => p.replace(".html", "").replace("_", " ")).join(" and ")}.` : ", with no page.")
+      : `Not on the tracker's page at ${d.tracker}.`), show, hide);
+  }
+  draw();
+  return box;
+}
+
 // The timeline of one run: two lanes per device, drawn by /lanes.js (the renderer of timeline.html), and the table under it.
 function lanesCard(session, runId) {
   const box = h("div", null, h("p", { class: "muted small" }, "Reading the recorded timeline. A long TP run takes some seconds.")), tbl = h("div", { class: "scroll" });
@@ -867,6 +894,7 @@ async function pageRunDetail(main, session, runId) {
     head(r.run_id, `${when(r.ts)} · ${shortModel(r.model)} · ${r.mode} · coordinator ${r.coordinator || NA} · ${r.session}`,
       outcomePill(r.outcome), r.has_card ? h("a", { class: "btn", href: file("run_card.html"), target: "_blank", rel: "noopener" }, "Open run card") : null,
       r.files.includes("timeline.html") ? h("a", { class: "btn", href: file("timeline.html"), target: "_blank", rel: "noopener" }, "Open timeline") : null, h("a", { class: "btn", href: "#/runs" }, "All runs")),
+    guestRow(session, runId),
     r.error ? h("div", { class: "callout bad", style: { marginBottom: "16px" } }, h("b", null, "Error. "), String(r.error)) : "",
     r.record_from === "masked copy" ? h("div", { class: "callout", style: { marginBottom: "16px" } }, "The record of this run is the masked copy kept under away/records of its session: the run went through a public address, so its record.json and operator log are not in the repository.") : "",
     h("div", { class: "stack" },

@@ -17,6 +17,7 @@ from ..net import orders as order_rules
 from ..net.ladder import address_kind
 from ..registry import compute_hash
 from ..registry.store import PATHS, AliasConflict, Registry
+from .pushed import Pushed
 
 POLL_S, GONE_S = 25.0, 90.0
 ORDER_KEEP_S = 3600.0
@@ -29,7 +30,8 @@ TRACKER_VERSION = 1
 class State:
     def __init__(self, reg: Registry, relay, front=None, poll_s: float = POLL_S, gone_s: float = GONE_S, blob_dir: str = "~/.nocturne/tracker/blobs",
                  catalog: list | None = None, own_addrs=(), public: str | None = None, runs_dirs=(), log=print,
-                 torch: str | None = None, keys_path: str | None = None, bench_at_join: bool = False, operator_key: str | None = None):
+                 torch: str | None = None, keys_path: str | None = None, bench_at_join: bool = False, operator_key: str | None = None,
+                 pages_dir: str = "~/.nocturne/tracker/pages", pages_cap: int = 1 << 30):
         self.reg, self.relay, self.front, self.log = reg, relay, front, log
         self.poll_s, self.gone_s = float(poll_s), float(gone_s)
         self.blob_dir = Path(os.path.expanduser(blob_dir))
@@ -40,6 +42,7 @@ class State:
         self.public = public                        # HOST:PORT guests reach the tracker at, for the join line
         self.torch = torch                          # the coordinator's torch version; the join script installs exactly it
         self.runs_dirs = [Path(os.path.expanduser(str(d))) for d in runs_dirs]
+        self.pushed = Pushed(pages_dir, pages_cap)  # what the operator of a run sends for the read only page (docs/INTERNET.md section 14)
         self.live: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
         self.wake: dict[str, asyncio.Event] = {}

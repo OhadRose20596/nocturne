@@ -246,7 +246,7 @@ When the router did not confirm that a mapping is gone, leave stops before it re
 
 | what | reachable from | what a stranger can do |
 |---|---|---|
-| The tracker port | the internet | Read the host list, the registry and the read only pages. Announce a host under a name that no agent holds, and write a false profile for that name. Download the code. With a job token: join that job's links. It cannot take the orders, the results, the uploads or the name of a host that announced before it, and it cannot write links |
+| The tracker port | the internet | Read the host list, the registry and the read only pages, among them the run card and the timeline of every run the operator sent (section 14: the prompts and the answers of that run). Announce a host under a name that no agent holds, and write a false profile for that name. Download the code. With a job token: join that job's links. It cannot take the orders, the results, the uploads or the name of a host that announced before it, and it cannot write links |
 | A rank port, mapped by the router | the internet, while a run holds the mapping | Nothing without the job token. With it: act as a rank of that job |
 | The agent | nothing inbound | The tracker can order the agent to run the engine. Whoever controls the tracker controls what the agents start, inside the fixed order list |
 
@@ -299,7 +299,34 @@ It is not a sign in. The key travels in clear text (ADR-009). Whoever reads it c
 
 **Limits.**
 - The planner reads the registry of the operator's machine. The agents' inventories and the links of `netlinks` are stored in the tracker's registry, on the other machine. So `plan --auto` for hosts that only the tracker knows needs the files of `netlinks --out`, `--peers-out` and `--profiles-out` in this layout.
-- The read only page of the tracker shows the workers. It shows no runs: the run index is on the operator's machine.
+- The read only page of the tracker shows the workers. It shows no runs: the run index is on the operator's machine. Section 14 (part 7, not deployed) lets the operator send the run in flight and the pages of a finished run.
 - macOS, found on the Air on 2026-12-19: a process started over ssh loses the local network a few seconds after the ssh session ends (connections to LAN addresses fail with "No route to host"; the internet and loopback still work). An agent started that way cannot reach a tracker on the LAN, cannot ask its router for a mapping, and its ranks cannot take the LAN step. Started from Terminal on the machine, it keeps the local network. The join line pasted into Terminal is not affected.
 - Ohad's router answers neither UPnP nor NAT-PMP (2026-12-19, asked from the Air, read only). The tracker port is forwarded by hand, and no host in that home gets a mapped run port.
 - A slice cache check: `--ship-only` through an agent reported "0 slices verified by hash" for a placement whose slices were all cached. Whether cached slices were hashed again in that mode was not checked.
+
+## 14. The guest view: the live line and the pages of a run on the tracker's page (part 7, proposed amendment to ADR-011)
+
+Built in part 7 of session 14 on the branch `dashboard-tracker`. Tested against a tracker on loopback only. The tracker on the Air does not run it yet. The decision is written as amendment 1 to ADR-011 in `docs/DECISIONS.md`, proposed and not accepted.
+
+**Why.** In the layout of section 13 the dashboard is on the operator's machine and listens on loopback. The run index is there too, so the tracker's page showed workers and no runs. A guest should watch from anywhere without reaching the operator's machine.
+
+**What the operator sends, with its key.**
+
+| request | body | what the tracker does |
+|---|---|---|
+| `POST /api/view/live` | the line of a run in flight: `run_id`, `session`, `phase`, `elapsed_s`, `prompts_total`, `prompts_done`, `tokens_done`, `tokens_per_s`, and per rank the shipping bytes | keeps it in memory; a line older than 10 s is not shown; `"ended": true` drops it. At most 8 runs at once |
+| `PUT /api/view/runs/SESSION/RUN_ID` | the row of a finished run: date, outcome, model, mode, host names, ranks, ms per decode step, tokens per second, tokens | writes it under `--pages-dir` (default `~/.nocturne/tracker/pages`) |
+| `PUT /api/view/runs/SESSION/RUN_ID/run_card.html` and `/timeline.html` | the page, at most 16 MiB | writes it beside the row. No other file name is taken |
+| `DELETE /api/view/runs/SESSION/RUN_ID` | none | removes the row and the pages |
+
+Every field is checked: names are plain, numbers are not negative, a text is one short line. A field that is not in the list is dropped, so a log line or an error text cannot ride along. Without the operator key, and from any address that is not the tracker host, each of the four is refused with 403.
+
+**What the operator's side does** (`nocturne/dashboard/push.py`, started by the dashboard in tracker mode). Every 2 s it reads the runs in flight on its machine. With none it sends nothing. The line is built from the coordinator log: the phase, the counts, tokens per second from the first request that counts to the newest finished prompt. When a run ends it sends the row and the two pages. Before a page leaves the machine every IPv4 address and every home folder name in it is replaced (`(address)`, `/Users/(user)`). A run that ends while the tracker does not answer is sent when it answers again, for ten minutes. `--publish live` sends the line only, `--publish off` nothing. The run page of the dashboard has two buttons, "Show on the tracker's page" and "Remove from the tracker's page". The same from a terminal: `python -m nocturne.dashboard.push --tracker HOST:PORT RUN_DIR`, `--remove SESSION/RUN_ID`, `--follow`.
+
+**What a guest sees.** The tracker's page shows the run in flight with its phase, its progress and its shipping bars, and how long ago the operator sent the line. The list of runs links to the run card and the timeline. A run page is served with a `Content-Security-Policy` of `sandbox allow-scripts` and `default-src 'none'`: its own scripts draw the page, it loads nothing from anywhere, and it cannot call the tracker's API or read its storage.
+
+**The size cap.** `--pages-cap-gib` (default 1). When the folder passes it, the runs pushed first are removed, and the tracker's log names them. A run card and a timeline of a run of 320 tokens take about 0.8 MB together.
+
+**What this widens.** ADR-001 says the tracker answers who is available and nothing else. ADR-010 added the opaque relay and the measurements. Now the tracker also holds two pages per finished run, and these contain the prompts and the answers of the run. Today these are the prompts of the benchmark set, which are in the repository. Anyone who reaches the tracker's port can read them: there is no sign in, and security is deferred by ADR-009, not forgotten. A prompt that a person typed must not be sent this way before that is fixed. Whoever reads the operator key on the path can also put a page of their own under the tracker's address; the sandbox keeps it from doing more than showing itself.
+
+**Not done.** A run started from a checkout whose experiments folder the dashboard does not index is shown in flight, and its pages are not sent. The live line needs the dashboard (or `push --follow`) running on the operator's machine. Nothing here was run against the tracker on the Air.

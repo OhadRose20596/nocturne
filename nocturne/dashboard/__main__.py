@@ -68,6 +68,9 @@ def main(argv=None) -> int:
     ap.add_argument("--tracker", default=None, help="HOST:PORT of a tracker: the page lists its hosts beside peers.yaml, reads its registry, and sends "
                     "joins, benchmarks, plans and runs through it. The operator key is read from ~/.nocturne/operator_keys.json by this address; "
                     "without one the page is read only. The tracker has no sign in: security is deferred by ADR-009")
+    ap.add_argument("--publish", choices=("off", "live", "pages"), default="pages", help="with --tracker and the operator key: what guests see on the "
+                    "tracker's read only page. live: the line of the run in flight every 2 s. pages (default): also the run card and the timeline of a "
+                    "run when it ends; they hold its prompts and answers, and anyone who reaches the tracker's port reads them (ADR-009). off: nothing")
     a = ap.parse_args(argv)
     tracker = None
     if a.tracker:
@@ -104,7 +107,7 @@ def main(argv=None) -> int:
         print(f"[dashboard] stopped the {'running' if current else 'older'} copy (pid {pid})", flush=True)
     try:
         app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1, registry=a.registry, background_enroll=not a.no_enroll,
-                  tracker=tracker)
+                  tracker=tracker, publish=a.publish)
     except RuntimeError as e:           # --registry names a file that cannot be the copy of this tracker's registry
         print(f"[dashboard] {e}", flush=True)
         return 1
@@ -117,6 +120,11 @@ def main(argv=None) -> int:
                                               "read only, " + str(st["why_read_only"]) if st["read_only"] else
                                               "this machine may give orders through the tracker (the operator key, ADR-011; security deferred by ADR-009)")
               + f". Its registry is read through {st['registry']}", flush=True)
+        if app.pusher.mode != "off" and not st["read_only"]:
+            print("[dashboard] guest view: the tracker's page shows the run in flight" + (" and, when a run ends, its run card and its timeline (the prompts "
+                  "and the answers of the run; anyone who reaches the tracker's port reads them). --publish live or off narrows this"
+                  if app.pusher.mode == "pages" else " (--publish live: no page of a finished run)"), flush=True)
+        app.pusher.start()
     if a.host not in ("127.0.0.1", "localhost"):
         print(f"[dashboard] listening on {a.host}: anyone on that network can start runs and edit peers.yaml. "
               "Security is deferred by ADR-009, not forgotten.", flush=True)

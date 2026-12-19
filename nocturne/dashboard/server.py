@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 
 from ..engines.torch_tp import palette, report, timeline
-from . import autoplace, jobs, join, peers, planner, regview
+from . import autoplace, jobs, join, peers, planner, push, regview
 from .runs import RunIndex, brief
 from .runs import lanes as lanes_of
 from .store import Store
@@ -48,7 +48,7 @@ class App:
     """The state one server shares between its request threads."""
 
     def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0, placement_v1: bool = False,
-                 registry: str | None = None, background_enroll: bool = True, tracker: tuple | None = None, view=None):
+                 registry: str | None = None, background_enroll: bool = True, tracker: tuple | None = None, view=None, publish: str = "pages"):
         self.store, self.peers_path = store, peers_path
         if tracker is not None and view is None:       # tracker mode (docs/DASHBOARD.md section 13): one list of hosts, one registry
             from .trackerview import TrackerView
@@ -60,6 +60,8 @@ class App:
         self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
                                        if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
         self.listener = join.Listener()
+        # the guest view (section 16): the run in flight and the pages of finished runs go to the tracker's page. Started by __main__
+        self.pusher = push.Pusher(view, self.index, store, mode=publish) if view is not None else None
         self._lanes, self._lanes_lock = [], threading.Lock()
         self.prober = peers.Prober(store, peers_path, probe_interval or 60.0, after=self.enroller.tick, view=view)
         self.probing = bool(probe_interval)
@@ -79,7 +81,11 @@ class App:
             s = self.index.get(parts[3], parts[4]) if len(parts) == 5 else None
             return s or (404, {"error": "no such run"})
         if path == "/api/tracker":
-            return {"tracker": self.view.status() if self.view else None}
+            return {"tracker": self.view.status(), "push": self.pusher.status()} if self.view else {"tracker": None}
+        if path == "/api/published":
+            if not self.pusher:
+                return {"tracker": None, "published": {}, "can": False}
+            return {"tracker": self.view.text, "published": self.pusher.published(), "can": self.view.can_order(), "mode": self.pusher.mode}
         if path == "/api/peers":
             hours = min(max(float(q.get("hours", 24)), 1.0), 24.0 * 30)
             data = self.view.peers() if self.view else None
@@ -104,7 +110,7 @@ class App:
                 data = self.view.peers()
                 latest = dict(latest, **{n: self.view.agent_probe(n) for n, p in data["peers"].items() if p.get("agent")})
                 return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, latest, data),
-                        "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX, "tracker": self.view.status()}
+                        "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX, "tracker": self.view.status(), "push": self.pusher.status()}
             return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, latest),
                     "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX, "tracker": None}
         if path == "/api/registry":
@@ -179,6 +185,11 @@ class App:
                 if not self.store.job(str(body.get("run_id"))):
                     return 400, {"error": "this page stops only the runs it started"}
                 return jobs.stop(str(body.get("run_id")))
+            if path in ("/api/runs/publish", "/api/runs/unpublish"):
+                if not self.pusher:
+                    return 400, {"error": "the page runs without a tracker: start the dashboard with --tracker HOST:PORT"}
+                act = self.pusher.publish_run if path.endswith("/publish") else self.pusher.remove_run
+                return act(str(body.get("session")), str(body.get("run_id")))
             if path == "/api/placements/save":
                 return jobs.save_placement(str(body.get("name")), str(body.get("yaml") or ""), self.peers_path,
                                            known=set(self.view.peers()["peers"]) if self.view else None)

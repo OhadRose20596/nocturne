@@ -1,0 +1,250 @@
+"""The operator's side of the guest view (docs/DASHBOARD.md section 16): the line of a run in flight and the pages of a
+finished run go to a tracker on loopback. Run: .venv/bin/python -m pytest tests/dashboard/test_push.py"""
+from pathlib import Path
+
+import httpx
+import pytest
+
+from nocturne.dashboard import jobs, push
+from nocturne.dashboard.runs import RunIndex
+from nocturne.dashboard.server import App, serve
+from nocturne.dashboard.store import Store
+from nocturne.dashboard.trackerview import TrackerView
+from nocturne.net.client import Tracker, TrackerError
+from nocturne.tracker import pages
+from tests.bench.test_session11_report import write_run
+
+from ..tracker.util import TrackerThread
+from .test_tracker_mode import MINE, PEERS, NotOperator, call
+
+LOG = ["07:35:28 [hybrid] all 2 ranks ready", "07:35:29 [hybrid] request warmup_1 prompt_n=36 max_tokens=8", "07:35:32 [run] warm-up: 1 requests, 8 tokens, 3.0 s (not counted)",
+       "07:35:32 [hybrid] request arith_01 prompt_n=46 max_tokens=32", "07:35:36 [run] arith_01: 4 tokens", "07:35:36 [hybrid] request arith_02 prompt_n=47",
+       "07:35:42 [run] arith_02: 16 tokens"]
+ROW = {"run_id": "A_r1", "session": "sess", "phase": "generating", "elapsed_s": 12.0, "prompts_total": 9, "prompts_done": 2, "tokens_done": 20, "tokens_per_s": 2.0,
+       "ship": [{"rank": "s1/0", "sent": 10, "need": 100, "total": 200, "mb_per_s": 1.5, "left_s": 60, "done": False}],
+       "log": ["10:00:00 [net] link to 84.1.2.3:50076"], "cmd": "python -m nocturne.engines.torch_tp.hybrid_run --tracker 84.1.2.3:50080", "pid": 7}
+CARD = "<!doctype html><title>Run card</title><p>ranks at 192.168.1.5:50076 and 84.1.2.3; model in /Users/somebody/models/m.gguf</p>"
+
+
+# ---- pure -------------------------------------------------------------------------------------------------------------
+def test_tokens_per_second_so_far_counts_from_the_first_request_that_counts():
+    assert jobs.rate_of(LOG) == 2.0                                                 # 20 tokens from 07:35:32 to 07:35:42, the warm-up left out
+    assert jobs.rate_of(LOG[:4]) is None and jobs.rate_of(LOG[:5]) == 1.0 and jobs.rate_of([]) is None
+    assert jobs.rate_of(["23:59:58 [hybrid] request a prompt_n=1", "00:00:02 [run] a: 8 tokens"]) == 2.0      # past midnight
+    assert jobs.rate_of(["no clock [hybrid] request a", "no clock [run] a: 8 tokens"]) is None
+
+
+def test_the_line_of_a_run_in_flight_holds_no_log_and_no_command():
+    line = push.live_line(ROW)
+    assert set(line) == {"run_id", "session", "phase", "elapsed_s", "prompts_total", "prompts_done", "tokens_done", "tokens_per_s", "ship"}
+    assert line["tokens_per_s"] == 2.0 and line["ship"] == ROW["ship"] and "84.1.2.3" not in str(line)
+    assert push.run_line({"run_id": "A", "date": "d", "ts": 1.0, "outcome": "completed", "model": "m", "mode": "PP", "hosts": ["a"], "n_ranks": 1,
+                          "ms_per_step": 2.0, "tok_per_s": 3.0, "tokens_out": 4, "error": "boom", "placement_file": "/x", "prompts": ["secret"]}) == \
+        {"date": "d", "ts": 1.0, "outcome": "completed", "model": "m", "mode": "PP", "hosts": ["a"], "n_ranks": 1, "ms_per_step": 2.0, "tok_per_s": 3.0, "tokens_out": 4}
+
+
+def test_a_page_leaves_this_machine_with_no_address_and_no_home_folder_name():
+    text, n = push.public_page(CARD)
+    assert n == 3 and "192.168" not in text and "84.1.2.3" not in text and "somebody" not in text
+    assert "ranks at (address) and (address); model in /Users/(user)/models/m.gguf" in text
+    assert push.public_page("<p>1.5, 2.25 and version 2.5.1</p>") == ("<p>1.5, 2.25 and version 2.5.1</p>", 0)
+
+
+# ---- against a tracker on loopback ------------------------------------------------------------------------------------
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    monkeypatch.setitem(pages._index, "v", None)            # the tracker host holds no experiments folder
+    tt = TrackerThread(tmp_path, gone_s=30.0)
+    peers = tmp_path / "peers.yaml"
+    peers.write_text(PEERS)
+    d = write_run(tmp_path / "experiments" / "sess" / "runs", "A_r1")
+    (d / "run_card.html").write_text(CARD)
+    (d / "timeline.html").write_text("<p>timeline</p>")
+    view = TrackerView(("127.0.0.1", tt.port), str(peers), str(tmp_path / "copy.sqlite"), own_code=MINE)
+    flying = []
+    said = []
+    make = lambda mode="pages", v=view: push.Pusher(v, RunIndex(tmp_path / "experiments"), mode=mode, live=lambda: list(flying), log=said.append)   # noqa: E731
+    yield {"tt": tt, "view": view, "flying": flying, "said": said, "make": make, "peers": str(peers), "tmp": tmp_path, "run": d}
+    tt.stop()
+
+
+def guest(env, path):
+    return httpx.get(env["tt"].url + path, timeout=5.0, trust_env=False)
+
+
+def test_the_run_in_flight_and_then_its_pages_reach_the_trackers_page(env):
+    p = env["make"]()
+    assert p.tick()["live"] == 0 and guest(env, "/api/view/active").json()["active"] == []
+    env["flying"].append(dict(ROW))
+    assert p.tick() == {"mode": "pages", "ok": True, "error": None, "at": p.state["at"], "live": 1, "published": []}
+    line = guest(env, "/api/view/active").json()["active"][0]
+    assert (line["run_id"], line["session"], line["phase"], line["tokens_done"], line["tokens_per_s"], line["pushed"]) == ("A_r1", "sess", "generating", 20, 2.0, True)
+    assert "log" not in line and "cmd" not in line and "84.1.2.3" not in str(line)
+    assert guest(env, "/api/view/runs").json()["runs"] == []                    # nothing of a run goes before it ends
+    env["flying"].clear()                                                       # the operator process ended
+    got = p.tick()
+    assert got["ok"] and got["live"] == 0 and [(g["run_id"], g["pages"], g["masked"]) for g in got["published"]] == [("A_r1", ["run_card.html", "timeline.html"], 3)]
+    assert guest(env, "/api/view/active").json()["active"] == []
+    runs = guest(env, "/api/view/runs").json()["runs"]
+    assert [(r["session"], r["run_id"], r["pages"], r["outcome"], r["hosts"]) for r in runs] == [("sess", "A_r1", ["run_card.html", "timeline.html"], "completed", ["ha", "hb"])]
+    card = guest(env, "/view/files/sess/A_r1/run_card.html").text
+    assert "(address)" in card and "192.168" not in card and "84.1.2.3" not in card and "somebody" not in card
+    assert guest(env, "/view/files/sess/A_r1/timeline.html").text == "<p>timeline</p>"
+    assert CARD == (env["run"] / "run_card.html").read_text()                   # the page in the run folder is not changed
+    assert any("on the tracker's page with run_card.html, timeline.html; 3 address(es) masked" in s for s in env["said"])
+    assert p.tick()["published"] == got["published"] and p.published() == {"sess/A_r1": ["run_card.html", "timeline.html"]}
+
+
+def test_with_live_only_no_page_goes_and_with_off_nothing_goes(env):
+    p = env["make"]("live")
+    env["flying"].append(dict(ROW))
+    p.tick()
+    assert len(guest(env, "/api/view/active").json()["active"]) == 1
+    env["flying"].clear()
+    assert p.tick()["published"] == [] and guest(env, "/api/view/runs").json()["runs"] == [] and guest(env, "/api/view/active").json()["active"] == []
+
+    class Never:
+        def can_order(self):
+            raise AssertionError("the tracker was asked")
+        client = status = can_order
+    off = push.Pusher(Never(), RunIndex(env["tmp"] / "experiments"), mode="off", live=lambda: [dict(ROW)])
+    assert off.tick()["ok"] is None
+    off.start()
+    assert off._thread is None
+    with pytest.raises(ValueError):
+        push.Pusher(env["view"], RunIndex(env["tmp"] / "experiments"), mode="everything")
+
+
+def test_with_no_run_in_flight_the_tracker_is_not_asked(env):
+    class Counting:
+        n = 0
+
+        def can_order(self):
+            Counting.n += 1
+            return True
+        client = status = can_order
+    p = push.Pusher(Counting(), RunIndex(env["tmp"] / "experiments"), live=lambda: [])
+    for _ in range(3):
+        p.tick()
+    assert Counting.n == 0
+
+
+def test_a_machine_with_no_operator_key_sends_nothing_and_says_why(env):
+    view = TrackerView(("127.0.0.1", env["tt"].port), env["peers"], str(env["tmp"] / "copy2.sqlite"), client=NotOperator(Tracker("127.0.0.1", env["tt"].port)), own_code=MINE)
+    view.has_key = False
+    p = env["make"](v=view)
+    env["flying"].append(dict(ROW))
+    st = p.tick()
+    assert st["ok"] is False and "not shown on the tracker's page" in st["error"] and "holds no operator key" in st["error"]
+    assert guest(env, "/api/view/active").json()["active"] == []
+    with pytest.raises(jobs.JobError, match="takes nothing from this machine"):
+        p.publish_run("sess", "A_r1")
+    with pytest.raises(jobs.JobError, match="takes nothing from this machine"):
+        p.remove_run("sess", "A_r1")
+
+
+class Flaky:
+    """A view whose tracker answers with an error for a while."""
+    def __init__(self, view, error):
+        self.view, self.error, self.calls = view, error, 0
+
+    def can_order(self):
+        return True
+
+    def status(self):
+        return {}
+
+    def client(self):
+        return self
+
+    def call(self, method, path, **kw):
+        self.calls += 1
+        if self.error:
+            raise TrackerError(self.error)
+        return self.view.client().call(method, path, **kw)
+
+
+def test_a_tracker_with_older_code_is_asked_again_only_after_a_minute(env):
+    t = [1000.0]
+    fl = Flaky(env["view"], "POST /api/view/live: 404 {\"detail\":\"Not Found\"}")
+    p = push.Pusher(fl, RunIndex(env["tmp"] / "experiments"), live=lambda: [dict(ROW)], log=env["said"].append, now=lambda: t[0])
+    st = p.tick()
+    assert st["ok"] is False and "runs code from before part 7" in st["error"] and fl.calls == 1
+    t[0] += 30
+    p.tick()
+    assert fl.calls == 1                                    # silent for a minute
+    t[0] += push.RETRY_S
+    fl.error = None
+    assert p.tick()["ok"] is True and fl.calls == 2 and len(guest(env, "/api/view/active").json()["active"]) == 1
+    assert sum("runs code from before part 7" in s for s in env["said"]) == 1       # said once
+
+
+def test_a_run_that_ends_while_the_tracker_is_silent_is_published_when_it_answers(env):
+    t = [1000.0]
+    fl = Flaky(env["view"], None)
+    p = push.Pusher(fl, RunIndex(env["tmp"] / "experiments"), live=lambda: list(env["flying"]), log=env["said"].append, now=lambda: t[0])
+    env["flying"].append(dict(ROW))
+    assert p.tick()["ok"] is True
+    env["flying"].clear()
+    fl.error = "the tracker at http://127.0.0.1:1 does not answer (ConnectError)"
+    st = p.tick()
+    assert st["ok"] is False and "did not take the line" in st["error"] and p.pending == {("sess", "A_r1"): 1000.0}
+    t[0] += 20
+    fl.error = None
+    assert [g["run_id"] for g in p.tick()["published"]] == ["A_r1"] and p.pending == {}
+    assert guest(env, "/api/view/runs").json()["runs"][0]["pages"] == ["run_card.html", "timeline.html"]
+    env["flying"].append(dict(ROW, run_id="B_r1"))          # a run with no record in this checkout: said, nothing published, not tried again
+    p.tick()
+    env["flying"].clear()
+    p.tick()
+    assert p.pending == {} and any("sess/B_r1 ended with no record in this checkout" in s for s in env["said"])
+    env["flying"].append(dict(ROW))
+    p.tick()
+    env["flying"].clear()
+    fl.error = "the tracker at http://127.0.0.1:1 does not answer (ConnectError)"
+    p.tick()
+    t[0] += push.PENDING_S + 1
+    p.tick()
+    assert p.pending == {}                                  # given up after ten minutes
+
+
+def test_the_page_actions_show_a_finished_run_on_the_trackers_page_and_take_it_off(env):
+    app = App(Store(str(env["tmp"] / "state.sqlite")), env["peers"], probe_interval=0, view=env["view"])
+    app.index = RunIndex(env["tmp"] / "experiments")
+    app.pusher.index = app.index
+    srv, url = serve(app, port=0)
+    try:
+        assert call(url + "/api/published") == (200, {"tracker": env["view"].text, "published": {}, "can": True, "mode": "pages"})
+        assert call(url + "/api/tracker")[1]["push"]["mode"] == "pages" and call(url + "/api/models")[1]["push"]["mode"] == "pages"
+        code, got = call(url + "/api/runs/publish", {"session": "sess", "run_id": "A_r1"})
+        assert code == 200 and got["pages"] == ["run_card.html", "timeline.html"] and got["masked"] == 3
+        assert call(url + "/api/published")[1]["published"] == {"sess/A_r1": ["run_card.html", "timeline.html"]}
+        assert "(address)" in guest(env, "/view/files/sess/A_r1/run_card.html").text
+        assert call(url + "/api/runs/publish", {"session": "sess", "run_id": "none"}) == (400, {"error": "no such run"})
+        assert call(url + "/api/runs/unpublish", {"session": "sess", "run_id": "A_r1"}) == (200, {"ok": True, "removed": True})
+        assert call(url + "/api/published")[1]["published"] == {} and guest(env, "/view/files/sess/A_r1/run_card.html").status_code == 404
+    finally:
+        srv.shutdown()
+    plain = App(Store(str(env["tmp"] / "state2.sqlite")), env["peers"], probe_interval=0)
+    assert plain.pusher is None and plain.get("/api/published", {}) == {"tracker": None, "published": {}, "can": False}
+    assert plain.post("/api/runs/publish", {"session": "sess", "run_id": "A_r1"})[0] == 400
+
+
+def test_the_command_line_shows_and_removes_a_run(env, monkeypatch, capsys):
+    monkeypatch.setattr(push, "RunIndex", lambda: RunIndex(env["tmp"] / "experiments"))
+    addr = f"127.0.0.1:{env['tt'].port}"
+    assert push.main(["--tracker", addr, str(env["run"])]) == 0
+    assert "sess/A_r1: on the tracker's page with run_card.html, timeline.html; 3 address(es) masked" in capsys.readouterr().out
+    assert guest(env, "/api/view/runs").json()["runs"][0]["pages"] == ["run_card.html", "timeline.html"]
+    assert push.main(["--tracker", addr, "--remove", "sess/A_r1"]) == 0 and "removed" in capsys.readouterr().out
+    assert guest(env, "/api/view/runs").json()["runs"] == []
+    assert push.main(["--tracker", addr, "--no-pages", str(env["run"])]) == 0 and guest(env, "/api/view/runs").json()["runs"][0]["pages"] == []
+    assert push.main(["--tracker", addr, str(env["tmp"] / "experiments" / "sess" / "runs" / "absent")]) == 1
+    assert push.main(["--tracker", "127.0.0.1:1", str(env["run"])]) == 1 and "does not answer" in capsys.readouterr().err
+
+
+def test_the_page_script_says_what_guests_see_and_asks_before_it_shows_a_run():
+    js = (Path(push.__file__).parent / "static" / "app.js").read_text()
+    assert "function guestRow(session, runId)" in js and '"/api/runs/publish"' in js and '"/api/runs/unpublish"' in js and '"/api/published"' in js
+    assert "anyone who reaches the tracker's port can read them" in js and "confirm(`Show ${runId} on the tracker's page?" in js
+    assert "trackerNote(tk, tkPush)" in js and "trackerNote(md.tracker, md.push)" in js and "tokens per second so far" in js
