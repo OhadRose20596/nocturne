@@ -230,3 +230,19 @@ A piece is the compute between two all-reduces: half a layer at share 0.5. The f
 | all three | the slowdown exists with no network at all | yes | the wait is all it needs |
 | 7B slice against 1.5B slice | the same factors within 30 percent; the 7B piece is 2 to 4 times longer in milliseconds | the cause is the gap, not the size |
 | what would surprise | a CUDA laptop with no slowdown in `block`; `gpu_warm` that does not remove it; `cpu_spin` that removes all of it on CUDA | |
+
+### S2 (the all-reduce floor of every pair in this home), written 2026-12-19 11:47, before any `arfloor` run here
+
+Known when writing. At Ohad's home (`VERIFY.md` 23.5): 4.7 to 4.8 ms per exchange between a Mac and gtx, 7.6 to 18 ms between the two Macs. Loopback on the M5: 0.052 ms. Today the link probe of the three C3 runs read a round trip of 5.1 to 5.3 ms between the M5 and `lior` on this LAN, and 26 MB/s. In C4 an all-reduce waited 7.9 ms at a round trip of 14 ms between the homes. All three machines here are Wi-Fi stations of one access point (M5: 802.11ac, channel 52, 650 Mbit/s; `lior`: 866.7 Mbit/s). `lior2` runs WSL2 in NAT mode, so it can dial out and cannot be dialed. No cable is connected. No `arfloor` ran here.
+
+One exchange: both sides send one hidden state in bf16 and read the other's. 57 exchanges per round, 50 rounds, our transport, no gloo.
+
+| pair | number | prediction | why |
+|---|---|---|---|
+| M5 and lior | per exchange, hidden 3584 | 3 to 5.5 ms; a round of 57: 170 to 310 ms | a bit under the round trip of 5.1 ms, as at home with gtx |
+| M5 and lior2 | per exchange | 3.5 to 9 ms | the same air, one NAT hop more inside lior2 |
+| lior and lior2 | per exchange | 3.5 to 9 ms | two stations of one access point, the NAT hop |
+| every pair | hidden 1536 against 3584 | the same within 15 percent | 3 packets against 5, the time is the air, not the bytes |
+| every pair | 90th percentile of a round against the median | 1.05 to 1.4 | home Wi-Fi was 1.02 to 1.30 inside one state |
+| M5 and Air between the homes | | not measured: `arfloor` dials a plain TCP port on the far side, the Air is reached only through the tracker, and the agent's order list has no `arfloor` order. Adding one is a hashed change. C4 stands in: 7.9 ms per all-reduce | |
+| what would surprise | a pair under 1.5 ms on Wi-Fi; two states minutes apart as on the Mac pair at home; lior2 not reachable in either direction | | |
