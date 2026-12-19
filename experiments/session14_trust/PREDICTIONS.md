@@ -169,3 +169,18 @@ Known when writing: C1 gave 12.68, 11.97 and 13.03 tokens per second, above my r
 ### C2, a note written 10:04, before any run with a mapping
 
 The three runs `AW_net_pp2_15b_ladder_r1` to `r3` (12.39, 12.26, 13.01 tokens per second) ran the ladder without UPnP on the M5's side: the engine Python of the M5 had no `miniupnpc` module, so Lior's router was asked by NAT-PMP only and did not answer. Both links stayed on the relay. I installed `miniupnpc` 2.3.5 (the version of the repo's `.venv`) into the engine Python at 10:03. Read by UPnP, Lior's router answers and its table is empty. The three runs are repeated as `AW_net_pp2_15b_ladder_upnp_r1` to `r3`. The predictions of the block above stand unchanged: mapped and dialed by the Air, 11.5 to 13.5 tokens per second, within 5 percent of C1, the cleanup verdict clean.
+
+### C4 (one TP 2 run of 7B bf16, the M5 and the Air, shares 21 and 7 of 28, across the internet), written 2026-12-19 10:11, after C2 and before the run
+
+Known when writing: C2 on 1.5B with a mapping gave 12.62, 12.61, 12.82 tokens per second (link `d0.1` mapped, link `c1` reverse; I predicted mapped for both). C2 on 7B gave 5.37, 5.40, 5.35, under my range of 6.0 to 9.5: the compute per step was 160 ms (the M5 92 to 95 ms for 20 layers, the Air 68 ms), not the 100 to 125 ms I assumed, and the setup took 12 to 20 s, not 60 to 210 s. The round trip stays at 12 to 14 ms in every probe but one (20.8 ms in the run that overlapped the join of Lior's machine). The router's table at Lior's is empty after every run. The same placement on the home Wi-Fi (session 14 part 2, V3 rung 3): 0.57, 0.67 and 0.67 tokens per second, 1425 to 1676 ms per step, 116 frames per step, of which about 360 ms compute on the M5 and 965 to 1154 ms waiting in the all-reduces; the probe there gave 8 ms on the control channel and 20 to 23 ms on the group channel. The M5 is on battery (77 percent).
+
+| number | prediction | why |
+|---|---|---|
+| path of the links of the group | direct (mapped or reverse), none on the relay | as in C2 |
+| frames per decode step | 116 | same placement |
+| workload rate | 0.52 to 0.75 tokens per second | 58 exchanges per step at 16 to 24 ms each (a round trip of 14 ms plus the two Wi-Fi ends) and about 360 ms compute: 1290 to 1770 ms per step |
+| against the home Wi-Fi | within 20 percent of 0.67, on either side | the round trip between the homes (14 ms) is inside the range of the home Wi-Fi's own exchange time (8 to 23 ms) |
+| against PP 2 of the same model on the same pair and path | 7 to 10 times slower than the 5.4 of C2 | 116 frames per step against 2 |
+| wall time of the 320 tokens | 430 to 620 s | |
+| output | the criterion against the bf16 reference is met | |
+| what would surprise | under 0.4 tokens per second, or a stall of a link in the middle | 6,000 exchanges per 100 tokens is a long time for one home line to stay even |
