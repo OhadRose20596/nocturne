@@ -360,6 +360,7 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                 from ...net.client import Tracker
                 from ...registry import enroll
                 enroll.enroll_agent(Tracker(*tracker), reg, h, log, only={prof.shape_key(shape)}, peer=known[h])
+                regplan.read_again(reg)
                 got = reg.host_profiles(h).get((prof.shape_key(shape), "default"))
                 if got is None:
                     raise RuntimeError(f"the agent of {h} gave no profile the registry reads (one that contradicts itself is written not valid: "

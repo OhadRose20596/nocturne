@@ -133,8 +133,18 @@ def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",)
                 row["error"] = f"{type(e).__name__}: {str(e)[-160:]}"
                 log(f"[plan] link {a} - {b}: {row['error']}")
         out["pairs"][f"{a} - {b}"] = row
+    if any(r["action"] == "probe" for r in out["pairs"].values()):
+        read_again(reg)
     out["s"] = time.time() - t0
     return out
+
+
+def read_again(reg) -> None:
+    """After an order of this plan made an agent write the tracker's registry: a copy of that registry reads the tracker
+    now, not after its gap between reads. A registry that is a plain file has nothing to read."""
+    pull = getattr(reg, "pull", None)
+    if pull is not None:
+        pull(force=True)
 
 
 # ---- what a plan reads ---------------------------------------------------------------------------------------------------
