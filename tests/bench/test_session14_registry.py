@@ -827,3 +827,39 @@ def test_d1b2_the_last_good_answer_of_a_host_is_kept_for_60_s_and_the_plan_says_
     calls3, io3 = stand_ins(reg)
     regplan.request_checks(["m5", "gtx"], PEERS, reg, "m5", log=QUIET, keep_s=0.0, **io3)
     assert sorted(calls3["light"]) == ["gtx", "m5"]
+
+
+# ---- part 7, D1b 3: a plan from another machine than the tracker reads the tracker's registry -----------------------------------
+class TrackerApi:
+    """What the tracker answers on its registry API, from its own file (tests/tracker/test_mirror.py runs the real one)."""
+    def __init__(self, reg):
+        self.reg = reg
+
+    def call(self, method, path, params=None, json=None, **kw):
+        if path == "/api/registry/state":
+            return {"hosts": [{"host": h} for h in self.reg.names()]}
+        if path.startswith("/api/registry/history/"):
+            return {"rows": self.reg.history(path.rsplit("/", 1)[1], params["limit"])}
+        raise AssertionError(f"{method} {path}")
+
+
+def test_d1b3_a_plan_on_another_machine_reads_the_profiles_and_links_of_the_trackers_registry(tmp_path, monkeypatch):
+    """ADR-011: the operator is not on the tracker host, so its own registry file is not the tracker's. The plan had no
+    record of a host behind an agent and asked for --profiles and --links files. VERIFY_DASHBOARD.md row 23."""
+    from nocturne.registry import mirror
+    path_of = lambda k: "relay" if "gtx" in k else "lan"  # noqa: E731
+    links = {k: dict(v, path=path_of(k)) for k, v in LINKS.items()}
+    lf = tmp_path / "links.json"
+    lf.write_text(json.dumps({"links": links, "source": "a file of netlinks --out"}))
+    plan = dict(PLAN, peers=AGENT_PEERS)
+    files = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(S12 / "hand_timing_7b.json"), links_file=str(lf),
+                               steps=["lan", "relay"], **plan)
+    there = filled(tmp_path, links, path_of)                         # the registry file of the tracker, on the tracker host
+    monkeypatch.setattr(mirror, "tracker_is_here", lambda addr: False)
+    monkeypatch.setattr(mirror.Mirror, "client", lambda self: TrackerApi(there))
+    here = dict(who={"observed": "84.0.0.9", "local": True}, own_lan=["10.0.0.9"])
+    got = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, registry=str(tmp_path / "copy.sqlite"), checks=False, steps=["lan", "relay"],
+                             tracker=("84.0.0.1", 50080), check_io=here, **plan)
+    same_plan(files, got)
+    assert {s["path"] for s in got["summary"]["sources"]["links"].values()} == {"lan", "relay"}
+    assert mirror.is_copy(str(tmp_path / "copy.sqlite"))
