@@ -147,3 +147,21 @@ Known when writing: from Lior's home the tracker answers, the M5 is the operator
 | workload rate, each of three runs | 8.5 to 10.8 tokens per second | 71 ms compute per step plus one round trip of 15 to 35 ms in place of the 10 ms of the LAN |
 | spread of the three runs | within 10 percent of their mean | an internet path at midday; no other load known |
 | what would surprise | under 7 tokens per second, or a run that does not end | it would mean the relay path stalls or the round trip is far above the connect time |
+
+### C2 (the full ladder: 1.5B bf16 PP 2, then 7B bf16 PP 2, the M5 and the Air), written 2026-12-19 09:59, after C1 and before any run of C2 and before Lior's router was asked anything
+
+Known when writing: C1 gave 12.68, 11.97 and 13.03 tokens per second, above my range of 8.5 to 10.8. The round trip was 14 ms, at the low edge of my range, and the compute per step was 60 ms against the 71 ms of the rehearsal at home (the M5 22 to 29 ms, the Air 37.5 ms). The run probe gave 7 to 12 MB per second out and 20 to 23 MB per second back, the back rate far above my range. Whether Lior's router answers UPnP or NAT-PMP is not known; the M5's address here is in 10.100.102.0/24. Ohad's router answers neither, so the Air's port cannot be mapped. The split of 7B (M5 layers 0 to 20, the Air 20 to 28 with the output layer) was never run, at home or here.
+
+| number | prediction | why |
+|---|---|---|
+| Lior's router maps a run port for the M5 | yes, 60 percent | home routers of this address range ship with UPnP on; not checked |
+| path of both links if it maps | mapped, dialed by the Air to the M5's port on Lior's router | the M5's end can be mapped, the Air's cannot |
+| path of both links if it does not | relay, after lan, mapped and reverse fail | no end can listen for the other |
+| the cleanup verdict of each run with a mapping | clean | the mapper removes what it made; the table during the run is the control |
+| 1.5B workload rate on the ladder | 11.5 to 13.5 tokens per second, within 5 percent of the mean of C1 on either path | the relay sits on the Air, so the relayed path is the same internet hop plus a loopback hop |
+| seconds from the start of connect to the final path | under 15 s, and before the first request | the steps that fail time out in seconds |
+| 7B: seconds before the first line | 60 to 210 s | the Air checks 4.8 GB of cached slices |
+| 7B: bytes shipped | 0 | the Air holds layers 6 to 28 |
+| 7B workload rate | 6.0 to 9.5 tokens per second | 20 layers on the M5 and 8 layers and the output layer on the Air, about 100 to 125 ms compute per step, plus 15 ms of round trip |
+| 7B output | the criterion against the bf16 reference is met | a path and a split change no value beyond the dtype's own noise |
+| what would surprise | a mapped path slower than the relay by over 10 percent; a mapping left in the router's table | |
