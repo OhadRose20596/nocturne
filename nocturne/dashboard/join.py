@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .peers import JOIN_SCRIPT, PEERS_PATH, join_module, join_reports, load_peers, report_for
+from .peers import JOIN_SCRIPT, PEERS_PATH, join_module, join_reports, load_peers, owner_of
 from .store import HOME
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,7 +67,7 @@ def inbox(peers_path: str = PEERS_PATH, limit: int = 30) -> list[dict]:
     peers = load_peers(peers_path)["peers"]
     out = []
     for rep in join_reports()[:limit]:
-        owner = next((n for n, p in peers.items() if report_for(p, [rep])), None)
+        owner = owner_of(rep, peers)
         host = re.sub(r"[^a-z0-9_-]", "", str(rep["facts"].get("host", "")).lower())[:32]
         out.append({**rep, "peer": owner, "suggest": owner or host or "peer"})
     return out

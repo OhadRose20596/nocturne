@@ -419,6 +419,7 @@ def plan_env(tmp_path, monkeypatch):
     model.write_bytes(b"x")
     for mod in (autoplace, planner):
         monkeypatch.setattr(mod, "local_models", lambda: [{"path": str(model), "name": "M-Q8_0", "kind": "GGUF", "bytes": 1}])
+    monkeypatch.setattr(jobs, "active_runs", lambda: [])        # a run another session has in flight on this machine is not this test's
     monkeypatch.setattr(jobs, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(jobs, "SESSION_DIR", tmp_path / "experiments" / "dashboard")
     peers = tmp_path / "peers.yaml"
@@ -801,3 +802,46 @@ def test_the_run_page_gets_two_lanes_per_device_the_table_and_every_color_from_p
         assert not __import__("re").search(r"#[0-9a-fA-F]{6}\b|rgba?\(", own), "the page colors come from /palette.css"
     finally:
         srv.shutdown()
+
+
+# ---- a join report and the peer it belongs to (part 7, D0 row 19) ----------------------------------------------------------
+TWO_OHADS = {"peers": {"m5": {"host": "MMF4FWRG4R", "ssh": None, "bind": "192.168.1.242", "backend": "metal"},
+                       "gtx": {"host": "Ohad", "ssh": "gtx", "bind": "192.168.1.168", "backend": "cuda", "networks": {"wifi": "192.168.1.168"}},
+                       "surface": {"host": "Ohad", "ssh": "surface", "bind": "192.168.1.147", "backend": "cpu"}}, "models": {}}
+
+
+def _report(name, host, ip, device, mtime=0.0):
+    return {"file": name, "mtime": mtime, "facts": {"host": host, "ip": ip, "device": device}, "checks": []}
+
+
+def test_a_report_goes_to_the_peer_that_holds_its_address_not_to_one_of_the_same_host_name(monkeypatch):
+    """Two Windows machines are both named Ohad. The Surface's report carried the Surface's address and was offered as
+    peer gtx, the first peer of that host name; Apply would then have written the Surface's address into gtx."""
+    reports = [_report("surface.txt", "Ohad", "192.168.1.147", "cpu", 3.0), _report("gtx.txt", "Ohad", "192.168.1.168", "cuda", 2.0),
+               _report("mac.txt", "MMF4FWRG4R", "192.168.1.242", "mps", 1.0)]
+    monkeypatch.setattr(join, "join_reports", lambda: reports)
+    monkeypatch.setattr(join, "load_peers", lambda path=None: TWO_OHADS)
+    got = {r["file"]: (r["peer"], r["suggest"]) for r in join.inbox()}
+    assert got == {"surface.txt": ("surface", "surface"), "gtx.txt": ("gtx", "gtx"), "mac.txt": ("m5", "m5")}
+
+
+def test_the_host_name_decides_only_when_no_peer_holds_the_address_and_one_peer_fits():
+    from nocturne.dashboard import peers as P
+    known = TWO_OHADS["peers"]
+    assert P.owner_of(_report("r", "Ohad", "192.168.1.147", "cpu"), known) == "surface"            # by address
+    assert P.owner_of(_report("r", "ohad", "192.168.1.147", "cuda"), known) == "surface"           # the address wins over everything else
+    assert P.owner_of(_report("r", "Ohad", "192.168.1.200", "cuda"), known) == "gtx"               # a new address: the one Ohad with a CUDA card
+    assert P.owner_of(_report("r", "Ohad", "192.168.1.200", "cpu"), known) == "surface"
+    assert P.owner_of(_report("r", "Ohad", "192.168.1.200", None), known) is None                  # two peers of that name, nothing to tell them apart
+    assert P.owner_of(_report("r", "MMF4FWRG4R", "10.100.102.201", "mps"), known) == "m5"          # one peer of that name
+    assert P.owner_of(_report("r", "stranger", "192.168.1.201", "cpu"), known) is None
+    assert P.owner_of(_report("r", "", "", "cpu"), known) is None
+
+
+def test_a_worker_card_shows_its_own_report(tmp_path, monkeypatch):
+    from nocturne.dashboard import peers as P
+    reports = [_report("surface.txt", "Ohad", "192.168.1.147", "cpu", 3.0), _report("gtx.txt", "Ohad", "192.168.1.168", "cuda", 2.0)]
+    monkeypatch.setattr(P, "join_reports", lambda: reports)
+    monkeypatch.setattr(P, "load_peers", lambda path=None: TWO_OHADS)
+    rows = {r["name"]: r for r in P.overview(Store(tmp_path / "s.sqlite"), [])}
+    assert rows["gtx"]["join"]["file"] == "gtx.txt" and rows["surface"]["join"]["file"] == "surface.txt" and rows["m5"]["join"] is None

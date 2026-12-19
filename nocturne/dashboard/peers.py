@@ -146,14 +146,29 @@ def join_reports() -> list[dict]:
     return out
 
 
-def report_for(peer: dict, reports: list[dict]) -> dict | None:
-    addrs = {str(peer.get("bind"))} | {str(v) for v in (peer.get("networks") or {}).values()}
-    host = str(peer.get("host") or "").lower()
-    for r in reports:
-        f = r["facts"]
-        if f.get("ip") in addrs or (host and f.get("host", "").lower() == host):
-            return r
-    return None
+BACKEND_OF = {"mps": "metal", "metal": "metal", "cuda": "cuda", "cpu": "cpu", "xpu": "xpu"}
+
+
+def owner_of(report: dict, peers: dict) -> str | None:
+    """The peer a join report belongs to. The peer that holds the report's address, always. The host name decides only
+    when no peer holds that address, and then only for one peer: two machines of one name (two Windows hosts named
+    alike) are told apart by the device kind, and a report that fits both belongs to neither."""
+    f = report.get("facts") or {}
+    ip, host = str(f.get("ip") or ""), str(f.get("host") or "").lower()
+    if ip:
+        for name, p in peers.items():
+            if ip in {str(p.get("bind"))} | {str(v) for v in (p.get("networks") or {}).values()}:
+                return name
+    named = [n for n, p in peers.items() if host and str(p.get("host") or "").lower() == host]
+    if len(named) > 1:
+        kind = BACKEND_OF.get(str(f.get("device") or "").split(":")[0].split(" ")[0].lower())
+        named = [n for n in named if kind and peers[n].get("backend") == kind]
+    return named[0] if len(named) == 1 else None
+
+
+def report_for(name: str, peers: dict, reports: list[dict]) -> dict | None:
+    """The newest report (the list is newest first) that belongs to the peer `name`."""
+    return next((r for r in reports if owner_of(r, peers) == name), None)
 
 
 def engine_hash_local() -> str:
@@ -192,7 +207,7 @@ def overview(store: Store, runs: list[dict], peers_path: str = PEERS_PATH, hours
     out = []
     for name, p in data["peers"].items():
         mine = [r for r in runs if name in (r.get("hosts") or [])]
-        rep = report_for(p, reports)
+        rep = report_for(name, data["peers"], reports)
         series = store.series(name, now - hours * 3600)
         ok = [s for s in series if s[1]]
         out.append({
