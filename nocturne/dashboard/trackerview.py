@@ -86,7 +86,8 @@ def home_labels(home: dict, operator: str | None) -> dict:
 
 def pair_rows(names: list, by_path: dict, lan_ok, now: float) -> list:
     """One row per pair of hosts that has a link record: the path a run takes now, its numbers both ways, its age, and
-    the other paths that were measured."""
+    the other paths that were measured. When the two directions were read from different paths, `path` is "mixed" and
+    `paths`, `ages` and the two rates say each direction by itself (as placement/paths.pair_table)."""
     picked = plan_paths.pick_links(by_path, plan_paths.LADDER, lan_ok)
     rows = []
     for i, a in enumerate(names):
@@ -97,10 +98,14 @@ def pair_rows(names: list, by_path: dict, lan_ok, now: float) -> list:
                 continue
             failed = sorted({p for k in (f"{a} -> {b}", f"{b} -> {a}") for p, rec in (by_path.get(k) or {}).items() if rec.get("failed")}, key=plan_paths.LADDER.index)
             rec = out or back
-            t = freshness.measured_at(rec) if rec else None
-            rows.append({"a": a, "b": b, "path": rec.get("path") if rec else None, "rtt_ms": rec.get("rtt_ms") if rec else None,
+            age = lambda r: None if not r or freshness.measured_at(r) is None else max(0.0, now - freshness.measured_at(r))      # noqa: E731
+            each = [out.get("path") if out else None, back.get("path") if back else None]
+            mixed = out is not None and back is not None and each[0] != each[1]
+            ages = [x for x in (age(out), age(back)) if x is not None]
+            stale = [w for r in (out, back) if r for w in freshness.link_stale(r, now)]
+            rows.append({"a": a, "b": b, "path": "mixed" if mixed else (rec.get("path") if rec else None), "paths": each, "rtt_ms": rec.get("rtt_ms") if rec else None,
                          "out_mb_per_s": (out or {}).get("mb_per_s"), "back_mb_per_s": (back or {}).get("mb_per_s"),
-                         "age_s": None if t is None else max(0.0, now - t), "stale": freshness.link_stale(rec, now) if rec else [],
+                         "age_s": max(ages) if ages else None, "ages": [age(out), age(back)], "stale": list(dict.fromkeys(stale)),
                          "measured": seen, "failed": failed, "one_home": bool(lan_ok(a, b))})
     return rows
 

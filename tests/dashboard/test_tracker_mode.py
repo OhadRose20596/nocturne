@@ -108,6 +108,15 @@ def test_a_pair_row_gives_the_path_a_run_takes_now_and_what_else_was_measured():
     assert len(rows) == 1 and rows[0]["a"] == "lior" and rows[0]["b"] == "m5" and rows[0]["path"] == "reverse"
     assert rows[0]["out_mb_per_s"] == 4.0 and rows[0]["back_mb_per_s"] == 9.0 and rows[0]["measured"] == ["reverse", "relay"]
     assert rows[0]["one_home"] is False and rows[0]["age_s"] == pytest.approx(30.0)
+    assert rows[0]["paths"] == ["reverse", "reverse"] and rows[0]["ages"] == [pytest.approx(30.0), pytest.approx(30.0)]
+    # review of part 7, L1: 99 MB/s there on the LAN and 1 MB/s back through the relay is not one LAN row
+    by = {"m5 -> lior": {"lan": {"path": "lan", "rtt_ms": 2.0, "mb_per_s": 99.0, "t": now - 30, "time": now - 30}},
+          "lior -> m5": {"relay": {"path": "relay", "rtt_ms": 40.0, "mb_per_s": 1.0, "t": now - 600, "time": now - 600}}}
+    row = trackerview.pair_rows(["lior", "m5"], by, lambda a, b: True, now)[0]
+    assert row["path"] == "mixed" and row["paths"] == ["relay", "lan"] and (row["out_mb_per_s"], row["back_mb_per_s"]) == (1.0, 99.0)
+    assert row["ages"] == [pytest.approx(600.0), pytest.approx(30.0)] and row["age_s"] == pytest.approx(600.0)      # the older of the two
+    js = (Path(trackerview.__file__).parent / "static" / "app.js").read_text()
+    assert 'x.path === "mixed" ? `there: ${PATH_NAME[x.paths[0]]' in js and "back ${ageOf(x.ages[1])" in js
 
 
 def test_the_phase_of_a_net_mode_run_is_read_from_the_last_marker_of_its_log():

@@ -385,9 +385,9 @@ async function pageWorkers(main) {
     const up = d.peers.filter(reachable), down = d.peers.filter(p => !reachable(p));
     navCounts();
     tk = d.tracker || tk;
-    const pairCols = [{ label: "Pair", get: x => `${x.a} and ${x.b}` }, { label: "Path a run takes now", get: x => x.path ? (PATH_NAME[x.path] || x.path) : "none measured that still holds" },
+    const pairCols = [{ label: "Pair", get: x => `${x.a} and ${x.b}` }, { label: "Path a run takes now", get: x => x.path === "mixed" ? `there: ${PATH_NAME[x.paths[0]] || x.paths[0]}; back: ${PATH_NAME[x.paths[1]] || x.paths[1]}` : x.path ? (PATH_NAME[x.path] || x.path) : "none measured that still holds" },
       { label: "Round trip", num: true, get: x => x.rtt_ms == null ? NA : ms(x.rtt_ms) }, { label: "MB/s there", num: true, get: x => x.out_mb_per_s == null ? NA : x.out_mb_per_s.toFixed(1) },
-      { label: "MB/s back", num: true, get: x => x.back_mb_per_s == null ? NA : x.back_mb_per_s.toFixed(1) }, { label: "Measured", get: x => ageOf(x.age_s).replace(" old", " ago") + (x.stale.length ? ` (stale: ${x.stale.join("; ")})` : "") },
+      { label: "MB/s back", num: true, get: x => x.back_mb_per_s == null ? NA : x.back_mb_per_s.toFixed(1) }, { label: "Measured", get: x => (x.path === "mixed" ? `there ${ageOf(x.ages[0]).replace(" old", " ago")}, back ${ageOf(x.ages[1]).replace(" old", " ago")}` : ageOf(x.age_s).replace(" old", " ago")) + (x.stale.length ? ` (stale: ${x.stale.join("; ")})` : "") },
       { label: "Paths measured", get: x => x.measured.map(k => PATH_NAME[k] || k).join("; ") + (x.failed.length ? `. Failed: ${x.failed.map(k => PATH_NAME[k] || k).join("; ")}` : "") },
       { label: "Homes", get: x => x.one_home ? "one home" : "two homes, or not known" }];
     put(body, trackerNote(tk, tkPush), enrollStatus(),
