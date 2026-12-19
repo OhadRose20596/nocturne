@@ -30,6 +30,7 @@ scripts/      bash, numbered; all source scripts/common.sh. Each file starts wit
   18_tracker_host.sh     start, stop or show the tracker and the worker agent on one host that is both (ADR-011, docs/INTERNET.md section 13)
 nocturne/     Python package (O5): requester/ (stub)
   tracker/               the tracker (docs/INTERNET.md): HTTP API, order channel, relay, read only page, join script. No torch. python -m nocturne.tracker --bind ADDR
+                         pushed (the line of a run in flight and the two pages of a finished run that the operator sends, docs/INTERNET.md section 14)
                          --operator-key FILE lets the operator of a run sit on another machine (ADR-011)
   worker_agent/          the agent of a volunteer host: outbound only, runs a fixed list of orders with the engine Python. python -m nocturne.worker_agent --tracker HOST:PORT
                          --retarget HOST:PORT moves a running agent to another tracker without a new join
@@ -37,6 +38,7 @@ nocturne/     Python package (O5): requester/ (stub)
                          freshness (pure: when a record is stale), estimate (pure: a profile for a shape not measured, the gate per family), checks (pure: what still
                          runs at request time), catalog (the shapes of the fixed test), enroll (the cold join: inventory, free memory, links; and the fixed test, the benchmarks, on the operator's word)
                          python -m nocturne.registry state | import-cache | enroll HOST (join, no benchmark) | bench HOST | release HOST | check; the catalog is written by python -m nocturne.engines.torch_tp.autoplan catalog
+                         mirror (the copy of the tracker's registry on the operator's machine, docs/PLANNER.md section 13.11): python -m nocturne.registry mirror --tracker HOST:PORT
   net/                   runs over the internet: ladder, handshake (pure), connector, relay, orders (pure), portmap (UPnP, NAT-PMP), client,
                          netrun (the operator of hybrid_run --tracker), netlinks (link profile per path type), pathrec and shipview (pure), linkprobe, hostside
   placement/             automatic placement v1 for our engine: auto.py (pure), check.py (engine planner). docs/DASHBOARD.md
@@ -45,6 +47,7 @@ nocturne/     Python package (O5): requester/ (stub)
   bench/                 experiment matrix runner (cells x decode x network). README.md there; run with .venv (uv, Python 3.12)
   dashboard/             operator console, one local web page: workers, join, start a run, runs, charts (docs/DASHBOARD.md)
                          regview (pure: the registry badges of the Workers and New run pages)
+                         trackerview (tracker mode, --tracker HOST:PORT), push (the guest view), site (the explorer as a static site: python -m nocturne.dashboard.site --site DIR RUN_DIR ...)
   engines/torch_tp/      our torch engine (docs/ENGINE_DESIGN.md). Operator: hybrid_run. Measurement (docs/MEASUREMENT.md 9 to 15):
                          timeline (phases, device states, critical compute, bytes at both ends), probe, runconfig, card (run card), report (across runs),
                          palette (every color of every page and chart) and palette_check, lanes.js (two lanes per device: timeline.html, the dashboard run page,
@@ -92,6 +95,7 @@ bash scripts/04_run_two_machines.sh <worker-ip> 0,1   # on the requester machine
 bash scripts/05_bench.sh
 bash -n scripts/*.sh                          # syntax check
 .venv/bin/python -m nocturne.dashboard        # operator console on http://127.0.0.1:8095 (docs/DASHBOARD.md)
+.venv/bin/python -m nocturne.dashboard --tracker HOST:PORT   # the same in tracker mode: the tracker's hosts and registry, orders with the operator key (docs/DASHBOARD.md section 13)
 .venv/bin/python -m nocturne.tracker --bind 127.0.0.1 --engine-python ~/dev/nocturne-torch/bin/python   # tracker on port 50080 (docs/INTERNET.md); guests install that Python's torch version; security deferred by ADR-009
 ```
 

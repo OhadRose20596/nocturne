@@ -626,6 +626,7 @@ Chen asked to see compute and communication apart, so that overlap can be seen a
 | `timeline.html` | the run folder, written by a run with `--timeline` | the request of the picked window when it has at most 12,000 spans, else the window of steps (`--steps`, 3 by default) |
 | the run page of the dashboard | section "Timeline" | the whole inference window when the run has at most 150,000 spans, else one request, chosen on the page |
 | the explorer export | `python -m nocturne.engines.torch_tp.explorer RUN_DIR [RUN_DIR ...] --out FILE.html [--req N]` | one page with no network for one or more runs; the whole window up to 400,000 spans per run, else one request |
+| the explorer site | `python -m nocturne.dashboard.site --site DIR RUN_DIR [RUN_DIR ...]` (`docs/DASHBOARD.md` section 15) | a static site for a public host: the whole window of every run, in parts of at most 15 MB, with no address and no prompt or output text |
 
 **The two lanes.** Every device has a compute lane above a communication lane. A device with several ranks (a loopback run, a TP group on one GPU) has one row per rank in each lane. Idle is empty space. So a compute block above a communication block is overlap, and a column with nothing in either lane is a device that waits for nobody and does nothing.
 
@@ -655,6 +656,19 @@ A send block is narrow. The send call hands the bytes to the kernel and returns;
 **What the loader accepts** (findings M14 and M15). `timeline.load` reads only files that lie inside the run folder with every link followed, and stops with an error on one that leads outside. It holds every event row to the types the recorder writes: whole numbers for the step, the request, the bytes, the tokens and the slot, text or nothing for the peer and the channel, numbers for the times. The tooltip writes whole numbers, formatted numbers and escaped text only. The dashboard applies the same check to the record, the log and every file it serves from a run folder.
 
 **A run with no decode step** shows its whole inference window, and the table under it is there in any case (finding L3).
+
+**Moving in the picture** (session 14 part 7). The same in every view, because it is in `lanes.js`.
+
+| input | what it does |
+|---|---|
+| the wheel | zooms at the cursor, with no key |
+| a sideways swipe, or Shift and the wheel | moves along the time axis |
+| a drag | moves; with a finger on a touch screen too (a vertical swipe still scrolls the page) |
+| Shift and a drag | zooms to the range that was marked |
+| a double click | zooms in four times at the cursor; with Shift, out |
+| the buttons | whole time axis, zoom in, zoom out, earlier, later |
+
+A page may give the lanes a time axis longer than the run (`opt.domain`) and be told every change of the view (`opt.onView`). The dashboard uses both to draw two runs on one axis that move together (`docs/DASHBOARD.md` section 14), and then a dashed line marks the end of the run (`opt.endLabel`). The outline of a marked range has a color of its own in `palette.py`, checked against every color it can lie on.
 
 **The bytes of both ends.** The tooltip of a send block, of its receive block and of the line between them shows the frame number on its socket, the bytes the sender recorded and the bytes the receiver recorded (section 19). They are the same frame by the order of the frames on one socket.
 

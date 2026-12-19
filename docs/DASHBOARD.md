@@ -11,13 +11,13 @@ It is a first step toward a service that wraps the project. It is not the tracke
 .venv/bin/python -m nocturne.dashboard
 ```
 
-Then open http://127.0.0.1:8095/. Flags: `--port`, `--bind` (the address to listen on, default `127.0.0.1`; `--host` is the older name of the same flag), `--peers`, `--probe-interval` (seconds, 0 turns the probes off), `--state`, `--registry` (the registry file, default `~/.nocturne/registry.sqlite`), `--no-enroll` (no background enroll).
+Then open http://127.0.0.1:8095/. Flags: `--port`, `--bind` (the address to listen on, default `127.0.0.1`; `--host` is the older name of the same flag), `--peers`, `--probe-interval` (seconds, 0 turns the probes off), `--state`, `--registry` (the registry file, default `~/.nocturne/registry.sqlite`), `--no-enroll` (no background enroll), `--tracker HOST:PORT` (tracker mode, section 13), `--publish off|live|pages` (the guest view, section 16).
 `--bind` takes one address chosen on purpose. Every spelling of all addresses (`0.0.0.0`, `::`, empty) is refused: the page starts processes and has no sign-in (ADR-009).
 The server loads its Python code once, at start. After the code changes, a copy that is still running is an older copy: the command says so and names its pid. Add `--restart` to stop that copy and take its place. With the same code running, the command only prints the address.
 In Claude Code the launch configuration `dashboard` starts the same server.
 
 The base environment is enough: Python 3.11 or newer and `pyyaml`. The server is the standard library (`http.server`, `sqlite3`).
-No new tool was added, so `docs/LEARNING_RESOURCES.md` has no new entry.
+The first version added no tool. Part 7 of session 14 added three entries to `docs/LEARNING_RESOURCES.md`: pointer events, the sandbox of a Content Security Policy, and the size limits of GitHub Pages.
 
 ## The pages
 
@@ -197,6 +197,81 @@ The definitions are in `docs/MEASUREMENT.md`. The run page adds only these:
   The wait rule of the run card applies here too (`timeline.split_reliable`, 20 percent). When more of the two waits of a device lies within one clock bound of their split point, the chart has one wait segment for that device, named as in the card, and the note gives the share and the bound. Compute and transfer do not depend on it.
   The page reads the summary stored in the record; the card computes it again from the timeline files. A record from before the share was stored has the time near the split, and the page divides it by the two waits. A record with a wait and neither number gets one wait segment.
 
+## 13. Tracker mode (session 14 part 7)
+
+The sections 13 to 16 carry numbers because the code names them.
+
+```bash
+.venv/bin/python -m nocturne.dashboard --tracker HOST:PORT
+```
+
+The layout since ADR-011: the tracker is on a machine that stays (the Air), the operator is on the M5 on any network, and every other machine is behind an agent. In tracker mode the page reads the tracker and gives its orders through it.
+
+**The operator key.** The page finds the key of that tracker in `~/.nocturne/operator_keys.json`, by its address. With the key the tracker counts this machine as its operator. Without it, or when the tracker refuses it or does not answer, the page is read only and says why at the top of Workers, Connect a device and New run. A read only page shows everything and gives no order. The key is the only check the tracker makes; security is deferred by ADR-009.
+
+**One list of machines.** Workers shows every machine of `peers.yaml` and every host the tracker knows, once each (`trackerview.merged`). A host behind an agent is its own kind: "Agent online" or "Agent gone" with the seconds since its last sign, from the tracker. A machine of `peers.yaml` that the tracker does not know reads "Not on the tracker" and is probed over ssh as before. A host that announces later appears by itself within 15 s, on Workers, on Connect a device and in the list of New run. Each card shows:
+
+| row | from |
+|---|---|
+| On the tracker | the state and the last sign of its agent |
+| Home | the hosts the tracker saw at one public address share a home. A home is named by a label and the hosts in it ("the operator's home", "the tracker's home", "another home (1)"). The page and its API never show the address the tracker saw a host at |
+| Code | the three hashes the agent announced (engine, networking, compute) against this checkout: "same", or "differs: engine" with the name of each one that differs |
+| Software, Power, Free memory | the inventory the host announced; free memory from its last probe row in the registry, "not read" when there is none |
+| Registry | the state of its records in the tracker's registry |
+
+Under the cards, "Links between the hosts" has one row per pair: the path a run takes now (same home, a mapped port, dialed back, the relay) from the last link measurement of each path, its round trip and rate, and its age.
+
+**Join now and Benchmark.** For a host behind an agent the page sends the order through the tracker (`registry enroll HOST --tracker ...`, `registry bench HOST --tracker ...`). For an ssh host nothing changed. "Check code" of an agent host compares the announced hashes and runs nothing on the host.
+
+**Connect a device.** Above the four ssh steps: "Join through the tracker", the one line `curl -fsSL http://TRACKER:PORT/join | bash` with Copy, the leave line, and the list of the tracker's hosts, where a host that arrived while the page is open is marked "(new)".
+
+**One registry.** The tracker's registry is the one source. The page keeps a copy of it in `~/.nocturne/registry_of_tracker_<12 hex>.sqlite` (`nocturne/registry/mirror.py`, `docs/PLANNER.md` section 13.11). The copy is refreshed before every plan and given to the planner and to the run with `--registry`. The profiles of the operator's own ssh hosts go up to the tracker before a plan. On the tracker host itself the page reads the tracker's file.
+
+**A plan and a run.** With a host behind an agent among the chosen machines, the page gives the planner `--tracker` and starts the run as a net mode run (`hybrid_run --tracker`). With ssh hosts only, both stay LAN commands. The plan card says which registry it read. The live panel reads the log in the folder the operator process runs in, shows the phase of the run (opening ports, connecting the hosts, shipping weights, loading the model, generating, writing the record) and tokens per second so far.
+
+**Runs between homes.** The `record.json` of a run through a public address holds that address and is not committed. Its masked copy is under `<session>/away/records/`. The index reads the copy for a run folder that has no record of its own, and the run page says so. The list shows "net mode" with the count of links per path. The run page has a section "Network": per pair of ranks the path, who dialed, when it moved off the relay and the bytes that went through the relay; per router its answers before, during and after the run and whether the ports of the run were removed; and whether every link was on its final path before the first request. No address is shown. "Total time" says when the log is not there. The outcome `shipped` is a neutral pill, "Weights shipped". A comparison refuses a run that is read from a masked copy.
+
+**A tracker that does not answer.** The page keeps the last list with its age, says that the tracker is silent, and gives no order until it answers again.
+
+## 14. Two runs on one time axis
+
+On the Runs page tick exactly two runs with a timeline and press "Open on one time axis". The page `#/pair/SESSION/RUN/SESSION/RUN` draws both timelines under each other on one axis, as long as the longer run. They move together: the wheel, a drag, the four buttons, a click or a drag on the bar under the header, and the arrow keys. A dashed line marks where each run ends. Each panel says its tokens, its window and tokens per second over the window. A run with more than 150,000 spans is shown one request at a time, as on its own page.
+
+The interaction is the one of the explorer and it is in the one renderer (`lanes.js`), so the run page, `timeline.html` and the explorer export have it too: the wheel zooms at the cursor with no key, a sideways swipe or Shift and the wheel moves, a drag moves, Shift and a drag zooms to the range, a double click zooms in and with Shift out, and a finger drags on a touch screen. `docs/MEASUREMENT.md` section 23 has the list.
+
+## 15. The explorer as a static site
+
+```bash
+.venv/bin/python -m nocturne.dashboard.site --site DIR RUN_DIR [RUN_DIR ...] [--presets FILE]
+```
+
+It writes the site that was made by hand on 2026-12-19: `index.html`, `lanes.js`, `index.json`, `README.md`, `.nojekyll`, and `runs/<run id>.part<i>.txt`. A static host serves it as it is; nothing runs on a server.
+
+| file | what it holds |
+|---|---|
+| `index.json` | one row per run: label, hosts, link, model, split, requests in flight, tokens, the window in seconds, tokens per second, devices, compute summed over the devices, compute on the critical path, the critical path per decode token, compute per token, device time per token, compute pieces per device per token, the date, the count of parts |
+| `runs/*.partN.txt` | the page data of a run as JSON text, cut into parts of at most 15 MB. Artifact hosting does not serve gzip, and GitHub refuses a file over 100 MB |
+| `index.html` | the page: presets, one run or two on one axis, the numbers side by side, the tables |
+
+**Where the numbers come from.** The run data is `explorer.export` of the whole inference window. Tokens per second is the number of the record. The window, the critical path and the decode steps come from `timeline.critical_compute` (`docs/MEASUREMENT.md` section 17). Compute summed over the devices counts, per device, the time in which any of its ranks computes: two ranks of one GPU take turns on it and are counted once. Device time per token is devices times the window over the tokens. Times are rounded to a microsecond. The eleven runs of the hand made site give the same numbers to four digits (`tests/dashboard/test_site.py` holds two of them).
+
+**The texts.** The labels of the runs, the presets and the paragraphs of the page are in `nocturne/dashboard/site_presets.json`; `--presets` names another file. A preset that names a run that is not in the site is left out and said. The page itself is `site_page.html`, and its colors come from `palette.py`.
+
+**What must not be in a site.** The site is public. Before the first file is written the build looks through every file it would write: an IPv4 address, an IPv6 or hardware address, a home folder path, and every prompt text and output text of the runs (from the record, from `job.json`, and from the prompt sets by prompt id). A long text is looked for anywhere, also in its JSON form; a text under 16 characters only as a whole value. One finding stops the build with exit code 1, writes nothing, and names the file and the kind of finding, never the text. Host names, device names, timings, bytes, the model name and run ids do go in.
+
+A run folder that keeps only a masked record (section 13) is built from that copy. The run folder is never written.
+
+## 16. The guest view
+
+So that a guest can watch from anywhere while this page stays on loopback. In tracker mode with the operator key, the page sends the tracker the line of every run in flight every 2 s, and when a run ends its row, its run card and its timeline. The tracker's read only page shows them. The requests, the checks and what this widens are in `docs/INTERNET.md` section 14. The decision is amendment 1 to ADR-011 in `docs/DECISIONS.md`, proposed and not accepted.
+
+- `--publish pages` (default): the line, and the two pages when the run ends. `--publish live`: the line only. `--publish off`: nothing.
+- The pages hold the prompts and the answers of the run, and anyone who reaches the tracker's port can read them. The note at the top of Workers and New run says so, and says what the last try gave.
+- Every address and every home folder name is masked in a page before it leaves this machine. The file in the run folder is not changed.
+- The run page has a row "On the tracker's page" with "Show on the tracker's page" (it asks first), "Send again" and "Remove from the tracker's page".
+- With no run in flight nothing is sent. A tracker with older code answers 404; the page says so and asks again after a minute.
+- From a terminal: `python -m nocturne.dashboard.push --tracker HOST:PORT RUN_DIR`, `--remove SESSION/RUN_ID`, `--follow`.
+
 ## Files
 
 ```
@@ -211,11 +286,16 @@ nocturne/dashboard/
   launch_run.py   the process the page starts: hybrid_run with an optional prompt list
   join.py         wrapper around scripts/16_join_apply.py
   regview.py      the registry for the page: state and badges, Join now, Benchmark, the background join and link refresh
+  trackerview.py  tracker mode: the merged list of hosts, homes, code hashes, the pairs, what the page may order (section 13)
+  push.py         the guest view: the line of a run in flight and the pages of a finished run, sent to the tracker (section 16)
+  site.py         the explorer as a static site; site_page.html is its page, site_presets.json its texts (section 15)
   store.py        SQLite: probe history and the runs the page started
   static/         index.html, app.css, app.js, charts.js (no library, no build step)
 nocturne/placement/
   auto.py         the placement function (pure): candidates and choice
   check.py        asks the engine planner about every candidate (engine Python)
+nocturne/registry/
+  mirror.py       the copy of the tracker's registry on the operator's machine (docs/PLANNER.md section 13.11)
 tests/dashboard/, tests/placement/    .venv/bin/python -m pytest tests/dashboard tests/placement
 ```
 
@@ -230,11 +310,17 @@ Deferred by ADR-009, not forgotten. The page has no sign-in. It can start proces
 - Run files are served only from `experiments/*/runs/*`, and only `.html`, `.json`, `.log`, `.csv`, `.yaml`, `.txt`.
 - Comparison files are served only from `experiments/dashboard/compare/<12 hex digits>/`, and only the five files the report writes. A compare request takes 2 to 60 run ids, and each must be a run of the index.
 - An enroll and a plan open a link probe: a listener on the far machine's own address, port 50070 to 50078, for one connection, without authentication.
+- In tracker mode the page holds the operator key of its tracker and sends it on every request to that tracker, in clear text. Whoever reaches the page can give the agents of that tracker the orders of the fixed list.
+- The guest view sends run pages to the tracker, where anyone who reaches its port reads them (section 16). `--publish off` turns it off.
+- The copy of the tracker's registry holds the addresses the tracker saw. It is a private file, as the registry is.
 - The receiver of the join step is the join tool's own. It binds the LAN address on port 50079 and has no authentication. Use it only on a network you trust (`docs/JOIN.md`).
 
 ## Not done yet
 
-- No sign-in, no users, no remote access. This is the gap between this page and a hosted service.
+- No sign-in, no users, no remote access. This is the gap between this page and a hosted service. A guest sees the read only page of the tracker (section 16), not this page.
+- Tracker mode was checked against a tracker on loopback with stand-in agents, and read only against the tracker on the Air. Join now, Benchmark, Plan and Start run were not pressed against real hosts in part 7.
+- The actions of the page script are checked in a browser by hand and by tests that read the script. No test drives the page in a browser.
+- A run that was read from a masked copy cannot be compared.
 - The live panel reads the operator log every few seconds. It does not stream tokens.
 - llama.cpp bench records (`nocturne/bench/results`) are not in the run index. Only runs of our engine are.
 - No queue. One run at a time.

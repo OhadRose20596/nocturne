@@ -140,3 +140,128 @@ Notes on the rows.
 - Row 2, one older test changed its expected text, and one keeps `m5` probed: this machine answers at once, so its answer is never kept.
 - `tests/tracker/test_tracker.py::test_an_agent_does_not_move_while_a_rank_of_a_run_is_alive` failed once in a full run while part 6 loaded the M5 and passes alone. It is a timing test and no file of it changed.
 - `tests/bench/test_session14_measure.py::test_every_recorded_run_of_session_11_...` fails in the worktree before and after: it wants 100 recorded runs and a clean checkout holds 99.
+
+## D5. What changed for each row of the table
+
+"Tests" are `tests/dashboard/test_tracker_mode.py` unless another file is named. "Browser" is the page in a browser against a tracker on loopback with stand-in agents (ports 50181 and 50182; the dashboard on 8103 and 8105). "Live, read only" is the tracker on the Air asked with GET requests and the operator key.
+
+| # | what changed | commit | checked how |
+|---|---|---|---|
+| 1 | `--tracker HOST:PORT` exists. The page reads the tracker's hosts and registry and gives orders with the operator key. Without a key it is read only and says why | `dca6bb0`, `f61580c` | tests; browser; live, read only |
+| 2 | The list is `peers.yaml` and the tracker's hosts, merged. The operator's card shows the address this machine has now | `dca6bb0` | tests; live, read only |
+| 3 | One registry for the page, the plan and the run: the copy of the tracker's registry, passed with `--registry` | `9d24e1f`, `8a75e41` `[hash]`, `dca6bb0` | `tests/tracker/test_mirror.py`, `test_d1b3_*`; live: the pull read 13 rows of `air`, `lior`, `lior2` |
+| 4 | no change | | the older tests |
+| 5 | no change | | |
+| 6 | The tile counts the merged list, and its caption says "and on the tracker" | `f61580c`, D5 commit | browser (4 of 5 after a host announced) |
+| 7 | One list. A host behind an agent reads "Agent online" or "Agent gone" with the seconds since its last sign | `f61580c` | tests; browser (a silent agent turned to "Agent gone", a late one appeared by itself) |
+| 8 | A host behind an agent is its own kind, never "This machine" | `f61580c` | tests; browser |
+| 9 | "Check code" of an agent host compares the three announced hashes and names the one that differs | `dca6bb0`, `f61580c` | tests; live: every agent host reads "differs: engine", which is right, because this branch changes engine files |
+| 10 | Join now and Benchmark of an agent host go through the tracker; off when the page is read only | `dca6bb0` | the test reads the command the page builds. **Not pressed against a real host** |
+| 11 | A join report belongs to the peer that holds its address | `72c030b` | tests of `tests/dashboard/test_dashboard.py` |
+| 12 | Software of an agent host comes from the inventory it announced | `f61580c` | browser; live, read only |
+| 13 | Power and free memory have rows. Free memory of an agent host reads "not read": the tracker's registry holds no probe row, and it has no route that takes one | `f61580c` | browser. **Open:** a probe route on the tracker |
+| 14 | One source, the tracker's registry. "Links between the hosts" gives the path of each pair from the last measurement | `dca6bb0`, `9d48ec0`, `f61580c` | tests; live: `air` and `m5` take the relay (the LAN path was measured and failed, 3.75 h old) |
+| 15 | no change | | |
+| 16 | "Join through the tracker": the line, Copy, the leave line, the hosts as they arrive | `f61580c` | browser |
+| 17, 18 | no change. Start receiver was not pressed | | |
+| 19 | The same rule as row 11. The preview names the peer that holds the address | `72c030b` | tests |
+| 20 | no change. Apply was not pressed | | |
+| 21 | The list holds every host, with how it is reached (ssh or agent) | `f61580c` | browser |
+| 22 | no change | | |
+| 23 | The page gives the planner `--tracker` and `--registry` when a chosen host is behind an agent | `dca6bb0` | the test reads the command. **Plan was not pressed with real hosts:** it times the M5's GPU |
+| 24 | The home rule goes by the address the tracker saw | `38562bf` `[hash]`, `7ab51a8`, `7a58507` `[hash]` | `test_d1b1_*`; live: `air` with `m5` in the operator's home, `lior` and `lior2` in two other homes (they were seen at two addresses) |
+| 25 | A probe has 8 s, a good answer is kept 60 s, the notes say which decided | `603b229`, `38562bf` `[hash]` | `test_d1b2_*` |
+| 26 | A run with a host behind an agent starts as a net mode run | `dca6bb0`, `f61580c` | the test reads the command. **No run was started** |
+| 27 | no change | | |
+| 28 | no change in the code. The away runs are in the index now (row 31), so their placements can get an estimate. Not looked at again | | |
+| 29 | The live panel reads the log in the folder the operator runs in. It shows the phase and tokens per second so far | `dca6bb0`, `f61580c`, `dd2f74a` | tests; seen with a real run of part 6 in flight (phase "generating", 10 of 11 prompts) |
+| 30 | A comparison refuses a run read from a masked copy, with a sentence | `f61580c` | tests |
+| 31 | The index reads the masked record of a run folder that has none | `f61580c` | the test counts the 16 away runs |
+| 32 | The run page has a section "Network": paths, routers, the final path check, with no address | `f61580c` | tests; browser (0 addresses on the page of `AW_net_pp2_15b_ladder_upnp_r1`) |
+| 33 | "Total time" says when the log is not there | `f61580c` | browser |
+| 34 | `shipped` is a neutral pill, "Weights shipped" | `f61580c` | browser |
+| 35 | The interaction of the explorer is in `lanes.js`: the wheel zooms, a drag moves, Shift and a drag marks a range, a finger drags | `5cf692c`, `350b86e` `[hash]` | `tests/bench/test_session14_pages.py` (4 new tests; 6 fail against the old file); browser |
+| 36 | "Open on one time axis" for two ticked runs | `8cccd19` | a test of the page data and of the script; browser (both panels move by wheel, buttons, bar and keys) |
+| 37 | no change | | |
+| 38 | no change: the one ResizeObserver warning stays | | |
+| 39 | The operator pushes the line of the run in flight and the pages of a finished run (D4) | `dd2f74a` | `tests/tracker/test_pushed.py`, `tests/dashboard/test_push.py`; browser. **Not on the Air** |
+
+## D2. The interaction and two runs on one axis
+
+- `lanes.js` took the three additions of the explorer copy (a time axis longer than the run, panels that tell their view, the end line of a run) and the pointer handling. The file holds no color: the outline of a marked range is `palette.SELECT`, and `palette_check` holds it against every color it can lie on (smallest difference 40.1).
+- The test harness `tests/bench/lanes_harness.js` sends pointer and wheel events to the renderer under Node and reads the views it took.
+- Tokens per second on the pair page is tokens over the window: 5.85 and 14.64 for `V5_k1_r1` and `V5_k3_r1`, the numbers of the hand made site.
+
+## D3. The explorer site from one command
+
+`python -m nocturne.dashboard.site --site DIR RUN_DIR [RUN_DIR ...] [--presets FILE]` (`7f97524`, `docs/DASHBOARD.md` section 15).
+
+- Built from the eleven run folders of the hand made site in 28 s: 126.4 MB of run data, the largest part 15,000,000 bytes, 8 presets.
+- Against the hand made site: every number of `index.json` agrees to four digits for all eleven runs; the table and the scope of every run are equal; the lanes are equal but for the two new colors of the range selection.
+- One number needed a rule the task text does not give. `V3_r1_tp2_m5_loop_tl_r1` runs two ranks on one GPU. The hand made site has 44.38 s of compute for it, and the sum over the ranks is 83.66 s. The builder counts per device the time in which any of its ranks computes, which gives 44.38 s.
+- Tokens per second in the index is the number of the record, as in the hand made site (14.634 for `V5_k3_r1`). The pair page of the dashboard divides by the window (14.64).
+- The check for private content: 21 tests in `tests/dashboard/test_site.py`. With the check switched off, 9 fail. It finds an IPv4 address, an IPv6 address in full or with `::`, a hardware address, a home folder path, and a prompt or output text. The check passed on the real build, and the page in a browser holds no address.
+- Three of the eleven runs (`AW_net_*`) have no `record.json` in a clean checkout and are built from their masked copies.
+- The page was opened from a local web server: the presets, both panels, the wheel and "Up to the faster run's end" work, with no console message.
+- Not done: the site was not put on a public host, and the hand made folder was not replaced.
+
+## D4. The guest view
+
+`dd2f74a`, `docs/INTERNET.md` section 14, amendment 1 to ADR-011 (proposed).
+
+- Tracker side: `nocturne/tracker/pushed.py` and four requests in `pages.py`. 7 tests. Without the operator key each of the four answers 403; a guest reads the line, the list and the two pages.
+- Operator side: `nocturne/dashboard/push.py`, the flag `--publish`, a row on the run page. 12 tests against a tracker on loopback. With the masking or the operator check switched off, 5 tests fail.
+- Browser, scratch tracker on port 50182: the page showed a stand-in run with its phase, its shipping bar and its rate, and the row of two real runs. The run card (4 pictures) and the timeline (10 canvases) of `V5_k3_r1` opened from the tracker. Inside such a page the origin is `null`, storage is refused and a request to the tracker's API is blocked.
+- **A run of part 6 was seen by the scratch scene.** The dashboard of the scene ran with the default `--publish pages` on the M5, so it sent the line of `T6N_15b_tp2_m5_lior_lgc_r1` to the scratch tracker on loopback. Nothing left the machine and nothing was run on a host. It read the process list and the log of that run every 2 s for about four minutes.
+- The pages of real runs held no address (0 masked). The masking is tested with a page that holds three, and with an IPv6 and a hardware address.
+
+## What was not checked, and what stays open
+
+- No button that starts something on a real host was pressed: Join now, Benchmark, Plan, Start run, Start receiver, Apply.
+- Nothing was deployed. The tracker on the Air runs the code of before part 7.
+- The page script (`app.js`) is checked in a browser by hand and by tests that read its source. No test drives a browser.
+- The upload to the live tracker sent the device summary of `m5` with its 12 profiles. Ohad's word named the 12 profiles.
+- Before a plan the page sends the profiles of every ssh host of `peers.yaml` to the tracker (`upload_own`), not of `m5` alone.
+- The tracker takes no inventory of an ssh host, no probe, no run observation and no shape. These stay in the copy.
+- A pull reads at most 500 rows of a host.
+- The copy holds a row that was sent up twice.
+- gtx needs a new benchmark: six of its profile rows contradict themselves and are not read.
+- `experiments/dashboard/` of the main checkout holds net mode runs whose records carry public addresses. They must not be committed as they are.
+- The tracker's own page shows the address it saw every host at ("Seen from"). That is older than part 7 and was left as it is.
+- The rate of the planner is 4 to 39 percent too high (row 6 of D1b): left for after part 6.
+
+## The `[hash]` commits
+
+All five change the engine hash. None changes a file of the networking hash or of the compute hash, so the profiles of the registry stay fresh.
+
+| commit | files |
+|---|---|
+| `38562bf` | `regplan.py`, `autoplan.py`: the home rule, the probe limit |
+| `8a75e41` | `autoplan.py`, `hybrid_run.py`: the registry is opened by the mirror rule |
+| `d5fe1ca` | `linkprofile.py`: the link probe port 50078 |
+| `7a58507` | `regplan.py`: the home rule calls `placement/paths.homes` |
+| `350b86e` | `palette.py`, `palette_check.py`: the color of the range selection |
+
+After the merge every host must pull or join again, and the engine hash of every agent must equal the operator's before a run.
+
+## What needs Ohad at home
+
+1. The merge of `dashboard-tracker` into `main`, by his word, after part 6 has stopped. `docs/LEARNING_RESOURCES.md` and `CLAUDE.md` were appended to on both sides and may need both parts kept.
+2. On the Air: pull, then restart the tracker (`scripts/18_tracker_host.sh stop`, `start`), from Terminal and not over ssh. This brings the guest view (D4) and serves the new code to guests. Two new flags exist, `--pages-dir` and `--pages-cap-gib`; the defaults are fine.
+3. The agent of the Air joins again, so that its engine hash is the new one. `lior` and `lior2` join again with the one line.
+4. His decision on amendment 1 to ADR-011: as written, with `--publish live` as the default, or rejected.
+5. A new benchmark on gtx when somebody is at that home.
+
+## The suites, in the worktree (2026-12-19)
+
+Both ran at low priority (`nice -n 19`), because runs of part 6 were in flight on the M5.
+
+| suite | command | when | result |
+|---|---|---|---|
+| the repository suite | `.venv` Python, `pytest tests` | 14:24 to 14:27, on the last code commit (`66074f9`) | 619 passed, 19 skipped, 1 failed |
+| the engine suite | the engine Python, `pytest tests/bench tests/placement tests/net` | 14:16 to 14:24 | 940 passed, 12 skipped, 1 failed |
+
+- The one failure is the same in both and is older than this part: `tests/bench/test_session14_measure.py::test_every_recorded_run_of_session_11_...` wants 100 recorded runs of session 11, and a clean checkout holds 99.
+- The engine Python has no `fastapi` and no `uvicorn`, so `tests/tracker` and the tests of the dashboard that start a tracker run under `.venv` only. `pytest tests` under the engine Python stops at collection for that reason.
+- The engine suite was running while `66074f9` was made. That commit changes files of `nocturne/dashboard` only, which no test of the engine suite reads.
+- Part 6 was measuring during both. If a run of part 6 between 14:12 and 14:28 looks slower than its neighbors, these suites are a possible reason.

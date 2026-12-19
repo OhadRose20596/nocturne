@@ -448,6 +448,31 @@ Stale and wrong are two things. A stale record is a record of this host and this
 - **The clock of a host.** A record whose own time is later than the time of its row is cut to the row time. A time more than 5 minutes ahead of the clock that wrote the row, or a time that is not a number, makes the record stale.
 - **One name, one machine.** A name belongs to the machine whose inventory holds it, whichever way it enrolled. A LAN enroll, an agent announcement or a posted profile from another machine under the same name is refused (the tracker answers 409 before it gives the name a key). `python -m nocturne.registry release NAME` frees the name, `enroll NAME --new-machine` takes it on purpose, and a host that leaves through the tracker frees its name.
 
+### 13.10 The faults fixed in part 7 (2026-12-19)
+
+Found while the operator sat at another home than the tracker (`experiments/session14_trust/VERIFY_DASHBOARD.md`, section D1b).
+
+- **The home rule.** Two hosts share a home when the tracker saw them at one public address. A host of `peers.yaml` is in the operator's home, and the operator is where the tracker sees it now (`/api/whoami`). An ssh host counts only when its address is on a network this machine is on now. The rule is one pure function, `placement/paths.homes`, used by the planner and by the dashboard. Before, every host of `peers.yaml` was put in the tracker's home, so a pair from two homes was planned as a LAN pair.
+- **The light probe limit.** A probe has 8 s (`registry/checks.py`, `PROBE_LIMIT_S`). It was 3 s, and a WSL2 host answers in 3.5 to 4.2 s. A good answer of a far host is kept for 60 s and the host is not asked again. The plan notes say which decided: the answer and the limit, a kept answer and its age, or no answer and no kept one.
+- **A profile that contradicts itself.** `freshness.contradictions` compares the one layer time of a kind with its slope and with the time of the same step alone. A profile that fails is written as not valid with the reason and is never read; the fixed test owes that shape again. Six rows of gtx fail it (the 8 GB card timed layers while memory moved). gtx needs a new benchmark.
+- **The link probe port** of `--fresh` is 50078, a run port (section 8).
+
+### 13.11 The tracker's registry on another machine: the mirror (part 7)
+
+Since ADR-011 the agents and the link prober write the registry of the tracker's machine, and the planner runs on the operator's machine. The tracker's registry is the one source. The operator keeps a copy.
+
+- `nocturne/registry/mirror.py`, class `Mirror`: the interface of the local store over a local SQLite file, `~/.nocturne/registry_of_tracker_<12 hex>.sqlite`. The 12 hex digits are a hash of the tracker's address, so the file name holds no address.
+- A read first pulls the rows the copy does not hold, at most once in 2 s, through the GET routes of section 13.6. It reads the hosts the tracker lists, the hosts the copy already holds, and the hosts the caller asks for. After a tracker that did not answer it waits 30 s and reads the copy as it is.
+- A profile, a device summary or a link written here goes to the tracker too, with the operator key.
+- `open_registry` gives the plain local file on the tracker host and the copy on any other machine. `plan --auto` and `hybrid_run --auto` open the registry through it, and a run writes its observation there.
+
+```bash
+python -m nocturne.registry mirror --tracker HOST:PORT                  # pull, and say what the copy holds
+python -m nocturne.registry mirror --tracker HOST:PORT --upload m5      # also send the profiles of a local host to the tracker
+```
+
+Limits. The tracker has no route that takes the inventory of an ssh host of the operator, a request probe, a run observation or a shape. Those rows stay in the copy. The tracker gives at most 500 rows of a host, so the first pull of a host with more is cut, and the log names it. The copy holds the addresses the tracker saw: it is private, as the registry is. A row sent up is pulled back once, so the copy holds it twice; both are the same row and the newest wins as before.
+
 ## 14. The share factor (session 14, B6)
 
 Question: a rank of a TP group holds a share of every layer. Does half a layer cost half the time?
