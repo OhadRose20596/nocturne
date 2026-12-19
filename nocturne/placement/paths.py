@@ -37,6 +37,44 @@ def pick_links(by_path: dict, steps=("lan",), lan_ok=None, skip=None) -> dict:
     return out
 
 
+def homes(hosts: list, known: dict, inventory: dict, who: dict | None = None, own_lan=()) -> dict:
+    """{host: its home as the ladder of a run sees it (nocturne.net.ladder.net_id)}. Pure. Two hosts share a home when
+    the tracker saw them at the same public address. known: the peers of peers.yaml. inventory: the hosts of the
+    registry. A host behind an agent is where the tracker saw it at its last announcement. A host of peers.yaml is in
+    the operator's home, and the operator is where the tracker sees it now (who, the answer of /api/whoami): the
+    operator itself, and an ssh host whose address is on a network this machine is on now (own_lan: the operator's own
+    addresses). The operator may sit on another machine than the tracker (ADR-011), so its home is not the tracker's.
+    who None: a plan with no tracker, every host of peers.yaml is in one home, named as the tracker's own.
+    None for a host: not known, so no LAN path is planned for it."""
+    import ipaddress
+    from ..net.ladder import net_id
+
+    def near(a, b) -> bool:
+        try:
+            return ipaddress.ip_network(f"{a}/24", strict=False) == ipaddress.ip_network(f"{b}/24", strict=False)
+        except ValueError:
+            return False
+
+    op = "tracker-lan" if who is None else net_id({"observed": who.get("observed")})
+    out = {}
+    for h in hosts:
+        p = known.get(h) or {}
+        if p.get("agent"):
+            out[h] = net_id({"observed": (inventory.get(h) or {}).get("observed")})
+        else:
+            out[h] = op if who is None or not p.get("ssh") or any(near(str(p.get("bind")), a) for a in own_lan) else None
+    return out
+
+
+def home_groups(home: dict) -> str:
+    """The homes of a plan as names, with no address: "m5, lior | air | not known: gtx"."""
+    by: dict = {}
+    for h, v in home.items():
+        by.setdefault(v, []).append(h)
+    out = [", ".join(v) for k, v in by.items() if k is not None]
+    return " | ".join(out + (["not known: " + ", ".join(by[None])] if None in by else []))
+
+
 def with_path(links: dict) -> dict:
     """The links that say which path they were measured on. Empty for a LAN link profile: nothing is added to the plan."""
     return {k: v for k, v in (links or {}).items() if isinstance(v, dict) and v.get("path")}
