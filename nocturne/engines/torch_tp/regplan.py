@@ -311,36 +311,19 @@ def operator_who(tracker: tuple) -> dict:
 
 
 def homes(hosts: list, peers: dict, reg, who: dict | None = None, own_lan: list | None = None) -> dict:
-    """{host: its home as the ladder of a run sees it (nocturne.net.ladder.net_id)}. Two hosts share a home when the
-    tracker saw them at the same public address. A host behind an agent is where the tracker saw it at its last
-    announcement (the inventory). A host of peers.yaml is in the operator's home, and the operator is where the tracker
-    sees it now (who, the answer of /api/whoami): the operator itself, and an ssh host whose address is on a network this
-    machine is on now (own_lan: the operator's own addresses; the rule of netrun.host_candidate). The operator may sit
-    on another machine than the tracker (ADR-011), so its home is not the tracker's by default.
-    who None: a plan with no tracker, every host of peers.yaml is in one home, named as the tracker's own.
-    None for a host: not known, so no LAN path is planned for it."""
-    from ...net.ladder import address_kind, net_id
-    known, inv = peers.get("peers") or {}, reg.hosts()
-    if who is None:
-        mine = lambda p: "tracker-lan"  # noqa: E731
-    else:
-        from ...net.netrun import is_own_address, same_subnet24
-        op = net_id({"observed": who.get("observed")})
-        if own_lan is None:
-            own_lan = [p["bind"] for p in known.values() if not p.get("agent") and not p.get("ssh") and p.get("bind")
-                       and address_kind(p["bind"]) != "loopback" and is_own_address(p["bind"])]
-        mine = lambda p: op if not p.get("ssh") or any(same_subnet24(str(p.get("bind")), a) for a in own_lan) else None  # noqa: E731
-    return {h: (mine(known.get(h) or {}) if not (known.get(h) or {}).get("agent") else net_id({"observed": (inv.get(h) or {}).get("observed")}))
-            for h in hosts}
+    """{host: its home}: the rule of nocturne.placement.paths.homes on the peers file, the registry and the operator's
+    own addresses (own_lan; read here when not given: the `bind` of an entry of this machine that it can listen on now,
+    the rule of netrun.host_candidate)."""
+    known = peers.get("peers") or {}
+    if who is not None and own_lan is None:
+        from ...net.ladder import address_kind
+        from ...net.netrun import is_own_address
+        own_lan = [p["bind"] for p in known.values() if not p.get("agent") and not p.get("ssh") and p.get("bind")
+                   and address_kind(p["bind"]) != "loopback" and is_own_address(p["bind"])]
+    return plan_paths.homes(hosts, known, reg.hosts(), who, own_lan or ())
 
 
-def home_groups(home: dict) -> str:
-    """The homes of a plan as names, with no address: "m5, lior | air | not known: gtx"."""
-    by: dict = {}
-    for h, v in home.items():
-        by.setdefault(v, []).append(h)
-    out = [", ".join(v) for k, v in by.items() if k is not None]
-    return " | ".join(out + (["not known: " + ", ".join(by[None])] if None in by else []))
+home_groups = plan_paths.home_groups
 
 
 def lan_ok(hosts: list, peers: dict, reg, who: dict | None = None, own_lan: list | None = None):
