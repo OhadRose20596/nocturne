@@ -2,7 +2,7 @@
 in flight goes to the tracker every 2 s, and when the run ends its run card and its timeline, with the operator key.
 Usage: python -m nocturne.dashboard.push --tracker HOST:PORT [--follow] [--no-pages] [--remove SESSION/RUN_ID] [RUN_DIR ...]
 The pages hold the prompts and the answers of the run; anyone who reaches the tracker's port reads them (ADR-009).
-Every address and every home folder name in a page is masked before it leaves this machine."""
+Every address (IPv4, IPv6, hardware) and every home folder name in a page is masked before it leaves this machine."""
 import argparse
 import re
 import sys
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..net.client import Tracker, TrackerError, parse
 from . import jobs
-from .runs import ADDRESS, RunIndex, brief
+from .runs import ADDRESS, ADDRESS6, RunIndex, brief
 
 INTERVAL_S = 2.0
 RUN_PAGES = ("run_card.html", "timeline.html")
@@ -40,8 +40,9 @@ def run_line(s: dict) -> dict:
 def public_page(html: str) -> tuple:
     """(the page with every address and every home folder name masked, how many were masked). Pure."""
     out, n = ADDRESS.subn("(address)", html)
+    out, k = ADDRESS6.subn("(address)", out)
     out, m = HOME.subn(lambda x: f"/{x.group(1)}/(user)", out)
-    return out, n + m
+    return out, n + k + m
 
 
 def publish(tr, run_dir: Path, summary: dict, pages: bool = True) -> dict:

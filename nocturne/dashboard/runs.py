@@ -19,6 +19,9 @@ PARTS = ("compute", "host_copy", "send", "allreduce_wait", "recv_wait", "other")
 LOG_TIME = re.compile(r"^(\d\d):(\d\d):(\d\d) ")
 MASKED = ("away", "records")            # under a session folder: <run>.record.json, the record with its public addresses masked
 ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?")
+_H = r"[0-9A-Fa-f]{1,4}"
+# an IPv6 address written in full or with "::", and a hardware address: what a page that leaves this machine must not hold
+ADDRESS6 = re.compile(rf"(?<![0-9A-Za-z:.])(?:(?:{_H}:){{4,7}}{_H}|(?:{_H}:){{1,7}}:(?:{_H}(?::{_H}){{0,6}})?|::{_H}(?::{_H}){{0,6}})(?![0-9A-Za-z:])")
 PATH_WORDS = {"lan": "direct, same home", "mapped": "direct, through a mapped port", "reverse": "direct, dialed from the other side",
               "punch": "direct, hole punched", "relay": "through the relay", "loopback": "same machine"}
 

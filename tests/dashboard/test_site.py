@@ -115,7 +115,7 @@ def test_the_prompt_and_output_texts_of_a_run_are_not_in_the_site(tmp_path):
 
 
 @pytest.mark.parametrize("where, bad", [("scope", "served from 10.20.30.40 in the run"), ("scope", "the coordinator at fe80:0:0:0:1c2:3ff:fe4:5 said"),
-                                        ("scope", "read from /Users/somebody/models"), ("scope", "before " + SECRET + " after"),
+                                        ("scope", "read from /Users/somebody/models"), ("scope", "its router at fe80::1c2:3ff:fe4:5 answered"), ("scope", "bound to ::1 only"), ("scope", "before " + SECRET + " after"),
                                         ("scope", "aa:bb:cc:dd:ee:ff")])
 def test_the_build_fails_and_writes_nothing_when_run_data_holds_what_is_private(tmp_path, monkeypatch, where, bad):
     a = run_folder(tmp_path)
@@ -147,6 +147,8 @@ def test_a_short_text_is_matched_as_a_whole_value_and_a_long_one_anywhere():
     assert site.leaks("x", json.dumps({"a": "so: " + long}), None, {long}) and site.leaks("x", "so: " + long, None, {long})        # JSON form and plain
     assert site.leaks("x", json.dumps({"a": "caf\u00e9 at the end of the long road"}), None, {"caf\u00e9 at the end of the long road"})
     assert site.addresses("at 1.2.3.4 and 999.1.1.1, version 2.5.1, 12:30:45, t=1.25,3.5") == ["1.2.3.4"]
+    assert site.addresses("2001:db8::8a2e:370:7334, fe80::1, ::1 and aa:bb:cc:dd:ee:ff") == ["2001:db8::8a2e:370:7334", "fe80::1", "::1", "aa:bb:cc:dd:ee:ff"]
+    assert site.addresses("a::before{x:1} std::vector x[1:2] 10:20:30 {\"a\":1,\"b\":2} s0/0: 5 a :: b") == []
     assert site.leaks("x", "no secret here", None, set()) == []
 
 

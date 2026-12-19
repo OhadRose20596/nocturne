@@ -48,6 +48,8 @@ def test_a_page_leaves_this_machine_with_no_address_and_no_home_folder_name():
     assert n == 3 and "192.168" not in text and "84.1.2.3" not in text and "somebody" not in text
     assert "ranks at (address) and (address); model in /Users/(user)/models/m.gguf" in text
     assert push.public_page("<p>1.5, 2.25 and version 2.5.1</p>") == ("<p>1.5, 2.25 and version 2.5.1</p>", 0)
+    assert push.public_page("<p>via fe80::1c2:3ff:fe4:5 and aa:bb:cc:dd:ee:ff at 10:20:30</p><style>a::before{x:1}</style>") == \
+        ("<p>via (address) and (address) at 10:20:30</p><style>a::before{x:1}</style>", 2)
 
 
 # ---- against a tracker on loopback ------------------------------------------------------------------------------------

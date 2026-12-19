@@ -192,7 +192,7 @@ async function pageOverview(main) {
     const ok = rs.filter(r => r.outcome === "completed"), up = pd.peers.filter(reachable);
     const big = ok.map(r => ({ r, b: r.ranks.reduce((a, k) => a + (k.weight_bytes || 0), 0) })).sort((a, b) => b.b - a.b)[0];
     const tiles = h("div", { class: "tiles" },
-      tile("Machines reachable", `${up.length}`, pd.peers.length ? `of ${pd.peers.length} in peers.yaml` : "peers.yaml is empty", null),
+      tile("Machines reachable", `${up.length}`, pd.peers.length ? `of ${pd.peers.length} in peers.yaml` + (pd.tracker ? " and on the tracker" : "") : "peers.yaml is empty", null),
       tile("Runs", int(rs.length), rs.length ? `${ok.length} completed, ${rs.length - ok.length} not` : "none in this range"),
       tile("Tokens generated", int(ok.reduce((a, r) => a + (r.tokens_out || 0), 0)), `${int(ok.reduce((a, r) => a + (r.decode_steps || 0), 0))} decode steps`),
       tile("Largest model completed", big && big.b ? bytes(big.b) : NA, big && big.b ? `${shortModel(big.r.model)} on ${big.r.hosts.length} machine${big.r.hosts.length > 1 ? "s" : ""}` : "no completed run in this range"));
