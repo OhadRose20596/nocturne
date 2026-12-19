@@ -26,6 +26,7 @@ JOBS = HOME / "jobs"
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 RUN_LINE = re.compile(r"\[run\] (\S+): (\d+) tokens")
 FIRST = re.compile(r"\[hybrid\] request (?!warmup_)\S+")          # the first request that counts
+DONE_LINE = re.compile(r"\[hybrid\] done (\S+) n_gen=(\d+)")       # a request ended; with several in flight the [run] lines come only after all of them
 LOG_TIME = re.compile(r"^(\d\d):(\d\d):(\d\d) ")
 machines = threading.Lock()         # held by a plan from start to end and by the start of a run: one of them at a time
 MODULES = ("nocturne.engines.torch_tp.hybrid_run", "nocturne.dashboard.launch_run")
@@ -161,23 +162,28 @@ def _clock(line: str) -> int | None:
     return None if not m else int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
 
 
+def finished(lines: list) -> list:
+    """[(request id, its tokens, the clock of its line or None)] of the counted requests that ended, each once, in the
+    order they ended: the line the engine writes when a request ends, else the summary line of the operator. With
+    several requests in flight the summary lines come only after all of them, so the first is the one to count.
+    A warm-up request is left out. Pure."""
+    seen: dict = {}
+    for line in lines:
+        m = DONE_LINE.search(line) or RUN_LINE.search(line)
+        if m and m.group(1) not in seen and not m.group(1).startswith("warmup_"):
+            seen[m.group(1)] = (int(m.group(2)), _clock(line))
+    return [(rid, n, t) for rid, (n, t) in seen.items()]
+
+
 def rate_of(lines: list) -> float | None:
     """Tokens per second so far, from the log of a run in flight: the counted tokens over the time from the first
     counted request to the newest finished one. None before a prompt of the set has ended. Pure."""
-    t0 = t1 = None
-    tokens = 0
-    for line in lines:
-        t = _clock(line)
-        if t is None:
-            continue
-        if t0 is None and FIRST.search(line):
-            t0 = t
-        m = RUN_LINE.search(line)
-        if m and t0 is not None:
-            tokens, t1 = tokens + int(m.group(2)), t
-    if t0 is None or t1 is None:
+    t0 = next((t for t in (_clock(line) for line in lines if FIRST.search(line)) if t is not None), None)
+    done = [(n, t) for _, n, t in finished(lines) if t is not None]
+    if t0 is None or not done:
         return None
-    span = (t1 - t0) % 86400            # a run that passes midnight
+    span = (done[-1][1] - t0) % 86400   # a run that passes midnight
+    tokens = sum(n for n, _ in done)
     return round(tokens / span, 3) if span > 0 and tokens else None
 
 
@@ -203,10 +209,9 @@ def live(store: Store | None = None, cwd_of=proc_cwd) -> list[dict]:
                 lines = f.read_text(errors="replace").splitlines()
                 if lines:
                     break
-        done = [RUN_LINE.search(l) for l in lines]
-        done = [m for m in done if m]
+        done = finished(lines)
         out.append({**a, "session": Path(a["session_dir"]).name, "prompts_total": total, "prompts_done": len(done),
-                    "tokens_done": sum(int(m.group(2)) for m in done), "log": lines[-40:], "from_dashboard": bool(job),
+                    "tokens_done": sum(n for _, n, _ in done), "log": lines[-40:], "from_dashboard": bool(job),
                     "ship": ship_progress(lines), "phase": phase_of(lines), "tokens_per_s": rate_of(lines), "net": "--tracker" in a.get("cmd", ""),
                     "estimate": (job or {}).get("params", {}).get("estimate")})
     return out

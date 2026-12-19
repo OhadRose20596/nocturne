@@ -177,3 +177,16 @@ def test_m7_a_plan_whose_hosts_changed_networks_does_not_start_a_run(tmp_path, m
         jobs.build(ask, str(peers), now=1, view=apart)
     plan["homes"] = None                                                        # a plan from before the homes were kept starts as before
     assert jobs.build(ask, str(peers), now=2, view=apart)["net"] is True and planner.moved(plan, apart) is None
+
+
+# ---- M8: with several requests in flight the progress counts a request when it ends, not when the summary is written ------
+def test_m8_a_run_with_two_requests_in_flight_shows_progress_while_one_still_runs():
+    from nocturne.dashboard import jobs
+    log = ["10:00:00 [hybrid] request warmup_0 prompt_n=4 max_tokens=4 slot=0 chunks=1", "10:00:01 [hybrid] done warmup_0 n_gen=4 finish=length slot=0",
+           "10:00:02 [hybrid] request a prompt_n=9 max_tokens=30 slot=0 chunks=1", "10:00:02 [hybrid] request b prompt_n=9 max_tokens=60 slot=1 chunks=1",
+           "10:00:05 [hybrid] done a n_gen=30 finish=length slot=0"]
+    assert jobs.finished(log) == [("a", 30, 36005)] and jobs.rate_of(log) == 10.0           # 30 tokens in 3 s, the warm-up left out, b still runs
+    end = log + ["10:00:08 [hybrid] done b n_gen=60 finish=length slot=1", "10:00:08 [run] a: 30 tokens", "10:00:08 [run] b: 60 tokens"]
+    assert [(r, n) for r, n, _ in jobs.finished(end)] == [("a", 30), ("b", 60)] and jobs.rate_of(end) == 15.0      # the summary lines add nothing twice
+    old = ["10:00:02 [hybrid] request a prompt_n=9", "10:00:05 [run] a: 30 tokens"]         # a log with summary lines only counts as before
+    assert jobs.finished(old) == [("a", 30, 36005)] and jobs.rate_of(old) == 10.0
