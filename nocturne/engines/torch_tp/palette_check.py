@@ -3,7 +3,8 @@ Usage: python -m nocturne.engines.torch_tp.palette_check [--json]
 A color is taken to linear RGB, through the matrix of Machado, Oliveira and Fernandes (2009) for protanopia,
 deuteranopia or tritanopia at severity 1.0, and to OKLab. The difference of two colors is the distance in OKLab times
 100. For every palette: the smallest difference between neighbours, for full color vision and for each of the three.
-Neighbours are the colors that can touch in a chart: the next one in the stack, or the next request.
+Neighbours are the colors that can touch in a chart: the next one in the stack, or the next request, or every color
+an overlay is drawn on (the range selection of the lanes).
 The bar (palette.py): 14 or more for the three deficiencies, 16 or more for full color vision. A pair under the bar
 passes only when palette.py gives the two a second encoding (a hatch, a pattern or a number) and the report names it.
 docs/LEARNING_RESOURCES.md has the source of the matrices."""
@@ -44,12 +45,14 @@ def difference(a: str, b: str, kind: str = "full") -> float:
     return 100 * sum((p - q) ** 2 for p, q in zip(x, y)) ** 0.5
 
 
-def neighbours(colors: list, cyclic: bool = False) -> list:
+def neighbours(colors: list, cyclic: bool | str = False) -> list:
     n = len(colors)
+    if cyclic == "star":        # the first color is drawn over each of the others
+        return [(0, j) for j in range(1, n)]
     return [(i, (i + 1) % n) for i in range(n if cyclic and n > 2 else n - 1)]
 
 
-def check(name: str, colors: list, labels: list, cyclic: bool = False, second: dict | None = None) -> dict:
+def check(name: str, colors: list, labels: list, cyclic: bool | str = False, second: dict | None = None) -> dict:
     """One palette. second: {frozenset of two labels: what else tells them apart}; such a pair may be under the bar."""
     second = second or {}
     rows, worst, ok = [], {}, True

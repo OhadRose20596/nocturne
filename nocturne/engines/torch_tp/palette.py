@@ -38,6 +38,8 @@ TEXT_2 = "#666666"
 GRID = "#e4e6ea"
 
 WARN_BG = "#fff4e5"         # the ground of a warning line in the run card
+SELECT = "#191919"          # the range a Shift drag marks on the lanes: its outline, and its fill at SELECT_FILL over the blocks
+SELECT_FILL = 0.12
 
 # ---- requests (session 14, C3) -----------------------------------------------------------------------------------------------
 # The eight colors of Okabe and Ito (2008). The order is the one of the 5040 cyclic orders with the largest smallest
@@ -126,12 +128,12 @@ def js_colors() -> dict:
     """The colors a page script draws with (a canvas cannot read a CSS pattern): states, the merged wait, requests, the rest."""
     return {"state": dict(STATE_COLOR), "hatched": [k for k in STATE_ORDER if STATE_HATCH[k]], "wait": WAIT_COLOR, "label": dict(STATE_LABEL),
             "wait_label": WAIT_LABEL, "order": list(STATE_ORDER), "request": list(REQUEST_COLORS), "flight": FLIGHT, "surface": SURFACE, "text": TEXT,
-            "text2": TEXT_2, "grid": GRID}
+            "text2": TEXT_2, "grid": GRID, "select": SELECT, "select_fill": SELECT_FILL}
 
 
 def checked_palettes() -> list:
     """[(name, colors, labels, cyclic, second)]: every palette a chart draws with, in the order its colors can touch.
-    second: {frozenset of two labels: what else tells the two apart}."""
+    cyclic "star": the first color lies on each of the others. second: {frozenset of two labels: what else tells the two apart}."""
     hatch = "a hatch on the waiting state"
     out = [("device states (stack order)", [STATE_COLOR[k] for k in STATE_ORDER], list(STATE_ORDER), False,
             {frozenset(("transfer", "net_wait")): hatch, frozenset(("net_wait", "peer_wait")): "the hue; both are hatched",
@@ -147,7 +149,9 @@ def checked_palettes() -> list:
             {frozenset((REQUEST_ORDER[i], REQUEST_ORDER[(i + 1) % len(REQUEST_ORDER)])): REQUEST_SECOND for i in range(len(REQUEST_ORDER))}),
            ("parts of an all-reduce (stack order)", [TPCOST_COLOR[k] for k in TPCOST_ORDER], list(TPCOST_ORDER), False,
             {frozenset(p): "a pattern: " + ", ".join(f"{k} has {PATTERN_WORDS[TPCOST_PATTERN[k]]}" for k in p if TPCOST_PATTERN[k])
-             for p in zip(TPCOST_ORDER, TPCOST_ORDER[1:])})]
+             for p in zip(TPCOST_ORDER, TPCOST_ORDER[1:])}),
+           ("range selection (its outline on every color under it)", [SELECT] + [STATE_COLOR[k] for k in STATE_ORDER] + [WAIT_COLOR, SURFACE],
+            ["selection"] + list(STATE_ORDER) + ["wait", "surface"], "star", {})]
     for mode in ("light", "dark"):
         out.append((f"dashboard series, {mode}", [PAGE[mode][k] for k in SERIES], list(SERIES), False, {}))
         out.append((f"status, {mode}", [PAGE[mode][k] for k in STATUS], list(STATUS), False,
