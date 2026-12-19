@@ -204,3 +204,7 @@ Known when writing: C4 gave 1.14 tokens per second, above my range of 0.52 to 0.
 | workload rate at K 1, if that is what runs | 5.0 to 6.5 tokens per second | 47 ms on the M5, about 60 on the Air, 25 to 40 on lior, 17 ms of hops |
 | output | the criterion against the bf16 reference is met | the first run with a CUDA stage and two Metal stages across two homes; bf16 on all |
 | what would surprise | a path through the relay for m5 to lior (every byte would cross Ohad's line twice); a rate under 5 at K 3 | |
+
+### C3, a note written 10:19, before any run of C3
+
+The planner ran once (`away/plan_c3.out`, 6.2 s, exit code 3). It left `lior` out: the light probe through the agent did not end inside its limit of 3 s (it takes 4.1 s on that machine, measured right after). With two hosts and these budgets nothing fits. Its table names the pair m5 and air as a LAN link, which is the wrong home, as predicted. So the placement is by hand: the choice of 2026-12-12 with `lior` in place of `gtx` (`placements/AW_pp3_7b_m5_air_lior.yaml`), three runs at K 3, the K recommended on 2026-12-12. This is not a planner's choice of today. The predictions of the block above for the paths, the shipping and the rate at K 3 stand unchanged.
