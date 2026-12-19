@@ -3,7 +3,9 @@ The I/O around them is autoplan.request_checks: one light probe per host and one
 from .freshness import link_stale
 
 MOVED = 0.5                 # a round trip that moved by more than this share of the registry's value: probe the pair again
-TARGET_S = 3.0              # the wall time the checks of four hosts should stay under
+TARGET_S = 3.0              # the wall time the checks of four hosts should stay under; the limit of one round trip
+PROBE_LIMIT_S = 8.0         # the limit of one light probe. A WSL2 host answers in 3.5 to 4.2 s; at 3 s such a host was left out
+KEEP_S = 60.0               # the last good answer of a host is used for this long with no new probe
 
 
 def link_action(rec: dict | None, rtt_now_ms: float | None, now: float) -> tuple:
@@ -37,12 +39,35 @@ def probe_result(res) -> dict:
     return out
 
 
-def host_result(light: dict | None, error: str | None = None, seconds: float | None = None) -> dict:
-    """What the plan keeps of one host's light probe: reachable, the power state, the free RAM."""
+def kept(row: dict | None, now: float, keep_s: float = KEEP_S) -> tuple | None:
+    """(the answer, its age in s) when the newest light probe the registry holds of a host is young enough to stand in for
+    a new one, else None. row: Registry.probe(host), with the time it was written as _t."""
+    if not isinstance(row, dict) or row.get("_t") is None:
+        return None
+    age = now - float(row["_t"])
+    if not 0.0 <= age < keep_s:
+        return None
+    return {k: v for k, v in row.items() if not k.startswith("_")}, age
+
+
+def decided(what: str, limit_s: float = PROBE_LIMIT_S, keep_s: float = KEEP_S, seconds: float | None = None, age_s: float | None = None) -> str:
+    """Which of the two decided about a host: the answer that was kept, or the limit of the probe."""
+    if what == "kept":
+        return f"the answer of {age_s:.0f} s ago is kept (an answer is kept for {keep_s:.0f} s)"
+    if what == "probe":
+        return f"answered in {seconds:.1f} s (limit {limit_s:.0f} s)"
+    return f"no answer in {limit_s:.0f} s, and its last answer is older than {keep_s:.0f} s"
+
+
+def host_result(light: dict | None, error: str | None = None, seconds: float | None = None, decided: str | None = None,
+                kept_s: float | None = None) -> dict:
+    """What the plan keeps of one host's light probe: reachable, the power state, the free RAM, and what decided
+    (`decided`, the text of the function above; kept_s: the age of a kept answer)."""
+    extra = ({"decided": decided} if decided else {}) | ({"kept_s": kept_s} if kept_s is not None else {})
     if light is None:
-        return {"reachable": False, "error": error or "no answer", "s": seconds}
+        return {"reachable": False, "error": error or "no answer", "s": seconds, **extra}
     return {"reachable": True, "power": ((light.get("state") or {}).get("power")), "free_bytes": ((light.get("ram") or {}).get("available_bytes")),
-            "s": seconds}
+            "s": seconds, **extra}
 
 
 def notes(hosts: dict, pairs: dict) -> list:
@@ -50,7 +75,11 @@ def notes(hosts: dict, pairs: dict) -> list:
     out = []
     gone = sorted(h for h, r in hosts.items() if not r["reachable"])
     if gone:
-        out.append("Left out, no answer at request time: " + ", ".join(f"{h} ({hosts[h].get('error')})" for h in gone) + ".")
+        out.append("Left out, no answer at request time: " + ", ".join(
+            f"{h} ({hosts[h].get('error')}" + (f"; {hosts[h]['decided']}" if hosts[h].get("decided") else "") + ")" for h in gone) + ".")
+    again_not = sorted(h for h, r in hosts.items() if r.get("kept_s") is not None)
+    if again_not:
+        out.append(f"Not probed again, the answer of the last {KEEP_S:.0f} s is kept: " + ", ".join(f"{h} ({hosts[h]['kept_s']:.0f} s old)" for h in again_not) + ".")
     batt = sorted(h for h, r in hosts.items() if r.get("power") == "battery")
     if batt:
         out.append(f"On battery: {', '.join(batt)}. The plan stands; the run record will mark the run not valid.")
