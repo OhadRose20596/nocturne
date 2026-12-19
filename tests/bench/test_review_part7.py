@@ -101,3 +101,41 @@ def test_h5_the_hosts_of_the_run_command_resolve_through_the_trackers_peer_merge
     assert [h for h in hosts if h not in merged["peers"]] == [] and merged["peers"]["alice"]["agent"] is True
     with pytest.raises(ValueError, match="alice is not in peers.yaml and has not announced"):      # without the tracker's list the same hosts do not resolve
         merged_peers(load_peers(str(peers)), set(hosts), {})
+
+
+# ---- M5: what an agent wrote on an order of this plan is read by this plan, also inside the copy's gap between reads -----
+class Far:
+    """The read routes of a tracker over a registry file."""
+    def __init__(self, reg):
+        self.reg = reg
+
+    def call(self, method, path, params=None, **kw):
+        assert method == "GET", (method, path)
+        if path == "/api/registry/state":
+            return {"hosts": [{"host": h} for h in self.reg.names()], "generation": self.reg.generation()}
+        return {"rows": self.reg.history(path.rsplit("/", 1)[1], min(params["limit"], 500), params.get("before"))}
+
+
+def test_m5_a_link_an_agent_wrote_on_this_plans_order_is_read_inside_the_gap_of_the_copy(tmp_path):
+    from nocturne.registry.mirror import Mirror
+    from tests.bench.test_session14_registry import AGENT_PEERS, LINKS, stand_ins
+    far = Far(Registry(str(tmp_path / "tracker.sqlite")))
+    far.reg.put_host({"host": "gtx", "hostname": "far", "observed": "192.168.1.30"}, source="agent")
+    old = time.time() - 7 * 3600
+    for a, b in (("m5", "gtx"), ("gtx", "m5")):
+        far.reg.put_link(a, b, {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": old}, path="relay")      # old: the pair is probed again
+    copy = Mirror(str(tmp_path / "copy.sqlite"), ("127.0.0.1", 50080), client=far, gap_s=3600.0)   # no second read by itself in this test
+    copy.ask.add("m5")
+    assert copy.get_links(["m5", "gtx"], by_path=True)["m5 -> gtx"]["relay"]["mb_per_s"] == 2.0
+
+    def probe(a, b):                                                # the agents write the tracker's registry, not the copy
+        for x, y in ((a, b), (b, a)):
+            far.reg.put_link(x, y, {"rtt_ms": 31.0, "mb_per_s": 2.5, "time": time.time()}, path="relay", source="agent@192.168.1.30")
+        return {"by_path": {f"{a} -> {b}": {"relay": {}}}, "failed": {}}
+
+    out = regplan.request_checks(["m5", "gtx"], AGENT_PEERS, copy, "m5", ["relay"], QUIET, **dict(stand_ins(copy)[1], probe=probe))
+    assert out["pairs"]["m5 - gtx"]["probed"] is True
+    links, src = regplan.registry_links(copy, ["m5", "gtx"], AGENT_PEERS, ["relay"], time.time(), out)
+    assert links["m5 -> gtx"]["mb_per_s"] == 2.5 and links["gtx -> m5"]["mb_per_s"] == 2.5 and not src["m5 -> gtx"]["stale"] and LINKS
+    plain = Registry(str(tmp_path / "plain.sqlite"))
+    regplan.read_again(plain)                                       # a plain file: nothing to read again
