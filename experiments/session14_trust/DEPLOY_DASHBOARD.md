@@ -10,7 +10,7 @@ The record of the part is `VERIFY_DASHBOARD.md`. The review and its answers are 
 
 **The engine hash changes. The networking hash and the compute hash do not.**
 
-| hash | hosts today (read from the tracker, 2026-12-19 15:40) | the branch at `fb8f846` |
+| hash | hosts today (read from the tracker, 2026-12-19 15:40) | the branch (no hashed file changed after `0077d4f`) |
 |---|---|---|
 | engine | `1ef69edc03ea` on `air`, `lior`, `lior2` | `7e28cb8292a6` |
 | networking | `80afab2f2052` | `80afab2f2052` |
@@ -53,15 +53,17 @@ The rule that keeps public addresses out of git is on the branch. `main` does no
 The main checkout holds `experiments/dashboard/` untracked: 156 files, and 7 of them (`record.json`) hold a public address (read on 2026-12-19, names only).
 Until the merge, do not run `git add experiments/` or `git add -A` in the main checkout. After the merge git ignores those records, and `tests/dashboard/test_private_records.py` fails when a tracked file under `experiments/dashboard` holds a public address.
 
-## 4. The M5, before the merge: repeat step 3 in the worktree
+## 4. The M5, before the merge: `main` in the branch, both suites
 
-Part 6 has stopped and its work is committed in the main checkout. No run is in flight:
+**Done on 2026-12-19 after part 6 stopped.** The branch holds `main` up to `0ea1073` (merge `a96816f`, no conflict; `main` had added files under `experiments/` only). Both suites ran on it: section 12.
+
+If `main` gets another commit before the merge, repeat. No run in flight:
 
 ```bash
 pgrep -fl hybrid_run
 ```
 
-It must print nothing. Then bring `main` into the branch once more and run both suites there:
+It must print nothing. Then:
 
 ```bash
 cd ~/nocturne_dash && git merge main
@@ -75,7 +77,7 @@ cd ~/nocturne_dash && ~/nocturne_repo/.venv/bin/python -m pytest -q -p no:cachep
 cd ~/nocturne_dash && ~/dev/nocturne-torch/bin/python -m pytest -q -p no:cacheprovider tests/bench tests/placement tests/net
 ```
 
-Expected, as on 2026-12-19 at `fb8f846`: one failure in each, the same one, older than part 7 (`test_every_recorded_run_of_session_11_...` wants 100 recorded runs of session 11 and a clean checkout holds 99). Any other failure stops the day.
+Expected: one failure in each, the same one, older than part 7 (`test_every_recorded_run_of_session_11_...` wants 100 recorded runs of session 11 and a clean checkout holds 99). Any other failure stops the day.
 
 ## 5. The M5: the merge
 
@@ -138,6 +140,7 @@ scp scripts/18_tracker_host.sh "$AIR_SSH":.nocturne/bin/tracker_host.sh
 ```
 
 These lines only write files. No process is started over ssh, so the macOS local network limit of `docs/INTERNET.md` section 13 does not apply.
+The new tracker code imports nothing beyond the standard library and what the Air's environment already holds, so nothing is installed.
 
 **6.3 On the Air, in Terminal (not over ssh):**
 
@@ -187,7 +190,9 @@ curl -fsSL http://TRACKER/join | bash -s -- --name lior
 curl -fsSL http://TRACKER/join | bash -s -- --name lior2
 ```
 
+Lior pastes the line on each machine; the value of `TRACKER` reaches him by a private message, not through the repo.
 The join stops the old agent, fetches the new code from the Air's tracker and starts the agent again. The worker key stays, so the name is given back to the same machine. The weights in `~/.nocturne/cache` stay.
+The GPU of `lior2` failed inside WSL on 2026-12-19 (`docs/CURRENT_CONTEXT.md`, point 6 of the afternoon). Its agent can join and announce the new hashes all the same; a rank on it is another matter and is in none of the checks.
 Then the block of 6.4 on the M5 (with `T="$TRACKER"` when the M5 is not at home): `lior` and `lior2` must read `same`.
 
 ## 8. gtx: the pull
@@ -273,3 +278,21 @@ Open after the fixes, in short (the full list is in the review file under "Stays
 - Q6: the address lists of the two sides are not aligned. Q7: a command line run fails at peer discovery when the tracker is off. Q8: the threshold and the badge. Q5: the JSON field names were kept.
 - The tracker's own page shows the address it saw each host at ("Seen from"). Older than part 7, left as it is.
 - The rate of the planner is 4 to 39 percent too high (row 6 of D1b). Left for after part 6.
+
+### The fix list, not part of this day
+
+- **A rank that dies before it dials leaves the coordinator waiting 600 s** (part 6, `VERIFY.md` section 30: the rank of `lior2` died at start and the coordinator waited the full link timeout). The agent knows that the rank process ended and could say so. The fix touches engine and agent files, so it changes the engine hash and the networking hash and every host joins again. Not now, by Ohad's word of 2026-12-19.
+- From part 5, still open: the engine Python of an operator host needs `miniupnpc` and a run should say when it can ask by NAT-PMP only; the control link takes `reverse` where the data link takes `mapped`.
+- From part 6, still open: the M5's TP compute without a warmer is not steady between runs; the tracker has no order that reads a GPU clock.
+- Fixed on this branch, from the list of part 5: the planner's home rule and the light probe limit (`38562bf`).
+
+## 12. The suites on the branch that is merged
+
+Both at low priority, on `a96816f` (the branch with `main` up to `0ea1073`), 2026-12-19. The commits after it change Markdown only.
+
+| suite | when | result |
+|---|---|---|
+| the repository suite (`.venv` Python, `pytest tests`) | 15:53 to 15:56 | 683 passed, 20 skipped, 1 failed |
+| the engine suite (the engine Python, `pytest tests/bench tests/placement tests/net`) | 15:56 to 16:03 | 950 passed, 12 skipped, 1 failed |
+
+The one failure is the same in both and is older than part 7 (`test_every_recorded_run_of_session_11_...`).

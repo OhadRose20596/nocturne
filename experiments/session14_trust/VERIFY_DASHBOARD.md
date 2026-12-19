@@ -321,7 +321,8 @@ The tool is `mutate_dashboard.py`, as `mutate.py` of part 1: it copies `nocturne
 
 - The engine suite was not run again after `fb8f846`: the commits after it change `nocturne/dashboard/site.py`, tests and Markdown, which no test of the engine suite reads. The hashes did not move (engine `7e28cb8292a6`).
 - The one failure is the old one in both (`test_every_recorded_run_of_session_11_...`: 99 recorded runs where it wants 100).
-- This step is repeated once part 6 stops: `DEPLOY_DASHBOARD.md` section 4.
+- **Repeated after part 6 stopped** (Ohad's word, 2026-12-19): `a96816f` holds `main` up to `0ea1073`, no conflict, files under `experiments/` only. On it: the repository suite 15:53 to 15:56, 683 passed, 20 skipped, 1 failed; the engine suite 15:56 to 16:03, 950 passed, 12 skipped, 1 failed. The same old failure in both.
+- The fix list that is not part of the merge day is in `DEPLOY_DASHBOARD.md` section 11. Added on Ohad's word: a rank that dies before it dials leaves the coordinator waiting 600 s.
 
 ### Step 4. No record with a public address from `experiments/dashboard/`
 
