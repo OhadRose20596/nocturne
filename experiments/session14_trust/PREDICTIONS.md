@@ -184,3 +184,23 @@ Known when writing: C2 on 1.5B with a mapping gave 12.62, 12.61, 12.82 tokens pe
 | wall time of the 320 tokens | 430 to 620 s | |
 | output | the criterion against the bf16 reference is met | |
 | what would surprise | under 0.4 tokens per second, or a stall of a link in the middle | 6,000 exchanges per 100 tokens is a long time for one home line to stay even |
+
+### C3 (three hosts, two homes: the M5 and Lior's machine in one home, the Air in the other; 7B bf16), written 2026-12-19 10:18, after C4 and before the planner, any probe with `lior` and any run
+
+Known when writing: C4 gave 1.14 tokens per second, above my range of 0.52 to 0.75 and 1.7 times the home Wi-Fi. A step took 796 ms, of which 452 ms in the all-reduces: 7.8 ms per exchange, about half the round trip of 14 ms. So an exchange costs one way, not a round trip, and the path between the homes is better for the all-reduce than the Wi-Fi of one home (17 ms per exchange). One run. `lior` joined at about 10:07: an RTX 2000 Ada laptop GPU (8.6 GB), WSL2, torch 2.14.1 with CUDA, the three code hashes equal, on power since. It has no profile and no weights. The planner command is that of session 14 part 2 with `lior` in place of `gtx`: hosts `m5,air,lior`, budgets m5 7.0, lior 6.5, air 6.0 GB, K 3, with `--tracker`. The registry it reads is the M5's own. From reading the code: the planner places a host of `peers.yaml` in the tracker's home, which was true while the operator sat on the tracker host and is not true today.
+
+| number | prediction | why |
+|---|---|---|
+| the planner ends with a layout | yes, 50 percent; else it stops on `lior` (no profile, and no order that measures one from here) or on a host that is not in its registry | never rehearsed in this layout |
+| the homes in the plan table | wrong: the M5 with the Air, `lior` alone | the rule in `regplan.homes` |
+| the layout, if it plans | a pipeline over the three hosts, the M5 first | the smallest group that holds the model under these budgets has three hosts |
+| the Air's stage | inside layers 6 to 28, so nothing ships to the Air | by the same costs as on 2026-12-12 (10 to 18) |
+| path m5 to lior in the run | lan | the run's ladder reads the address the tracker saw, the same for both |
+| path m5 to air in the run | reverse or mapped | as in C2 and C4 |
+| path air to lior in the run | relay on the Air's host, 60 percent; mapped by Lior's router through WSL2, 40 percent | the Air cannot be mapped; whether UPnP discovery leaves WSL2 is not known |
+| the router's table at Lior's after each run | empty | |
+| weights shipped to lior | 4.5 to 6.5 GB, over the LAN, in 2 to 10 minutes | 10 layers and the output layer of 7B bf16 over Wi-Fi |
+| workload rate at K 3 | 9 to 14 tokens per second | at home with gtx: about 15 at K 3; here the slowest stage is the Air's 8 layers (about 60 to 68 ms per step) and two of the three hops cross the internet |
+| workload rate at K 1, if that is what runs | 5.0 to 6.5 tokens per second | 47 ms on the M5, about 60 on the Air, 25 to 40 on lior, 17 ms of hops |
+| output | the criterion against the bf16 reference is met | the first run with a CUDA stage and two Metal stages across two homes; bf16 on all |
+| what would surprise | a path through the relay for m5 to lior (every byte would cross Ohad's line twice); a rate under 5 at K 3 | |
