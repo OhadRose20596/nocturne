@@ -15,6 +15,7 @@ from ..registry.__main__ import badge, state_rows
 from ..registry.store import DEFAULT_PATH, Registry
 from . import jobs
 from .peers import PEERS_PATH, load_peers
+from .runs import no_writer_address
 from .store import HOME
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,12 +30,12 @@ def state(peers_path: str = PEERS_PATH, path: str | None = None, now: float | No
     if view is not None:
         rows = state_rows(view.reg, sorted(view.peers()["peers"]), now)
         return {"exists": True, "path": view.registry, "source": "the tracker's registry", "pulled": getattr(view.reg, "age_text", lambda: None)(),
-                "error": getattr(view.reg, "last_error", None), "hosts": {r["host"]: dict(r, badge=badge(r)) for r in rows}}
+                "error": getattr(view.reg, "last_error", None), "hosts": {r["host"]: dict(r, badge=badge(r)) for r in no_writer_address(rows)}}
     path = os.path.expanduser(path or DEFAULT_PATH)
     names = sorted(load_peers(peers_path)["peers"])
     if not os.path.exists(path):
         return {"exists": False, "path": path, "hosts": {}}
-    rows = state_rows(Registry(path), names, now)
+    rows = no_writer_address(state_rows(Registry(path), names, now))
     return {"exists": True, "path": path, "hosts": {r["host"]: dict(r, badge=badge(r)) for r in rows}}
 
 

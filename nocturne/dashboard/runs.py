@@ -216,6 +216,23 @@ def keep_masked(experiments: Path, session: str = OWN_SESSION) -> list:
     return done
 
 
+def source_kind(source):
+    """The writer of a registry row as a page may show it: its kind. The tracker writes "agent@<the address it saw the
+    writer at>"; the page gets "agent". An address left in the text is masked."""
+    if not isinstance(source, str):
+        return source
+    return ADDRESS6.sub("(address)", ADDRESS.sub("(address)", source.split("@", 1)[0]))
+
+
+def no_writer_address(obj):
+    """A copy of an answer for the page in which every writer of a registry row (the keys source, row, _source) is its kind."""
+    if isinstance(obj, dict):
+        return {k: source_kind(v) if k in ("source", "row", "_source") and isinstance(v, str) else no_writer_address(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [no_writer_address(v) for v in obj]
+    return obj
+
+
 def router_answer(a: dict | None) -> dict | None:
     """What one router said when asked for its port mappings: which protocol answered, whether the list was whole, how
     many entries are ours, and the ports the process of the run held a mapping for at that moment."""
