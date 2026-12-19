@@ -48,16 +48,20 @@ class App:
     """The state one server shares between its request threads."""
 
     def __init__(self, store: Store, peers_path: str = peers.PEERS_PATH, probe_interval: float = 60.0, placement_v1: bool = False,
-                 registry: str | None = None, background_enroll: bool = True):
+                 registry: str | None = None, background_enroll: bool = True, tracker: tuple | None = None, view=None):
         self.store, self.peers_path = store, peers_path
-        self.enroller = regview.Enroller(peers_path, registry, background=background_enroll and bool(probe_interval))
+        if tracker is not None and view is None:       # tracker mode (docs/DASHBOARD.md section 13): one list of hosts, one registry
+            from .trackerview import TrackerView
+            view = TrackerView(tracker, peers_path, registry)
+        self.view = view
+        self.enroller = regview.Enroller(peers_path, registry, background=background_enroll and bool(probe_interval), view=view)
         self.planner = "v1" if placement_v1 else "v2"       # v2: the partition planner (docs/PLANNER.md); v1: placement/auto.py
         models = peers.load_peers(peers_path).get("models") or {}
         self.index = RunIndex(aliases={k: (m.get("torch_model") or m.get("path")) for k, m in models.items()
                                        if isinstance(m, dict) and (m.get("torch_model") or m.get("path"))})
         self.listener = join.Listener()
         self._lanes, self._lanes_lock = [], threading.Lock()
-        self.prober = peers.Prober(store, peers_path, probe_interval or 60.0, after=self.enroller.tick)
+        self.prober = peers.Prober(store, peers_path, probe_interval or 60.0, after=self.enroller.tick, view=view)
         self.probing = bool(probe_interval)
         if self.probing:
             self.prober.start()
@@ -74,23 +78,43 @@ class App:
                 return self.lanes(parts[3], parts[4], q.get("req"))
             s = self.index.get(parts[3], parts[4]) if len(parts) == 5 else None
             return s or (404, {"error": "no such run"})
+        if path == "/api/tracker":
+            return {"tracker": self.view.status() if self.view else None}
         if path == "/api/peers":
             hours = min(max(float(q.get("hours", 24)), 1.0), 24.0 * 30)
-            return {"peers": peers.overview(self.store, self.index.all(), self.peers_path, hours=hours),
-                    "models": sorted((peers.load_peers(self.peers_path).get("models") or {}).keys()),
-                    "probing": self.probing, "interval_s": self.prober.interval, "hours": hours}
+            data = self.view.peers() if self.view else None
+            rows = peers.overview(self.store, self.index.all(), self.peers_path, hours=hours, data=data)
+            out = {"peers": rows, "models": sorted((peers.load_peers(self.peers_path).get("models") or {}).keys()),
+                   "probing": self.probing, "interval_s": self.prober.interval, "hours": hours, "tracker": None, "pairs": []}
+            if self.view:
+                tv = self.view.rows(data)
+                for r in rows:
+                    r["tracker"] = tv["hosts"].get(r["name"])
+                    if r["agent"] and r["tracker"]:          # a host behind an agent: its state is the tracker's, now, not the last probe round
+                        r["status"] = self.view.agent_probe(r["name"])
+                    if r["operator"] and r["tracker"] and r["tracker"].get("address"):
+                        r["bind"] = r["tracker"]["address"]   # the address this machine has now, not the one written in peers.yaml
+                out.update(tracker=self.view.status(), pairs=tv["pairs"])
+            return out
         if path == "/api/placements":
             return {"placements": jobs.placements()}
         if path == "/api/models":
-            return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, self.store.latest()),
-                    "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX}
+            latest = self.store.latest()
+            if self.view:
+                data = self.view.peers()
+                latest = dict(latest, **{n: self.view.agent_probe(n) for n, p in data["peers"].items() if p.get("agent")})
+                return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, latest, data),
+                        "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX, "tracker": self.view.status()}
+            return {"models": autoplace.local_models(), "machines": autoplace.machines(self.peers_path, latest),
+                    "contexts": autoplace.CONTEXTS, "planner": self.planner, "k_max": planner.K_MAX, "tracker": None}
         if path == "/api/registry":
-            return dict(regview.state(self.peers_path, self.enroller.registry), enroll=self.enroller.status())
+            return dict(regview.state(self.peers_path, self.enroller.registry, view=self.view), enroll=self.enroller.status())
         if path == "/api/active":
             return {"active": jobs.live(self.store)}
         if path == "/api/join":
             return {"invite": join.invite() if q.get("invite") else None, "listener": self.listener.status(),
-                    "inbox": join.inbox(self.peers_path), "peers": sorted(peers.load_peers(self.peers_path)["peers"])}
+                    "inbox": join.inbox(self.peers_path), "peers": sorted(peers.load_peers(self.peers_path)["peers"]),
+                    "tracker": dict(self.view.join(), **self.view.status()) if self.view else None}
         return 404, {"error": "not found"}
 
     def lanes(self, session: str, run_id: str, req: str | None):
@@ -115,16 +139,27 @@ class App:
             if path == "/api/peers/probe":
                 return {"probes": self.prober.once()}
             if path == "/api/peers/check":
-                data = peers.load_peers(self.peers_path)["peers"]
+                data = (self.view.peers() if self.view else peers.load_peers(self.peers_path))["peers"]
                 if body.get("peer") not in data:
                     return 404, {"error": "no such peer"}
+                if data[body["peer"]].get("agent"):        # no login: the three hashes its agent announced, against this machine's
+                    code = (self.view.rows({"peers": {body["peer"]: data[body["peer"]]}})["hosts"][body["peer"]].get("code") if self.view else None)
+                    if not code or code.get("text") == "not announced":
+                        return {"peer": body["peer"], "ok": False, "agent": True, "seconds": 0.0,
+                                "error": "behind an agent: its code hashes come from the tracker" + ("" if self.view else "; start the dashboard with --tracker HOST:PORT")
+                                + (", and its agent announced none" if self.view else "")}
+                    return {"peer": body["peer"], "ok": True, "agent": True, "seconds": 0.0, "code": code,
+                            "engine_matches": code.get("engine") is True, "all_match": all(code.get(k) is True for k in ("engine", "net", "compute"))}
                 return peers.deep_check(body["peer"], data[body["peer"]])
             if path == "/api/placements/auto":
                 return autoplace.decide(body, self.index.all(), self.peers_path, self.store.latest())
             if path == "/api/placements/plan":
                 if self.enroller.running():
                     raise jobs.JobError(f"an enroll is running ({self.enroller.what['text']}); it times the machines. Plan when it has ended, or stop it on the Workers page")
-                return planner.decide(body, self.peers_path, self.store.latest())
+                latest = self.store.latest()
+                if self.view:
+                    latest = dict(latest, **{n: self.view.agent_probe(n) for n, p in self.view.peers()["peers"].items() if p.get("agent")})
+                return planner.decide(body, self.peers_path, latest, view=self.view)
             if path == "/api/registry/enroll":
                 if body.get("stop"):
                     return self.enroller.stop()
@@ -138,13 +173,14 @@ class App:
             if path == "/api/runs/launch":
                 if self.enroller.running():
                     raise jobs.JobError(f"an enroll is running ({self.enroller.what['text']}); it times the machines. Start the run when it has ended, or stop it on the Workers page")
-                return jobs.launch(body, self.store, self.index.all(), self.peers_path)
+                return jobs.launch(body, self.store, self.index.all(), self.peers_path, view=self.view)
             if path == "/api/runs/stop":
                 if not self.store.job(str(body.get("run_id"))):
                     return 400, {"error": "this page stops only the runs it started"}
                 return jobs.stop(str(body.get("run_id")))
             if path == "/api/placements/save":
-                return jobs.save_placement(str(body.get("name")), str(body.get("yaml") or ""), self.peers_path)
+                return jobs.save_placement(str(body.get("name")), str(body.get("yaml") or ""), self.peers_path,
+                                           known=set(self.view.peers()["peers"]) if self.view else None)
             if path == "/api/join/listen":
                 return self.listener.start() if body.get("on") else self.listener.stop()
             if path == "/api/compare":

@@ -25,7 +25,7 @@ def plans_dir() -> Path:
     return jobs.JOBS / "plans"
 
 
-def request(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None) -> dict:
+def request(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, data: dict | None = None) -> dict:
     """Validate what the page sent. The operator machine has the prompt: it is the requester and always one of the hosts."""
     model = next((m for m in local_models() if m["path"] == req.get("model")), None)
     if not model:
@@ -36,10 +36,10 @@ def request(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None)
         raise JobError("the context length and K are whole numbers") from e
     if ctx not in CONTEXTS or not 1 <= k <= K_MAX:
         raise JobError(f"context length: one of {list(CONTEXTS)}; requests in flight (K): 1 to {K_MAX}")
-    known = {m["name"]: m for m in machines(peers_path, latest)}
+    known = {m["name"]: m for m in machines(peers_path, latest, data)}
     op = next((m for m in known.values() if m["operator"]), None)
     if not op:
-        raise JobError("peers.yaml has no operator entry (a peer with ssh: null); it holds the model and the prompt")
+        raise JobError("peers.yaml has no operator entry (a peer with ssh: null and no agent: true); it holds the model and the prompt")
     asked = {str(m.get("name")): m for m in req.get("machines") or [] if isinstance(m, dict)}
     hosts = [op["name"]] + [n for n in asked if n in known and n != op["name"]]
     budgets = {}
@@ -110,27 +110,48 @@ def read(plan_id: str) -> dict:
             "placement": placement, "links": str(d / "links.json")}
 
 
-def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan) -> dict:
+def via_tracker(hosts: list, view) -> list:
+    """What a plan or a run of these hosts adds in tracker mode: the registry is the tracker's (the page's copy of
+    it), and the tracker itself when a host is behind an agent. JobError when such a host needs an order the page may not give."""
+    if view is None:
+        return []
+    known = view.peers()["peers"]
+    behind = [h for h in hosts if (known.get(h) or {}).get("agent")]
+    if behind and not view.can_order():
+        raise JobError(f"{', '.join(behind)}: behind an agent, and this page is read only: {view.status()['why_read_only']}")
+    return ["--registry", view.registry] + (["--tracker", view.text] if behind else [])
+
+
+def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, run=run_plan, view=None) -> dict:
     """Ask the partition planner for one model on the ticked machines. Returns the table, the choice and a plan id; a
-    run started with that id plans again from the same request, the cached compute profiles and the same link numbers."""
-    v = request(req, peers_path, latest)
+    run started with that id plans again from the same request, the cached compute profiles and the same link numbers.
+    view (tracker mode): the copy of the tracker's registry is refreshed first, the records of the operator's own hosts
+    go to the tracker, and the plan reads that one registry."""
+    v = request(req, peers_path, latest, view.peers() if view is not None else None)
+    extra = via_tracker(v["hosts"], view)
     if not jobs.machines.acquire(blocking=False):       # the same lock as the start of a run: neither starts while the other holds it
         raise JobError("another plan is being made, or a run is starting; the link probe uses one port")
     try:
         busy = jobs.active_runs()
         if busy:
             raise JobError(f"run {busy[0]['run_id']} is in flight; a plan probes the links and may time the machines that run is measuring. Plan when it has ended")
-        return _decide(v, peers_path, run)
+        if view is not None:
+            sent = view.upload_own()
+            got = view.refresh()
+            if got.get("error"):
+                raise JobError(f"the tracker's registry could not be read ({got['error']}); the plan would rest on the copy of {view.reg.age_text()}. Plan when the tracker answers")
+            v["registry_note"] = "the tracker's registry" + "".join(f"; {h}: {x['profiles']} profiles sent to the tracker" for h, x in sent["hosts"].items() if x["profiles"])
+        return _decide(v, peers_path, run, extra)
     finally:
         jobs.machines.release()
 
 
-def _decide(v: dict, peers_path: str, run) -> dict:
+def _decide(v: dict, peers_path: str, run, extra=()) -> dict:
     plan_id = hashlib.sha256((json.dumps(v, sort_keys=True) + str(time.time_ns())).encode()).hexdigest()[:12]
     d = plans_dir() / plan_id
     d.mkdir(parents=True, exist_ok=True)
     argv = [operator_python(load_peers(peers_path)), "-m", "nocturne.engines.torch_tp", "plan", "--auto", "--peers", peers_path,
-            "--out", str(d)] + plan_args(v)
+            "--out", str(d)] + plan_args(v) + list(extra)
     rc, text = run(argv)
     if not (d / "plan_table.json").exists():
         shutil.rmtree(d, ignore_errors=True)

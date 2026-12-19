@@ -51,6 +51,11 @@ def load_peers(path: str = PEERS_PATH) -> dict:
     return data
 
 
+def is_operator(peer: dict) -> bool:
+    """The entry of this machine: no ssh target, and not a host behind an agent (`agent: true`)."""
+    return not peer.get("ssh") and not peer.get("agent")
+
+
 def ssh_endpoint(target: str) -> dict:
     """Host name and port that `ssh <target>` would connect to, from the ssh configuration. Opens no connection."""
     hit = _endpoints.get(target)
@@ -71,8 +76,12 @@ def ssh_endpoint(target: str) -> dict:
     return out
 
 
-def probe_one(name: str, peer: dict, timeout: float = 2.5) -> dict:
+def probe_one(name: str, peer: dict, timeout: float = 2.5, agent=None) -> dict:
+    """agent(name): the row of a host behind an agent, from the tracker (trackerview.TrackerView.agent_probe)."""
     now = time.time()
+    if peer.get("agent"):
+        return agent(name) if agent else {"ts": now, "peer": name, "ok": False, "ms": None,
+                                          "detail": "behind an agent: start the dashboard with --tracker HOST:PORT"}
     if not peer.get("ssh"):
         return {"ts": now, "peer": name, "ok": True, "ms": 0.0, "detail": "this machine"}
     ep = ssh_endpoint(str(peer["ssh"]))
@@ -90,9 +99,9 @@ def probe_one(name: str, peer: dict, timeout: float = 2.5) -> dict:
     return {"ts": now, "peer": name, "ok": False, "ms": None, "detail": f"{ep['hostname']}:{ep['port']}: {err.strerror or err}"}
 
 
-def probe_all(peers: dict) -> list[dict]:
+def probe_all(peers: dict, agent=None) -> list[dict]:
     rows: list[dict] = []
-    threads = [threading.Thread(target=lambda n=n, p=p: rows.append(probe_one(n, p))) for n, p in peers.get("peers", {}).items()]
+    threads = [threading.Thread(target=lambda n=n, p=p: rows.append(probe_one(n, p, agent=agent))) for n, p in peers.get("peers", {}).items()]
     for t in threads:
         t.start()
     for t in threads:
@@ -103,14 +112,15 @@ def probe_all(peers: dict) -> list[dict]:
 class Prober(threading.Thread):
     """Probes every peer every `interval` seconds and stores the answers."""
 
-    def __init__(self, store: Store, peers_path: str = PEERS_PATH, interval: float = 60.0, after=None):
+    def __init__(self, store: Store, peers_path: str = PEERS_PATH, interval: float = 60.0, after=None, view=None):
         super().__init__(daemon=True)
         self.store, self.peers_path, self.interval = store, peers_path, interval
+        self.view = view                # tracker mode (trackerview.TrackerView): the list is peers.yaml and the tracker's hosts
         self.after = after              # called with the rows of every round (the background enroll, regview.Enroller.tick)
         self.wake = threading.Event()
 
     def once(self) -> list[dict]:
-        rows = probe_all(load_peers(self.peers_path))
+        rows = probe_all(self.view.peers(), self.view.agent_probe) if self.view else probe_all(load_peers(self.peers_path))
         if rows:
             self.store.add_probes(rows)
         return rows
@@ -199,9 +209,10 @@ def deep_check(name: str, peer: dict, timeout: float = 90.0) -> dict:
             "seconds": time.time() - t0}
 
 
-def overview(store: Store, runs: list[dict], peers_path: str = PEERS_PATH, hours: float = 24.0, n: int = 96) -> list[dict]:
-    """One row per peer of peers.yaml: its entry, its last probe, its availability history, its join report, its runs."""
-    data = load_peers(peers_path)
+def overview(store: Store, runs: list[dict], peers_path: str = PEERS_PATH, hours: float = 24.0, n: int = 96, data: dict | None = None) -> list[dict]:
+    """One row per peer of peers.yaml: its entry, its last probe, its availability history, its join report, its runs.
+    data: the list to show in place of peers.yaml alone (tracker mode: peers.yaml and the tracker's hosts)."""
+    data = data or load_peers(peers_path)
     latest, seen, reports = store.latest(), store.seen(), join_reports()
     now = time.time()
     out = []
@@ -211,7 +222,7 @@ def overview(store: Store, runs: list[dict], peers_path: str = PEERS_PATH, hours
         series = store.series(name, now - hours * 3600)
         ok = [s for s in series if s[1]]
         out.append({
-            "name": name, "host": p.get("host"), "operator": not p.get("ssh"), "ssh": p.get("ssh"), "backend": p.get("backend"),
+            "name": name, "host": p.get("host"), "operator": is_operator(p), "agent": bool(p.get("agent")), "ssh": p.get("ssh"), "backend": p.get("backend"),
             "os": p.get("os"), "mem_gb": p.get("mem_gb"), "bind": p.get("bind"), "networks": p.get("networks") or {},
             "python": p.get("python"), "status": latest.get(name), "seen": seen.get(name),
             "uptime": (len(ok) / len(series)) if series else None, "probes": len(series),

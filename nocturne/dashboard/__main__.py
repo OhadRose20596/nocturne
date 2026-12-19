@@ -1,5 +1,6 @@
 """Start the dashboard on the operator machine.
-Usage: .venv/bin/python -m nocturne.dashboard [--port 8095] [--host 127.0.0.1] [--peers ~/.nocturne/peers.yaml] [--probe-interval 60] [--restart]"""
+Usage: .venv/bin/python -m nocturne.dashboard [--port 8095] [--host 127.0.0.1] [--peers ~/.nocturne/peers.yaml] [--probe-interval 60] [--restart]
+         [--tracker HOST:PORT]   tracker mode: the hosts and the registry of that tracker, orders with this machine's operator key (ADR-011)"""
 import argparse
 import json
 import os
@@ -64,7 +65,17 @@ def main(argv=None) -> int:
     ap.add_argument("--registry", default=None, help="the registry file the page reads and enrolls into (default ~/.nocturne/registry.sqlite)")
     ap.add_argument("--no-enroll", action="store_true", help="no background job: a host with no inventory is joined only on its button, "
                     "and the links are not probed again every 30 minutes (docs/DASHBOARD.md)")
+    ap.add_argument("--tracker", default=None, help="HOST:PORT of a tracker: the page lists its hosts beside peers.yaml, reads its registry, and sends "
+                    "joins, benchmarks, plans and runs through it. The operator key is read from ~/.nocturne/operator_keys.json by this address; "
+                    "without one the page is read only. The tracker has no sign in: security is deferred by ADR-009")
     a = ap.parse_args(argv)
+    tracker = None
+    if a.tracker:
+        from ..net.client import parse
+        try:
+            tracker = parse(a.tracker)
+        except ValueError as e:
+            ap.error(f"--tracker: {e}")
     if is_wildcard(a.host):             # every spelling of all addresses: 0.0.0.0, 0, 0x0, ::, empty
         ap.error("choose one address on purpose; this page starts processes and has no authentication (ADR-009)")
     try:
@@ -91,10 +102,21 @@ def main(argv=None) -> int:
             return 1
         srv, url = got
         print(f"[dashboard] stopped the {'running' if current else 'older'} copy (pid {pid})", flush=True)
-    app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1, registry=a.registry, background_enroll=not a.no_enroll)
+    try:
+        app = App(Store(a.state), a.peers, a.probe_interval, placement_v1=a.placement_v1, registry=a.registry, background_enroll=not a.no_enroll,
+                  tracker=tracker)
+    except RuntimeError as e:           # --registry names a file that cannot be the copy of this tracker's registry
+        print(f"[dashboard] {e}", flush=True)
+        return 1
     srv.RequestHandlerClass.app = app
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))       # a --restart from another copy: leave through atexit
     print(f"[dashboard] {url}", flush=True)
+    if app.view is not None:
+        st = app.view.status()
+        print("[dashboard] tracker mode: " + ("the tracker does not answer now; the page shows it" if not st["ok"] else
+                                              "read only, " + str(st["why_read_only"]) if st["read_only"] else
+                                              "this machine may give orders through the tracker (the operator key, ADR-011; security deferred by ADR-009)")
+              + f". Its registry is read through {st['registry']}", flush=True)
     if a.host not in ("127.0.0.1", "localhost"):
         print(f"[dashboard] listening on {a.host}: anyone on that network can start runs and edit peers.yaml. "
               "Security is deferred by ADR-009, not forgotten.", flush=True)

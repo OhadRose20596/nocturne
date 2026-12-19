@@ -7,6 +7,7 @@ shape: those rows stay in the copy. The copy holds the addresses the tracker saw
 python -m nocturne.registry mirror --tracker HOST:PORT [--upload HOST,...]"""
 import hashlib
 import os
+import threading
 import time
 
 from . import freshness
@@ -32,6 +33,7 @@ class Mirror(Registry):
         super().__init__(path)
         self.tracker, self.gap_s, self.log, self.clock = tuple(tracker), gap_s, log or (lambda *x: None), clock
         self._tr, self._t_pull, self._t_fail, self.last_error, self.not_sent = client, None, None, None, []
+        self._pulling = threading.Lock()
         have = self._meta("mirror_of")
         if have is None:
             if self.count():
@@ -66,6 +68,14 @@ class Mirror(Registry):
         if not force and ((self._t_pull is not None and now - self._t_pull < self.gap_s)
                           or (self._t_fail is not None and now - self._t_fail < BACKOFF_S)):
             return {"rows": 0, "skipped": True, "error": self.last_error}
+        if not self._pulling.acquire(blocking=force):       # another thread reads the tracker now: this read serves the copy as it is
+            return {"rows": 0, "skipped": True, "error": self.last_error}
+        try:
+            return self._pull()
+        finally:
+            self._pulling.release()
+
+    def _pull(self) -> dict:
         t0, added, short = time.time(), 0, []
         try:
             tr = self.client()
@@ -131,7 +141,7 @@ class Mirror(Registry):
 
     def put_profile(self, host: str, shape_key: str, mode: str, profile: dict, source: str = "agent", **kw) -> int:
         rid = super().put_profile(host, shape_key, mode, profile, source, **kw)
-        if kw.get("valid", True):
+        if kw.get("valid", True) and not freshness.contradictions(profile):      # a row written not valid stays here
             self._send(f"the profile of {host} for {shape_key} ({mode})", "/api/registry/profile",
                        {"host": host, "shape_key": shape_key, "mode": mode, "profile": _body(profile)})
         return rid
@@ -174,12 +184,9 @@ def is_copy(path: str) -> bool:
         return False
 
 
-def tracker_is_here(addr: str) -> bool:
-    """Is the tracker on this machine (the rule of nocturne.net.netrun.tracker_is_here, with no engine import)."""
+def is_own_address(addr: str) -> bool:
+    """Can this machine listen on the address now (the rule of nocturne.net.netrun.is_own_address, with no engine import)."""
     import socket
-    from ..net.ladder import address_kind
-    if address_kind(addr) == "loopback":
-        return True
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.bind((addr, 0))
@@ -188,6 +195,12 @@ def tracker_is_here(addr: str) -> bool:
         return False
     finally:
         s.close()
+
+
+def tracker_is_here(addr: str) -> bool:
+    """Is the tracker on this machine (the rule of nocturne.net.netrun.tracker_is_here)."""
+    from ..net.ladder import address_kind
+    return address_kind(addr) == "loopback" or is_own_address(addr)
 
 
 def open_registry(path: str | None = None, tracker: tuple | None = None, log=None) -> Registry:

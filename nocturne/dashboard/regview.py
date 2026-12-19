@@ -23,8 +23,13 @@ RETRY_S = 6 * 3600.0            # a host whose enroll was tried is not tried aga
 LINKS_EVERY_S = 30 * 60.0
 
 
-def state(peers_path: str = PEERS_PATH, path: str | None = None, now: float | None = None) -> dict:
-    """{"exists", "path", "hosts": {name: row with its badge}} for the peers of peers.yaml."""
+def state(peers_path: str = PEERS_PATH, path: str | None = None, now: float | None = None, view=None) -> dict:
+    """{"exists", "path", "hosts": {name: row with its badge}} for the peers of peers.yaml. view (tracker mode): the
+    registry is the tracker's, read through the page's copy of it, and the names are peers.yaml and the tracker's hosts."""
+    if view is not None:
+        rows = state_rows(view.reg, sorted(view.peers()["peers"]), now)
+        return {"exists": True, "path": view.registry, "source": "the tracker's registry", "pulled": getattr(view.reg, "age_text", lambda: None)(),
+                "error": getattr(view.reg, "last_error", None), "hosts": {r["host"]: dict(r, badge=badge(r)) for r in rows}}
     path = os.path.expanduser(path or DEFAULT_PATH)
     names = sorted(load_peers(peers_path)["peers"])
     if not os.path.exists(path):
@@ -73,7 +78,9 @@ class Enroller:
     """One join or benchmark at a time, as a child process of the dashboard, with its log."""
 
     def __init__(self, peers_path: str = PEERS_PATH, registry: str | None = None, background: bool = True, popen=subprocess.Popen,
-                 active_runs=jobs.active_runs, log_path: Path | None = None):
+                 active_runs=jobs.active_runs, log_path: Path | None = None, view=None):
+        self.view = view                # tracker mode: a join or a benchmark goes through the tracker, into its registry
+        registry, background = (view.registry, False) if view is not None else (registry, background)      # nothing starts by itself in tracker mode
         self.peers_path, self.registry, self.background, self.log = peers_path, registry, background, Path(log_path or LOG)
         self.popen, self.active_runs = popen, active_runs
         self.proc, self.what, self.since, self.last = None, None, None, None
@@ -99,11 +106,18 @@ class Enroller:
             if busy:
                 raise jobs.JobError(f"run {busy[0]['run_id']} is in flight; an enroll times the machines that run is measuring. Enroll when it has ended")
             peers = load_peers(self.peers_path)
-            if not links and host not in peers["peers"]:
+            known = self.view.peers()["peers"] if self.view is not None else peers["peers"]
+            if not links and host not in known:
                 raise jobs.JobError("no such peer")
+            via = []
+            if self.view is not None and not links:
+                if known[host].get("agent") and not self.view.can_order():
+                    raise jobs.JobError(f"{host} is behind an agent, and this page is read only: " + str(self.view.status()["why_read_only"]))
+                if known[host].get("agent") or self.view.can_order():      # an ssh host too: its links to the agent hosts go through the tracker
+                    via = ["--tracker", self.view.text]
             argv = [jobs.operator_python(peers), "-u", "-m", "nocturne.registry"] + (["--registry", self.registry] if self.registry else []) \
-                + (["bench", "--peers", self.peers_path, host, "--budget-s", str(budget_s)] if bench and not links else
-                   ["enroll", "--peers", self.peers_path] + (["--refresh-links"] if links else [host]))
+                + (["bench", "--peers", self.peers_path, host, "--budget-s", str(budget_s)] + via if bench and not links else
+                   ["enroll", "--peers", self.peers_path] + (["--refresh-links"] if links else [host] + via))
             self.log.parent.mkdir(parents=True, exist_ok=True)
             with self.log.open("w") as f:
                 self.proc = self.popen(argv, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)

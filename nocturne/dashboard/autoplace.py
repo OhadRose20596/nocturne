@@ -15,7 +15,7 @@ from ..placement.auto import NAMES, Candidate, choose
 from ..placement.budget import CUDA_SHARE, DEVICE, MPS_MARGIN_GB, machine_budget  # noqa: F401
 from ..placement.check import MARK
 from .jobs import ROOT, JobError, operator_python
-from .peers import PEERS_PATH, load_peers
+from .peers import PEERS_PATH, is_operator, load_peers
 from .runs import model_name
 
 MODELS = Path.home() / "models"
@@ -36,14 +36,16 @@ def local_models(root: Path = MODELS) -> list[dict]:
     return out
 
 
-def machines(peers_path: str = PEERS_PATH, latest: dict | None = None) -> list[dict]:
-    """The peers as placement sees them. The operator comes first: it holds the model files, so it coordinates."""
+def machines(peers_path: str = PEERS_PATH, latest: dict | None = None, data: dict | None = None) -> list[dict]:
+    """The peers as placement sees them. The operator comes first: it holds the model files, so it coordinates.
+    data: the list in place of peers.yaml alone (tracker mode). A host behind an agent is reachable when its agent is online."""
     out = []
-    for name, p in load_peers(peers_path)["peers"].items():
+    for name, p in (data or load_peers(peers_path))["peers"].items():
         gb, why = machine_budget(p)
         st = (latest or {}).get(name)
         out.append({"name": name, "device": DEVICE.get(str(p.get("backend")), "cpu"), "budget_gb": gb, "budget_note": why,
-                    "operator": not p.get("ssh"), "reachable": bool(st and st["ok"]) or not p.get("ssh")})
+                    "operator": is_operator(p), "agent": bool(p.get("agent")), "reach": "agent" if p.get("agent") else "ssh on the LAN" if p.get("ssh") else "this machine",
+                    "reachable": bool(st and st["ok"]) or is_operator(p)})
     return sorted(out, key=lambda m: not m["operator"])
 
 

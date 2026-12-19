@@ -65,7 +65,7 @@ def placements() -> list[dict]:
     return sorted(rows, key=lambda p: p["mtime"], reverse=True)
 
 
-def save_placement(name: str, text: str, peers_path: str = PEERS_PATH) -> dict:
+def save_placement(name: str, text: str, peers_path: str = PEERS_PATH, known: set | None = None) -> dict:
     if not NAME_OK.fullmatch(name or ""):
         raise JobError("the name takes letters, digits, dot, underscore and dash only")
     try:
@@ -74,9 +74,9 @@ def save_placement(name: str, text: str, peers_path: str = PEERS_PATH) -> dict:
         assert y["model"]
     except Exception as e:      # noqa: BLE001
         raise JobError(f"not a placement (it needs `model` and `stages` with `ranks`): {type(e).__name__}: {e}") from e
-    unknown = sorted(hosts - set(load_peers(peers_path)["peers"]))
+    unknown = sorted(hosts - (known if known is not None else set(load_peers(peers_path)["peers"])))
     if unknown:
-        raise JobError(f"hosts not in peers.yaml: {', '.join(unknown)}")
+        raise JobError(f"hosts not in peers.yaml{' and not at the tracker' if known is not None else ''}: {', '.join(unknown)}")
     d = SESSION_DIR / "placements"
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"{name}.yaml"
@@ -114,18 +114,53 @@ def active_runs() -> list[dict]:
         if len(parts) < 3 or not is_operator(parts[2]):
             continue
         cmd = parts[2]
-        out.append({"pid": int(parts[0]), "elapsed_s": _seconds(parts[1]), "run_id": _arg(cmd, "--run-id"),
+        out.append({"pid": int(parts[0]), "elapsed_s": _seconds(parts[1]), "run_id": _arg(cmd, "--run-id"), "cmd": cmd,
                     "session_dir": _arg(cmd, "--session-dir", "experiments/session6_hybrid"), "placement": _arg(cmd, "--placement"),
                     "subset": int(_arg(cmd, "--subset", 8)), "long": int(_arg(cmd, "--long", 1)),
                     "prompts_file": _arg(cmd, "--prompts-file")})
     return out
 
 
-def live(store: Store | None = None) -> list[dict]:
-    """Every run in flight with its progress, read from the coordinator log the operator writes."""
+def proc_cwd(pid: int) -> Path | None:
+    """The working folder of a process of this machine (lsof). None when it cannot be read."""
+    try:
+        r = subprocess.run(["lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    name = next((line[1:] for line in r.stdout.splitlines() if line.startswith("n/")), None)
+    return Path(name) if name else None
+
+
+PHASES = tuple((re.compile(rx), name) for rx, name in (
+    (r"\[run\] (run card|compute in the inference window|Compute on the critical|Frames checked|timeline|observation|vs |frames per)"
+     r"|\[net\] (\d+ run files|every link was|router of|[cd][\d.]+\s)", "writing the record"),
+    (r"\[hybrid\] (request|done) |\[run\] \S+: \d+ tokens|\[run\] warm-up", "generating"),
+    (r"\[hybrid\] all \d+ ranks ready", "ranks ready"),
+    (r"\[net\] all \d+ link ends are on their final path", "links on their final path"),
+    (r"\[hybrid\] \S+ loaded", "loading the model"),
+    (r"\[ship\] (need|progress)", "shipping weights"),
+    (r"\[probe\]|\[net\] link ", "connecting the hosts"),
+    (r"\[ship\] manifests", "hashing the weights"),
+    (r"\[map\]|\[net\] (port mapping|listening)", "opening ports"),
+    (r"\[plan\]|\[run\] --auto|\[registry\]", "planning")))
+
+
+def phase_of(lines: list) -> str:
+    """Where a run is, from its log: the phase of the newest line that names one. Pure."""
+    for line in reversed(lines):
+        for rx, name in PHASES:
+            if rx.search(line):
+                return name
+    return "starting"
+
+
+def live(store: Store | None = None, cwd_of=proc_cwd) -> list[dict]:
+    """Every run in flight with its progress, read from the coordinator log the operator writes. The log is looked for
+    in the folder the operator process runs in: a run started from another checkout is followed too."""
     out = []
     for a in active_runs():
-        run_dir = (ROOT / a["session_dir"] / "runs" / str(a["run_id"]))
+        root = cwd_of(a["pid"]) if cwd_of else None
+        run_dir = ((root if root and (root / a["session_dir"]).is_dir() else ROOT) / a["session_dir"] / "runs" / str(a["run_id"]))
         job = store.job(a["run_id"]) if store and a["run_id"] else None
         total = a["subset"] + a["long"]
         try:
@@ -145,7 +180,7 @@ def live(store: Store | None = None) -> list[dict]:
         done = [m for m in done if m]
         out.append({**a, "session": Path(a["session_dir"]).name, "prompts_total": total, "prompts_done": len(done),
                     "tokens_done": sum(int(m.group(2)) for m in done), "log": lines[-40:], "from_dashboard": bool(job),
-                    "ship": ship_progress(lines),
+                    "ship": ship_progress(lines), "phase": phase_of(lines), "net": "--tracker" in a.get("cmd", ""),
                     "estimate": (job or {}).get("params", {}).get("estimate")})
     return out
 
@@ -199,15 +234,17 @@ def estimate(pl: dict, spec: dict, runs: list[dict]) -> dict:
 
 def operator_python(peers: dict) -> str:
     for p in peers.get("peers", {}).values():
-        if not p.get("ssh") and p.get("python"):
+        if not p.get("ssh") and not p.get("agent") and p.get("python"):
             return os.path.expanduser(str(p["python"]))
     return sys.executable
 
 
-def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) -> dict:
+def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, view=None) -> dict:
     """Validate a launch request and turn it into the command, the run id and the prompt list. Starts nothing.
     `placement`: a placement file. `plan`: a plan of the partition planner (planner.py); the run then plans by itself
-    (hybrid_run --auto) from the same request and link numbers, and records its prediction."""
+    (hybrid_run --auto) from the same request and link numbers, and records its prediction.
+    view (tracker mode): the hosts may be the tracker's, the registry is the tracker's, and a run with a host behind an
+    agent is a net mode run (hybrid_run --tracker)."""
     plan = None
     if params.get("plan"):
         from . import planner
@@ -226,12 +263,17 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) 
     if (SESSION_DIR / "runs" / run_id).exists():
         raise JobError(f"run id {run_id} exists; run ids are never reused")
     peers = load_peers(peers_path)
-    missing = [h for h in pl["hosts"] if h not in peers["peers"]]
+    known = view.peers()["peers"] if view is not None else peers["peers"]
+    missing = [h for h in pl["hosts"] if h not in known]
     if missing:
-        raise JobError(f"hosts not in peers.yaml: {', '.join(missing)}")
+        raise JobError(f"hosts not in peers.yaml{' and not at the tracker' if view is not None else ''}: {', '.join(missing)}")
+    behind = [h for h in pl["hosts"] if known[h].get("agent")]
+    if behind and view is None:
+        raise JobError(f"{', '.join(behind)}: behind an agent. Start the dashboard with --tracker HOST:PORT to run with such a host")
+    from . import planner
     source = ["--auto"] + planner.plan_args(plan["request"], plan["links"]) if plan else ["--placement", pl["file"]]
     argv = [operator_python(peers), "-m", "nocturne.dashboard.launch_run"] + source + [
-        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path]
+        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path] + planner.via_tracker(pl["hosts"], view)
     if params.get("timeline", True):
         argv.append("--timeline")
     if not params.get("ship_weights", True):
@@ -255,23 +297,23 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None) 
             raise JobError("the prompt counts or token counts are out of range")
         for k, v in vals.items():
             argv += [f"--{k}", str(v)]
-    return {"argv": argv, "run_id": run_id, "placement": pl, "prompts": prompts}
+    return {"argv": argv, "run_id": run_id, "placement": pl, "prompts": prompts, "net": bool(behind)}
 
 
-def launch(params: dict, store: Store, runs: list[dict], peers_path: str = PEERS_PATH) -> dict:
+def launch(params: dict, store: Store, runs: list[dict], peers_path: str = PEERS_PATH, view=None) -> dict:
     if not machines.acquire(blocking=False):
         raise JobError("a plan is being made: it probes the links and may time the machines this run would use. Start the run when the plan is there")
     try:
-        return _launch(params, store, runs, peers_path)
+        return _launch(params, store, runs, peers_path, view)
     finally:
         machines.release()
 
 
-def _launch(params: dict, store: Store, runs: list[dict], peers_path: str) -> dict:
+def _launch(params: dict, store: Store, runs: list[dict], peers_path: str, view=None) -> dict:
     busy = active_runs()
     if busy:
         raise JobError(f"run {busy[0]['run_id']} is in flight (pid {busy[0]['pid']}); one run at a time, the ranks share ports")
-    b = build(params, peers_path)
+    b = build(params, peers_path, view=view) if view is not None else build(params, peers_path)
     if not Path(b["argv"][0]).exists():
         raise JobError(f"the engine python {b['argv'][0]} does not exist (peers.yaml, `python` of the operator peer)")
     JOBS.mkdir(parents=True, exist_ok=True)
@@ -285,7 +327,7 @@ def _launch(params: dict, store: Store, runs: list[dict], peers_path: str) -> di
     store.add_job(b["run_id"], SESSION, b["placement"]["file"], proc.pid,
                   {**{k: params.get(k) for k in ("mode", "subset", "tokens", "long", "fixed", "max_tokens", "timeline", "ship_weights")},
                    "prompts": len(b["prompts"] or []), "estimate": est}, str(log))
-    return {"run_id": b["run_id"], "session": SESSION, "pid": proc.pid, "estimate": est}
+    return {"run_id": b["run_id"], "session": SESSION, "pid": proc.pid, "estimate": est, "net": b["net"]}
 
 
 def stop(run_id: str) -> dict:
