@@ -34,6 +34,7 @@ class Mirror(Registry):
         self.tracker, self.gap_s, self.log, self.clock = tuple(tracker), gap_s, log or (lambda *x: None), clock
         self._tr, self._t_pull, self._t_fail, self.last_error, self.not_sent = client, None, None, None, []
         self._pulling = threading.Lock()
+        self.ask: set = set()           # hosts to read beside those the tracker lists: one with link rows only is not in its list
         have = self._meta("mirror_of")
         if have is None:
             if self.count():
@@ -83,7 +84,7 @@ class Mirror(Registry):
             db = self._db()
             try:
                 seen = {r[0] for r in db.execute("SELECT DISTINCT host FROM rows")}
-                for h in sorted(set(names) | {CATALOG}):
+                for h in sorted(set(names) | seen | self.ask | {CATALOG}):
                     limit = NEXT if h in seen else FIRST
                     while True:
                         rows = tr.call("GET", f"/api/registry/history/{h}", params={"limit": limit})["rows"]

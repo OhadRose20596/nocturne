@@ -46,6 +46,21 @@ def test_the_copy_reads_what_the_tracker_holds_and_later_only_the_new_rows(tt, c
     assert copy.host_profiles("lior")[("shapeB", "default")]["decode_ms"] == 50.0
 
 
+def test_a_host_with_link_rows_only_is_read_when_the_copy_asks_for_it(tt, copy):
+    there = tt.st.reg
+    there.put_host(LIOR, source="agent@84.0.0.9")
+    there.put_link("m5", "lior", {"rtt_ms": 23.0, "mb_per_s": 4.0, "time": 1000.0}, path="reverse")     # m5 has no inventory at the tracker
+    copy.pull(force=True)
+    assert copy.get_links(["m5", "lior"], by_path=True) == {}
+    copy.ask.add("m5")
+    copy.pull(force=True)
+    assert copy.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]["reverse"]["rtt_ms"] == 23.0
+    there.put_link("m5", "lior", {"rtt_ms": 60.0, "mb_per_s": 1.0, "time": 1001.0}, path="relay")
+    fresh = Mirror(copy.path, copy.tracker, gap_s=0.0)                       # a host the copy already holds is asked for again
+    fresh.pull(force=True)
+    assert sorted(fresh.get_links(["m5", "lior"], by_path=True)["m5 -> lior"]) == ["relay", "reverse"]
+
+
 def test_a_row_the_tracker_marked_not_valid_is_not_read_from_the_copy(tt, copy):
     tt.st.reg.put_profile("lior", "shapeA", "default", PROFILE)
     tt.st.reg.put_profile("lior", "shapeA", "default", dict(PROFILE, decode_ms=99.0), valid=False, note="contradicts itself")
