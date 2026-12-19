@@ -74,7 +74,7 @@ def panel(ax, table, name, one_label, loop_label, s1_path, legend):
         if o["model"] != name or o["exchange_ms"] is None:
             continue
         kind = "TP2" if o["label"].startswith(("TP2", "the same")) else "PP"
-        awake = "awake" in o["label"] or "locked" in o["label"]
+        awake = any(k in o["label"] for k in ("awake", "locked", "warmer"))
         points.append({"label": o["label"], "x_ms": o["exchange_ms"], "step_ms": o["step_ms"], "min": o["step_min"], "max": o["step_max"], "kind": kind, "awake": awake,
                        "model_ms": round((tp_flat if awake else tp_ours)(o["exchange_ms"]), 1) if kind == "TP2" else None})
     model["points"] = points
@@ -99,7 +99,7 @@ def panel(ax, table, name, one_label, loop_label, s1_path, legend):
     for x, nm in NAMED:
         ax.axvline(x, color=palette.GRID, lw=0.8, zorder=0)
         ax.text(x, 0.985, nm, transform=ax.get_xaxis_transform(), rotation=90, va="top", ha="right", fontsize=7, color=palette.TEXT_2)
-    ax.set_xlim(xs[0], xs[-1]); ax.set_ylim(w / 5, w * 25)
+    ax.set_xlim(xs[0], xs[-1]); ax.set_ylim(w / 5, max([w * 25] + [1.5 * q["step_ms"] for q in points]))
     ax.set_ylabel("decode step, ms per token (log scale)")
     ax.set_title(f"{name} bf16, two equal devices of the M5's class. Open rings: where each TP2 line crosses one machine", loc="left", fontsize=9)
     ax.grid(True, which="major", color=palette.GRID, lw=0.6)

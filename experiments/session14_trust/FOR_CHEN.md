@@ -73,7 +73,7 @@ What it does not show.
 - The comparison with the runs at home is loose: another day, the M5 on power there, and another third host.
 - Security is still deferred (ADR-009). The tracker's port was open to the internet for the day.
 
-## Work against latency (session 14 part 6, 2026-12-19, at Lior's home)
+## Work against latency (session 14 part 6, 2026-12-19, at Lior's home, and between the homes in the afternoon)
 
 The question: data centres prefer TP, yet in our runs every device spends more compute seconds per token in TP than in PP. Is the measurement wrong, or does the extra come from our setting?
 
@@ -87,7 +87,7 @@ The question: data centres prefer TP, yet in our runs every device spends more c
 
 1. TP needs more device seconds here because a device computes 57 small pieces per token with a wait of 4 to 20 ms between them, and after a wait of 1 to 10 ms its GPU has dropped its clock, so the next piece takes 3 to 5 times longer.
 2. This is measured with no network at all: on the M5 the clock falls from 1620 to 338 MHz, on Lior's RTX 2000 Ada from about 2000 to 210 MHz, and a piece that takes 1.3 ms back to back takes 4 ms after a wait.
-3. It is our setting and not TP: with no wait (TP2 on one M5) the work is 1.09 W, and when the laptop's GPU clock was locked its compute in a real TP2 run fell from 151 to 51 ms per token.
+3. It is our setting and not TP: with no wait (TP2 on one M5) the work is 1.09 W, and when both devices were kept awake in real TP2 runs (the laptop's GPU clock locked, a warmer process beside the engine on the M5) the device seconds per token fell by half, from 323 to 152 ms.
 4. On a fast link the extra goes away, because the wait is shorter than the time the clock takes to drop; the model puts the point where TP2 beats one machine at 0.33 ms per exchange for our engine and at 0.70 ms with the devices kept awake.
 5. A data centre sits a hundred times below that point, so there TP gives the same work in about half the time on two devices; on home Wi-Fi the link alone is more than half of the step, so the pipeline stays the right split for us.
 
@@ -121,6 +121,20 @@ Qwen2.5 1.5B bf16, today, the M5 and Lior's laptop (RTX 2000 Ada) on his Wi-Fi, 
 - TP on one machine is close to W (1.09). TP over Wi-Fi needs 2.75 to 6.5 W. The extra grows with the wait, not with TP.
 - One run with the clock locked: the laptop's compute went from 151 to 51 ms per token, the step from 430 to 303 ms, the tokens identical. The M5's compute stayed at 93 ms, because nothing kept the M5 awake in that run.
 
+The same pair in the afternoon, with the M5 back at Ohad's home: every message goes through the relay at Ohad's home and the internet, and one all-reduce waits 24 to 29 ms. Four states, no engine change. The laptop is kept awake by a locked GPU clock, the M5 by a separate process that issues tiny kernels all the time (0.24 of one CPU core):
+
+| configuration | runs | pieces per device per token | latency per token, ms | against one machine | device seconds per token, ms | against one machine |
+|---|---|---|---|---|---|---|
+| TP2, plain | 2 | 57 | 1840.1 | 49.3 | 323.2 | 8.66 |
+| TP2, the M5 kept awake | 1 | 57 | 1828.6 | 49.0 | 255.8 | 6.86 |
+| TP2, the laptop kept awake | 2 | 57 | 1780.9 | 47.8 | 234.4 | 6.28 |
+| TP2, both kept awake | 2 | 57 | 1616.1 | 43.3 | 152.1 | 4.08 |
+
+- Each device answers to its own fix. Per decode step the M5 computes 34 to 38 ms with the warmer and 75 to 129 ms without it (27 ms is the same work back to back). The laptop computes 109 to 122 ms with the lock and 214 to 217 ms without it.
+- Both together halve the work, and the latency moves by 12 percent only: on this link a step is 1.6 to 1.8 s and the devices compute 0.15 to 0.35 s of it.
+- The laptop stays at 3.6 to 4 times its back to back time even with the clock locked. The rest is on its host side (the time to issue the kernels after a wait), and nothing we ran removes that part.
+- All eight runs give identical tokens.
+
 **The wait test (no network).** One slice of one layer, 500 pieces, a wait between pieces. Factor of the median piece against back to back:
 
 | device | slice | back to back | wait 1 ms | 5 ms | 20 ms | with tiny kernels during the wait |
@@ -147,12 +161,13 @@ A host thread that spins in place of sleeping removes the slowdown on the M5 onl
 
 - Measured inputs: the step of one machine (124 ms), 57 all-reduces per token, the back to back piece (1.30 ms), the slowdown curve of the wait test, the fixed work around an all-reduce (0.18 ms, from rung 1), every point.
 - Assumed: two equal devices of the M5's class; the wait before a piece equals the time of one exchange; a data centre engine does the work W with no host copy and no gap; PP2 pays two hops and 2 ms per token.
-- The model against the runs: rung 5 within 1 percent (502 against 502 ms). Rung 3 and the run between homes are 15 to 18 percent above the line; their second device is the Air, which is slower than the M5. Today's 1.5B run is 18 percent above its line; the laptop's pieces slowed more in the run than in the wait test.
+- The model against the runs: rung 5 within 1 percent (502 against 502 ms). The afternoon runs at 26 ms per exchange: both kept awake 1570 ms against 1522 on the kept awake line, plain 1798 against 1627. Rung 3 and the run between homes are 15 to 18 percent above the line; their second device is the Air, which is slower than the M5. Today's 1.5B run is 18 percent above its line; the laptop's pieces slowed more in the run than in the wait test.
 - For the 1.5B model our engine never beats one machine, on any link: 57 pieces of 0.47 ms and the fixed work already cost more than the 37 ms of one machine. A half slice of a small layer costs more than half a layer.
 - The crossing was not seen on real hardware. No cable and no second GPU in one machine were at hand.
 
 **What is not shown.**
 
-- The pair of two CUDA laptops (rung 4) was not run. The second laptop has no shell access and cannot be dialed, and the coordinator must sit on the first rank's host.
-- TP2 with both devices kept awake, and TP2 of the 7B model on this pair, were not run: the home's power fell at about 12:25 and its Wi-Fi did not hold after that. The locked clock result is one run.
+- The pair of two CUDA laptops (rung 4) gave no tokens. The second laptop has no shell access and cannot be dialed, and the coordinator must sit on a host the operator reaches. In the afternoon the pair was tried behind one layer on the M5: the two laptops connected on Lior's LAN, the weights arrived, and then the GPU of the second laptop failed inside WSL after that laptop had slept.
+- TP2 with both devices kept awake was not run on Lior's Wi-Fi alone: the home's power fell at about 12:25 and its Wi-Fi did not hold after that. The locked clock result on that link is one run. The four states exist only on the longer link between the homes.
+- TP2 of the 7B model on this pair was not run.
 - Why the host on the NVIDIA laptops takes longer to issue kernels after a wait, even with the clock locked (0.5 against 1.1 ms), is not found.
