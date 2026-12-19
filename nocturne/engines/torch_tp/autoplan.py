@@ -309,10 +309,10 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
     reg, check, who, t_inputs = None, None, None, time.time()
     steps = list(steps or ["lan"])
     if not fresh and not (profiles_file and links_file):          # the registry: profile at join, decide at request (section 13)
-        from ...registry.store import DEFAULT_PATH, Registry
         from ...registry import checks as check_rules
+        from ...registry.mirror import open_registry
         from . import regplan
-        reg = Registry(registry or DEFAULT_PATH)
+        reg = open_registry(registry, tracker, log)         # a tracker on another machine: its registry, through the copy (ADR-011)
         who = (check_io or {}).get("who") or (regplan.operator_who(tracker) if tracker is not None else None)
         if checks:
             check = regplan.request_checks(hosts, peers, reg, requester, steps, log, tracker=tracker, peers_path=peers_path,

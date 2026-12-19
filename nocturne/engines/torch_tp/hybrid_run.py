@@ -868,8 +868,9 @@ def _main(argv, guard: dict) -> int:
             rec["timeline"] = {"error": f"{type(e).__name__}: {e}"}
             log(traceback.format_exc())
         try:                        # the registry keeps what the run measured per host (docs/PLANNER.md section 13.2)
+            from ...registry.mirror import observation_path
             from . import regplan
-            wrote = regplan.write_observation(rec, a.registry)
+            wrote = regplan.write_observation(rec, observation_path(a.registry, a.tracker))
             if wrote:
                 rec["observation"] = wrote
                 log("[run] observation to the registry: " + ", ".join(f"{h} {v:.2f} ms per layer" for h, v in wrote["hosts"].items()))
