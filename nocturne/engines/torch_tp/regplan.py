@@ -222,9 +222,9 @@ def registry_profiles(reg, hosts: list, devices: dict, shape: dict, model: str, 
                     raise RuntimeError(f"host {h} has no record for the shape {key} on {devices[h]} and nothing to estimate it from ({reason}): "
                                        f"enroll it (python -m nocturne.registry enroll {h}), or plan with --fresh") from why
                 log(f"[plan] {h}: no record and no estimate ({reason}); measuring now")
-                raw[h] = measure(h)
-                reg.put_profile(h, key, catalog.DEFAULT_MODE, {k: v for k, v in raw[h].items() if k != "cache"}, source="request")
-                src[h] = measured_source(raw[h], now, f"no record and no estimate: {reason}")
+                kept = lambda p: reg.put_profile(h, key, catalog.DEFAULT_MODE, {k: v for k, v in p.items() if k != "cache"}, source="request")    # noqa: E731
+                raw[h], again = valid_measurement(h, measure(h), lambda: measure(h, again=True), log, kept)
+                src[h] = measured_source(raw[h], now, f"no record and no estimate: {reason}" + (f"; {again}" if again else ""))
             else:
                 g = est.gate(est.leave_one_out(recorded, summ), family=est.shape_family(shape))      # by the check of shapes of its kind
                 raw[h] = dict(e, time=now)
@@ -280,6 +280,55 @@ def file_link_sources(links: dict, file: str, steps, now: float) -> dict:
             src["unverified"] = src.get("unverified", []) + ["the time it was measured"]
         out[k] = src
     return out
+
+
+def valid_measurement(h: str, first: dict, again, log=print, keep=None) -> tuple:
+    """(the profile a plan may use, what happened before it or None). A profile measured for a plan is held to the rule
+    every stored record is held to (freshness.contradictions) before it prices anything. One that contradicts itself is
+    measured once more by again(), which does not read the cache. A second contradiction ends the plan with its reason.
+    keep(profile) stores each measurement: the registry writes a contradicting one not valid, with the reason."""
+    if keep:
+        keep(first)
+    why = freshness.contradictions(first)
+    if not why:
+        return first, None
+    log(f"[plan] {h}: the profile measured now contradicts itself ({'; '.join(why)}); measuring once more, without the cache")
+    second = again()
+    if keep:
+        keep(second)
+    why2 = freshness.contradictions(second)
+    if why2:
+        raise RuntimeError(f"host {h}: two measurements of its profile contradict themselves ({'; '.join(why2)}), so the plan has no layer time "
+                           f"for it. Something else ran on it, or the layers did not fit its memory. Free the host and plan again, or leave it out")
+    return second, "a first measurement contradicted itself (" + "; ".join(why) + ") and the host was measured again"
+
+
+def valid_measured(profiles: dict, modes: dict, again, log=print) -> tuple:
+    """What `measure_profiles` gave, held to the same rule: ({host: profile, or {mode: profile}}, {host: [what was not used]}).
+    modes: {host: [mode, ...]} for the hosts measured in several modes; the first is the default one. A default mode
+    that contradicts itself is measured once more (again(host): no cache); a second contradiction ends the plan.
+    Another mode that contradicts itself is left out of the search."""
+    out, said = {}, {}
+    for h, p in profiles.items():
+        if h not in modes:
+            out[h], note = valid_measurement(h, p, lambda h=h: again(h), log)
+            if note:
+                said[h] = [note]
+            continue
+        first = modes[h][0]
+        if freshness.contradictions(p[first]):
+            log(f"[plan] {h}: the profile measured now contradicts itself ({'; '.join(freshness.contradictions(p[first]))}); measuring once more, without the cache")
+            said[h] = ["a first measurement contradicted itself and the host was measured again"]
+            p = again(h)
+            if freshness.contradictions(p[first]):
+                raise RuntimeError(f"host {h}: two measurements of its profile contradict themselves ({'; '.join(freshness.contradictions(p[first]))}), so the "
+                                   f"plan has no layer time for it. Something else ran on it, or the layers did not fit its memory. Free the host and plan again, or leave it out")
+        bad = {m: freshness.contradictions(x) for m, x in p.items() if m != first and freshness.contradictions(x)}
+        for m, why in bad.items():
+            said.setdefault(h, []).append(f"the profile of the mode {m[0]}{' resident' if m[1] else ''} contradicts itself ({'; '.join(why)}) and is not used")
+            log(f"[plan] {h}: {said[h][-1]}")
+        out[h] = {m: x for m, x in p.items() if m not in bad}
+    return out, said
 
 
 def measured_source(profile: dict, now: float, why: str | None = None) -> dict:

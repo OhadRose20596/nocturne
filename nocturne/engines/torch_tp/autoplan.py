@@ -353,7 +353,7 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                             for h in hosts}
     elif reg is not None:
 
-        def measure_now(h):             # a host with nothing in the registry: as --fresh, for this host alone
+        def measure_now(h, again=False):        # a host with nothing in the registry: as --fresh, for this host alone. again: not from the cache
             if known[h].get("agent"):
                 if tracker is None:
                     raise RuntimeError(f"host {h} is behind an agent and has no record for this shape: give --tracker HOST:PORT so its agent can be asked")
@@ -362,20 +362,26 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
                 enroll.enroll_agent(Tracker(*tracker), reg, h, log, only={prof.shape_key(shape)}, peer=known[h])
                 got = reg.host_profiles(h).get((prof.shape_key(shape), "default"))
                 if got is None:
-                    raise RuntimeError(f"the agent of {h} gave no profile")
+                    raise RuntimeError(f"the agent of {h} gave no profile the registry reads (one that contradicts itself is written not valid: "
+                                       f"python -m nocturne.registry state)")
                 return got
-            return measure_profiles([h], peers, shape, devices, reprofile, log)[h]
+            return measure_profiles([h], peers, shape, devices, reprofile or again, log)[h]
 
         # --no-checks plans from the registry alone (hosts that are off, a backtest): a missing record ends the plan, nothing is measured
         raw_profiles, by_mode, sources["hosts"] = regplan.registry_profiles(reg, hosts, devices, shape, model, now, modes,
                                                                             measure_now if checks else None, log, peers=peers)
     else:
         want = {h: host_modes(dims, shape["dtype"]) for h in hosts if shared_ram(devices[h])} if modes else {}
-        raw_profiles = measure_profiles(hosts, peers, shape, devices, reprofile, log, modes=want)
+        from . import regplan
+        raw_profiles, refused = regplan.valid_measured(       # what was measured now, or read from the cache, is held to the rule of the stored records
+            measure_profiles(hosts, peers, shape, devices, reprofile, log, modes=want), want,
+            lambda h: measure_profiles([h], peers, shape, devices, True, log, modes={h: want[h]} if h in want else None)[h], log)
         by_mode = {h: raw_profiles[h] for h in want}
         raw_profiles = {h: (p[want[h][0]] if h in want else p) for h, p in raw_profiles.items()}
-        from . import regplan
         sources["hosts"] = {h: regplan.measured_source(raw_profiles[h], now) for h in hosts}      # a cache hit is said as one, with its age
+        for h, lines in refused.items():
+            sources["hosts"][h]["not_used"] = lines
+            notes.append(f"{h}: " + "; ".join(lines) + ".")
         _keep_fresh(registry, raw_profiles, by_mode, shape, model, log)
     if links_file:
         lj = json.loads(Path(links_file).read_text())
