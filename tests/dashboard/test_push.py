@@ -276,6 +276,52 @@ def test_the_page_script_says_what_guests_see_and_asks_before_it_shows_a_run():
     assert "trackerNote(tk, tkPush)" in js and "trackerNote(md.tracker, md.push)" in js and "tokens per second so far" in js
 
 
+# ---- what the mutation check of part 7 left alive (experiments/session14_trust/VERIFY_DASHBOARD.md) ----------------------
+def test_a_shipping_row_of_the_live_line_keeps_its_fixed_fields_only():
+    row = dict(ROW, ship=[dict(ROW["ship"][0], peer="84.1.2.3:50076", path="/Users/somebody/w")])
+    assert push.live_line(row)["ship"] == ROW["ship"] and "84.1.2.3" not in str(push.live_line(row))
+
+
+def test_a_page_that_is_a_link_to_another_file_is_not_sent(env):
+    secret = env["tmp"] / "notes.html"
+    secret.write_text("<p>not a page of the run</p>")
+    (env["run"] / "timeline.html").unlink()
+    (env["run"] / "timeline.html").symlink_to(secret)
+    got = env["make"]().publish_run("sess", "A_r1")
+    assert got["pages"] == ["run_card.html"] and rows(env) == {"A_r1": ["run_card.html"]}
+
+
+def test_a_run_that_flies_again_does_not_wait_to_be_published_as_ended(env):
+    p = env["make"]()
+    p.view.can_order = lambda: False                    # nothing is sent in this test: only what waits is looked at
+    env["flying"].append(dict(ROW))
+    p.tick()
+    env["flying"].clear()
+    p.tick()
+    assert ("sess", "A_r1") in p.pending
+    env["flying"].append(dict(ROW))
+    p.tick()
+    assert p.pending == {} and p.flying == {("sess", "A_r1")}
+
+
+def test_the_list_of_what_this_machine_published_leaves_out_the_trackers_own_runs(env):
+    class Client:
+        def call(self, method, path, **kw):
+            return {"runs": [{"session": "sess", "run_id": "A_r1", "pages": ["run_card.html"], "pushed": True},
+                             {"session": "local", "run_id": "L_r1", "pages": ["run_card.html", "timeline.html"]}]}     # a run of the tracker host's own folder
+    p = env["make"]()
+    p.view.client = lambda: Client()
+    assert p.published() == {"sess/A_r1": ["run_card.html"]}
+
+
+def test_the_command_line_sends_nothing_from_a_machine_the_tracker_does_not_take_as_its_operator(env, monkeypatch, capsys):
+    monkeypatch.setattr(push, "RunIndex", lambda: RunIndex(env["tmp"] / "experiments"))
+    monkeypatch.setattr(push._View, "can_order", lambda self: False)
+    assert push.main(["--tracker", f"127.0.0.1:{env['tt'].port}", str(env["run"])]) == 1
+    out = capsys.readouterr()
+    assert "holds no operator key" in out.err and "on the tracker's page" not in out.out and rows(env) == {}
+
+
 # ---- review of part 7, M4: a page that holds text of its run stays here, and one that cannot be checked waits for the operator ----
 def test_m4_a_page_that_holds_a_text_of_its_run_is_not_sent(env):
     quote = TEXT.format(i=json.loads((env["run"] / "record.json").read_text())["prompts"][0]["id"], run_id="A_r1")
@@ -292,6 +338,8 @@ def test_m4_a_page_that_holds_a_text_of_its_run_is_not_sent(env):
         guest(env, "/view/sess/A_r1/timeline.html").raise_for_status()
     assert p.publish_run("sess", "A_r1")["held"] == {"timeline.html": push.HOLDS}           # asked for by name: still not sent
     assert push.holds_text("<p>a &lt;b&gt; text of the run, long enough</p>", {"a <b> text of the run, long enough"})
+    assert push.holds_text(json.dumps({"p": 'say "hi" to the run, long enough'}), {'say "hi" to the run, long enough'})      # as JSON writes it
+    assert not push.holds_text("<p>another text, long enough</p>", {"a text of the run, long enough"})
 
 
 def test_m4_a_run_whose_prompt_texts_are_not_here_shows_its_row_and_its_pages_wait_for_the_operator(env):

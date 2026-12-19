@@ -899,3 +899,39 @@ def test_d1b5_the_planner_measures_again_where_the_record_contradicts_itself(tmp
     assert measured == ["gtx"] and src["gtx"]["source"] == "fresh" and raw["gtx"]["kinds"][0]["decode_ms"] == pytest.approx(3 * bad["kinds"][0]["decode_ms"])
     with pytest.raises(RuntimeError, match="gtx has no record for the shape"):               # --no-checks: nothing is measured, the bad row is not a record
         regplan.registry_profiles(Registry(str(tmp_path / "r.sqlite")), ["gtx"], {"gtx": "cuda"}, prof.shape_of(Q15B), "m15", time.time(), True, None, QUIET)
+
+
+# ---- what the mutation check of part 7 left alive in the home rule (experiments/session14_trust/VERIFY_DASHBOARD.md) -------
+def test_the_home_rule_reads_one_network_as_a_24_and_takes_only_addresses_this_machine_holds(tmp_path):
+    reg = away_registry(tmp_path)
+    peers = {"models": PEERS["models"], "peers": dict(AWAY_PEERS["peers"], gtx=dict(PEERS["peers"]["gtx"], bind="10.100.7.9"),
+                                                      pc=dict(PEERS["peers"]["gtx"], host="pc.local", ssh="pc", bind="172.16.5.5"))}
+    here = dict(who=AT_LIORS, own_lan=["10.100.102.201"])
+    home = regplan.homes(["m5", "gtx", "pc"], peers, reg, **here)
+    assert home == {"m5": "84.0.0.9", "gtx": None, "pc": None}          # 10.100.7.9 is in the operator's /8 and /16, not in its network
+    ok = regplan.lan_ok(["m5", "gtx", "pc"], peers, reg, **here)
+    assert not ok("gtx", "pc") and not ok("pc", "gtx")                   # two hosts of no known home: no LAN path between them
+    # the operator's own addresses are read from the peers file: the bind of an entry of this machine, and only one it can listen on now
+    far = {"models": PEERS["models"], "peers": {"m5": dict(PEERS["peers"]["m5"], bind="203.0.113.5"),
+                                                "gtx": dict(PEERS["peers"]["gtx"], bind="203.0.113.9")}}
+    assert regplan.homes(["m5", "gtx"], far, reg, who=AT_LIORS) == {"m5": "84.0.0.9", "gtx": None}      # this machine does not hold 203.0.113.5
+
+
+def test_the_address_of_an_ssh_host_is_never_taken_for_the_operators_own(tmp_path):
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("203.0.113.1", 9))                                    # no packet is sent: this asks which address a route would use
+        mine = s.getsockname()[0]
+    except OSError:
+        pytest.skip("this machine has no network address now")
+    finally:
+        s.close()
+    if mine.startswith("127."):
+        pytest.skip("this machine has no network address now")
+    near = mine.rsplit(".", 1)[0] + (".9" if not mine.endswith(".9") else ".8")
+    peers = {"models": PEERS["models"], "peers": {"m5": {k: v for k, v in PEERS["peers"]["m5"].items() if k != "bind"},
+                                                  "gtx": dict(PEERS["peers"]["gtx"], bind=mine),           # an entry that names this machine's address by mistake
+                                                  "pc": dict(PEERS["peers"]["gtx"], host="pc.local", ssh="pc", bind=near)}}
+    home = regplan.homes(["m5", "gtx", "pc"], peers, away_registry(tmp_path), who=AT_LIORS)
+    assert home == {"m5": "84.0.0.9", "gtx": None, "pc": None}

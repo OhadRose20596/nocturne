@@ -348,3 +348,24 @@ def test_h4_a_probe_that_wrote_no_link_is_not_called_probed():
     assert none["probed"] is False and none["failed"] == {"lan": "timed out", "relay": "no relay"}
     assert none["error"] == "no path gave a link: lan: timed out; relay: no relay"
     assert checks.probe_result({"by_path": {}, "failed": {}})["error"] == "no path gave a link: the probe wrote nothing"
+
+
+# ---- what the mutation check of part 7 left alive (experiments/session14_trust/VERIFY_DASHBOARD.md) ------------------------
+def test_a_kept_probe_answer_is_young_has_a_time_and_carries_no_field_of_the_registry():
+    row = {"ram": {"available_bytes": 5}, "_t": NOW - 30.0, "_source": "request", "_id": 7}
+    assert checks.kept(row, NOW, keep_s=60.0) == ({"ram": {"available_bytes": 5}}, 30.0)
+    assert checks.kept(dict(row, _t=NOW + 5.0), NOW, keep_s=60.0) is None          # written by a clock ahead of this one: not an answer of now
+    assert checks.kept({"ram": {"available_bytes": 5}}, NOW, keep_s=60.0) is None   # no time: its age is not known
+    assert checks.kept(dict(row, _t=NOW - 60.0), NOW, keep_s=60.0) is None and checks.kept(None, NOW) is None
+
+
+def test_every_kind_of_a_profile_is_held_to_the_rule_and_two_timings_are_compared_by_the_smaller():
+    ok = {"decode_ms": 20.0, "raw_ms": {"decode_1": 21.0, "decode_3": 61.0}}
+    bad = {"decode_ms": 20.0, "raw_ms": {"decode_1": 160.0, "decode_3": 200.0}}
+    assert freshness.contradictions({"kinds": [ok, ok]}) == []
+    why = freshness.contradictions({"kinds": [ok, bad]})                              # the second kind alone contradicts itself
+    assert len(why) == 1 and why[0].startswith("kind 2: one layer took 160.0 ms")
+    # 40 ms in the slope test and 70 ms alone: 30 ms apart, more than half of the smaller (20 ms), less than half of the larger (35 ms)
+    alone = freshness.contradictions({"kinds": [{"decode_ms": 39.0, "raw_ms": {"decode_1": 40.0, "decode_3": 118.0}}], "alone_ms": 70.0})
+    assert alone == ["the one layer step took 40.0 ms in the slope test and 70.0 ms alone"]
+    assert freshness.contradictions({"kinds": [{"decode_ms": 39.0, "raw_ms": {"decode_1": 40.0, "decode_3": 118.0}}], "alone_ms": 58.0}) == []

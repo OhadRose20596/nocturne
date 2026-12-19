@@ -180,17 +180,20 @@ class Far:
     the newest 500 rows of a host and knows no page before them, and names no generation. refuse: it takes no write."""
     def __init__(self, reg, paging=True, refuse=None):
         self.reg, self.paging, self.refuse, self.posts = reg, paging, refuse, 0
+        self.states, self.sent, self.refuse_paths = 0, [], ()       # reads of the state, the bodies posted, the routes that take no write
 
     def call(self, method, path, params=None, json=None, **kw):
         from nocturne.net.client import TrackerError
         if method == "GET" and path == "/api/registry/state":
+            self.states += 1
             return dict({"hosts": [{"host": h} for h in self.reg.names()]}, **({"generation": self.reg.generation()} if self.paging else {}))
         if method == "GET" and path.startswith("/api/registry/history/"):
             return {"rows": self.reg.history(path.rsplit("/", 1)[1], min(params["limit"], 500), params.get("before") if self.paging else None)}
         assert method == "POST", (method, path)
         self.posts += 1
-        if self.refuse:
-            raise TrackerError(f"POST {path}: {self.refuse}")
+        if self.refuse or path in self.refuse_paths:
+            raise TrackerError(f"POST {path}: {self.refuse or '500 this route fails'}")
+        self.sent.append((path, json))
         b, src = json, "agent@192.168.1.2"
         if path.endswith("/profile"):
             return {"ok": True, "id": self.reg.put_profile(b["host"], b["shape_key"], b["mode"], b["profile"], source=src)}
@@ -307,3 +310,68 @@ def test_the_copy_is_a_file_for_its_owner_alone(tmp_path):
     import stat
     _, copy, _ = far_copy(tmp_path)
     assert stat.S_IMODE(os.stat(copy.path).st_mode) == 0o600
+
+
+# ---- what the mutation check of part 7 left alive (experiments/session14_trust/VERIFY_DASHBOARD.md) ------------------------
+def test_reads_inside_the_gap_ask_the_tracker_once(tmp_path):
+    far, t = Far(Registry(str(tmp_path / "tracker.sqlite"))), [100.0]
+    far.reg.put_host(LIOR)
+    copy = Mirror(str(tmp_path / "copy.sqlite"), ("127.0.0.1", 50080), client=far, gap_s=2.0, clock=lambda: t[0])
+    assert "lior" in copy.hosts() and "lior" in copy.hosts() and copy.host_profiles("lior") == {} and far.states == 1
+    t[0] += 2.5
+    copy.hosts()
+    assert far.states == 2
+
+
+def test_what_goes_to_the_tracker_is_valid_and_carries_no_field_of_the_registry(tmp_path):
+    far, copy, _ = far_copy(tmp_path)
+    against_itself = {"host": "Ohads-M5", "kinds": [{"decode_ms": 20.0, "raw_ms": {"decode_1": 160.0, "decode_3": 200.0}}], "time": 2000.0}
+    copy.put_profile("m5", "shapeA", "default", against_itself, source="enroll")
+    assert far.posts == 0 and copy.not_sent == [] and copy.host_profiles("m5") == {}       # written not valid here, and it stays here
+    copy.put_link("m5", "lior", {"rtt_ms": 3.0, "mb_per_s": 9.0, "time": 2000.0, "_source": "agent@84.0.0.9", "_t": 5.0}, path="relay", source="request")
+    path, body = far.sent[-1]
+    assert path == "/api/registry/link" and body["link"] == {"rtt_ms": 3.0, "mb_per_s": 9.0, "time": 2000.0} and "84.0.0.9" not in str(body)
+
+
+def test_a_tracker_on_this_machine_is_its_own_file_for_a_plan_and_for_an_observation(tmp_path, monkeypatch):
+    from nocturne.registry import store
+    monkeypatch.setattr(store, "DEFAULT_PATH", str(tmp_path / "registry.sqlite"))
+    reg = mirror.open_registry(None, ("127.0.0.1", 50080))
+    assert type(reg) is Registry and reg.path == str(tmp_path / "registry.sqlite") and not mirror.is_copy(reg.path)
+    _, copy, _ = far_copy(tmp_path)                                  # a copy this machine holds of some tracker
+    monkeypatch.setattr(mirror, "copy_path", lambda tracker: copy.path)
+    assert mirror.observation_path(None, "127.0.0.1:50080") is None  # the tracker is here: the observation goes to the local registry
+    assert mirror.observation_path(None, "203.0.113.7:50080") == copy.path
+
+
+def test_upload_reads_the_tracker_before_it_decides_what_to_send(tmp_path):
+    far, copy, said = far_copy(tmp_path)
+    far.reg.put_profile("m5", "shapeA", "default", {"host": "Ohads-M5", "decode_ms": 8.0, "time": 3000.0}, source="agent@x")     # another writer was here first
+    local = Registry(str(tmp_path / "local.sqlite"))
+    local.put_profile("m5", "shapeA", "default", {"host": "Ohads-M5", "decode_ms": 9.0, "time": 2000.0}, source="enroll")
+    res = mirror.upload(local, copy, ["m5"], log=said.append)        # the copy was never read before this call
+    assert res["hosts"]["m5"]["kept"] == 1 and res["hosts"]["m5"]["profiles"] == 0 and far.posts == 0
+
+
+def test_a_row_that_fails_again_does_not_hold_the_rows_after_it(tmp_path):
+    far, copy, _ = far_copy(tmp_path, refuse="503 busy")
+    copy.put_profile("m5", "shapeA", "default", {"host": "Ohads-M5", "decode_ms": 9.0, "time": 2000.0}, source="enroll")
+    copy.put_device_summary("m5", {"host": "Ohads-M5", "gemm_gflops": 400.0, "time": 2000.0}, source="enroll")
+    assert len(copy.not_sent) == 2
+    far.refuse, far.refuse_paths = None, ("/api/registry/profile",)
+    got = copy.pull(force=True)
+    assert got["sent_again"] == 1 and [x["what"] for x in got["not_sent"]] == ["the profile of m5 for shapeA (default)"]
+    assert far.reg.device_summary("m5")["gemm_gflops"] == 400.0
+
+
+def test_h7_another_registry_that_ends_in_the_same_row_is_seen_by_its_generation(tmp_path):
+    far, copy, said = far_copy(tmp_path)
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=21.0), "agent@x", t=1000.0)
+    far.reg._put("link", "lior", "m5|relay", {"rtt_ms": 30.0, "time": 2.0}, "agent@x", t=2.0)
+    assert copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 21.0
+    far.reg = Registry(str(tmp_path / "tracker_new.sqlite"))        # another file: an older row differs, the last row is the same
+    far.reg._put("profile", "lior", "shapeA|default", dict(PROFILE, decode_ms=99.0), "agent@x", t=1000.0)
+    far.reg._put("link", "lior", "m5|relay", {"rtt_ms": 30.0, "time": 2.0}, "agent@x", t=2.0)
+    got = copy.pull(force=True)
+    assert got["reset"] == "the tracker names another registry" and copy.host_profiles("lior")[("shapeA", "default")]["decode_ms"] == 99.0
+    assert len(copy.history("lior")) == 2

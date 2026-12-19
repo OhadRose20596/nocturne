@@ -188,6 +188,28 @@ def test_what_stops_a_build_before_anything_is_written(tmp_path):
     assert not out.exists()
 
 
+def test_more_that_stops_a_build_a_key_that_is_a_text_of_a_run_a_number_that_is_missing_a_run_id_and_a_presets_list(tmp_path, monkeypatch):
+    """What the mutation check of part 7 left alive (experiments/session14_trust/VERIFY_DASHBOARD.md)."""
+    assert site.strings({"Paris": [1, {"a key": "a value "}]}) == {"Paris", "a key", "a value"}
+    assert site.leaks("x.json", "{}", {"Paris": 1}, {"Paris"}) == ["x.json: 1 prompt or output text(s) of the runs"]      # a short answer as a key of the data
+    a, out = run_folder(tmp_path), tmp_path / "site"
+    lists = tmp_path / "list.json"
+    lists.write_text(json.dumps([{"key": "one"}]))
+    with pytest.raises(site.SiteError, match="a JSON object is needed"):
+        site.build(out, [a], lists, log=lambda s: None, sets={})
+    odd = tmp_path / "sess" / "runs" / "B r1"                         # a run folder whose record names a run id with a space
+    shutil.copytree(a, odd)
+    rec = json.loads((odd / "record.json").read_text())
+    (odd / "record.json").write_text(json.dumps(dict(rec, run_id="B r1")))
+    with pytest.raises(site.SiteError, match="cannot name a file of the site"):
+        site.build(out, [odd], presets_file(tmp_path), log=lambda s: None, sets={})
+    numbers = site.numbers
+    monkeypatch.setattr(site, "numbers", lambda *x, **k: dict(numbers(*x, **k), critical_ms_per_decode_token=None))
+    with pytest.raises(site.SiteError):                               # a run with no critical compute has no place in the tables
+        site.build(out, [a], presets_file(tmp_path), log=lambda s: None, sets={})
+    assert not out.exists()
+
+
 def test_the_presets_file_of_the_repository_names_its_runs_and_holds_nothing_private():
     pre = site.load_presets(None)
     keys = [p["key"] for p in pre["presets"]]
