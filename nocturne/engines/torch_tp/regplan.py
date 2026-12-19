@@ -39,31 +39,54 @@ def ping_pair(a: str, b: str, peers: dict, port: int, timeout_s: float) -> float
     return linkprofile.measure_pair(a, b, peers, port, 0, lambda *x: None, start_s=timeout_s + 5.0)["rtt_median_ns"] / 1e6
 
 
-def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",), log=print, timeout_s: float = checks.TARGET_S,
+def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",), log=print, timeout_s: float = checks.PROBE_LIMIT_S,
                    tracker=None, peers_path: str | None = None, light=None, ping=None, probe=None, links: bool = True,
-                   agent_steps=("lan", "relay"), now=None) -> dict:
+                   agent_steps=("lan", "relay"), now=None, who=None, own_lan=None, keep_s: float = checks.KEEP_S,
+                   ping_s: float = checks.TARGET_S) -> dict:
     """Reachable now, power and free RAM of every host (in parallel), one round trip per LAN pair (in parallel), then a
     2 MiB probe, one pair at a time, of every pair the rule of checks.link_action names. The probe writes the registry.
+    A far host whose last good answer is younger than keep_s is not asked again; every other host gets one light probe with
+    the limit timeout_s, and a good answer is written to the registry for the next plan. `decided` of a host says which
+    of the two it was. who: the tracker's whoami answer for this machine (the home rule, `homes`).
     light(host), ping(a, b) and probe(a, b) can be given (tests with stand-in hosts)."""
     from ...registry import enroll
     known, t0 = peers.get("peers") or {}, time.time()
     light = light or (lambda h: light_probe(h, known[h], timeout_s, tracker))
-    res: dict = {}
+    if who is None and tracker is not None:
+        who = operator_who(tracker)
+    res, fresh = {}, {}
+    for h in hosts:
+        far = (known.get(h) or {}).get("ssh") or (known.get(h) or {}).get("agent")       # this machine answers at once: always asked
+        got = checks.kept(reg.probe(h), time.time(), keep_s) if far else None
+        if got:
+            res[h] = checks.host_result(got[0], seconds=0.0, decided=checks.decided("kept", timeout_s, keep_s, age_s=got[1]), kept_s=got[1])
 
     def one(h):
         t1 = time.time()
         try:
-            res[h] = checks.host_result(light(h), seconds=time.time() - t1)
+            ans = light(h)
+            s = time.time() - t1
+            fresh[h], res[h] = ans, checks.host_result(ans, seconds=s, decided=checks.decided("probe", timeout_s, keep_s, seconds=s))
         except Exception as e:      # noqa: BLE001 - a host that does not answer is a result
-            res[h] = checks.host_result(None, f"{type(e).__name__}: {str(e)[-160:]}", time.time() - t1)
+            res[h] = checks.host_result(None, f"{type(e).__name__}: {str(e)[-160:]}", time.time() - t1, checks.decided("limit", timeout_s, keep_s))
 
-    ts = [threading.Thread(target=one, args=(h,), daemon=True) for h in hosts]
+    ts = [threading.Thread(target=one, args=(h,), daemon=True) for h in hosts if h not in res]
     [t.start() for t in ts]
     [t.join(timeout_s + 3.0) for t in ts]
     for h in hosts:
-        res.setdefault(h, checks.host_result(None, f"no answer in {timeout_s:.0f} s", timeout_s))
+        res.setdefault(h, checks.host_result(None, f"no answer in {timeout_s:.0f} s", timeout_s, checks.decided("limit", timeout_s, keep_s)))
+    for h, ans in list(fresh.items()):
+        try:
+            reg.put_probe(h, ans, source="request")
+        except Exception as e:      # noqa: BLE001 - a registry that cannot be written: the next plan probes again
+            log(f"[plan] {h}: the answer was not kept ({type(e).__name__}: {e})")
+    for h in hosts:
+        log(f"[plan] {h}: {res[h]['decided']}")
     up = [h for h in hosts if res[h]["reachable"]]
     out = {"hosts": res, "pairs": {}, "host_s": time.time() - t0}
+    if who is not None:
+        out["homes"] = home_groups(homes(up, peers, reg, who, own_lan))
+        log(f"[plan] homes as the tracker sees them: {out['homes']}")
     if not links:
         out["s"] = out["check_s"] = time.time() - t0
         return out
@@ -71,7 +94,7 @@ def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",)
     every = [(a, b) for i, a in enumerate(up) for b in up[i + 1:] if known[a].get("host") != known[b].get("host")
              or known[a].get("agent") or known[b].get("agent")]
     rtt: dict = {}
-    ping = ping or (lambda a, b, port: ping_pair(a, b, peers, port, timeout_s))
+    ping = ping or (lambda a, b, port: ping_pair(a, b, peers, port, ping_s))
 
     def rt(i, a, b):
         try:
@@ -83,10 +106,10 @@ def request_checks(hosts: list, peers: dict, reg, requester: str, steps=("lan",)
     for w in range(0, len(todo), len(PING_PORTS)):          # one port per pair that is probed at the same time
         ts = [threading.Thread(target=rt, args=(i, a, b), daemon=True) for i, (a, b) in enumerate(todo[w:w + len(PING_PORTS)])]
         [t.start() for t in ts]
-        [t.join(timeout_s + 10.0) for t in ts]
+        [t.join(ping_s + 10.0) for t in ts]
     out["check_s"] = time.time() - t0
     now = now or time.time()
-    picked = plan_paths.pick_links(reg.get_links(up, by_path=True), steps, lan_ok(up, peers, reg))
+    picked = plan_paths.pick_links(reg.get_links(up, by_path=True), steps, lan_ok(up, peers, reg, who, own_lan))
     for a, b in every:
         action, why = checks.link_action(picked.get(f"{a} -> {b}"), rtt.get((a, b)), now)
         if action == "keep":                                 # the other direction decides too
@@ -281,19 +304,49 @@ def chosen_mode_source(source: dict, mode_key: str) -> dict:
     return dict({k: v for k, v in source.items() if k in ("not_used", "modes")}, **by[mode_key])
 
 
-def homes(hosts: list, peers: dict, reg) -> dict:
-    """{host: its home as the ladder of a run sees it (nocturne.net.ladder.net_id)}. A LAN host of peers.yaml is in the
-    operator's home: the operator runs on the tracker host. A host behind an agent is where the tracker saw it at its
-    last announcement (the inventory). None: not known, so no LAN path is planned for it."""
-    from ...net.ladder import net_id
+def operator_who(tracker: tuple) -> dict:
+    """What the tracker answers this machine at /api/whoami: the address it sees the operator at."""
+    from ...net.client import Tracker
+    return Tracker(*tracker, timeout=10.0).whoami()
+
+
+def homes(hosts: list, peers: dict, reg, who: dict | None = None, own_lan: list | None = None) -> dict:
+    """{host: its home as the ladder of a run sees it (nocturne.net.ladder.net_id)}. Two hosts share a home when the
+    tracker saw them at the same public address. A host behind an agent is where the tracker saw it at its last
+    announcement (the inventory). A host of peers.yaml is in the operator's home, and the operator is where the tracker
+    sees it now (who, the answer of /api/whoami): the operator itself, and an ssh host whose address is on a network this
+    machine is on now (own_lan: the operator's own addresses; the rule of netrun.host_candidate). The operator may sit
+    on another machine than the tracker (ADR-011), so its home is not the tracker's by default.
+    who None: a plan with no tracker, every host of peers.yaml is in one home, named as the tracker's own.
+    None for a host: not known, so no LAN path is planned for it."""
+    from ...net.ladder import address_kind, net_id
     known, inv = peers.get("peers") or {}, reg.hosts()
-    return {h: ("tracker-lan" if not (known.get(h) or {}).get("agent") else net_id({"observed": (inv.get(h) or {}).get("observed")})) for h in hosts}
+    if who is None:
+        mine = lambda p: "tracker-lan"  # noqa: E731
+    else:
+        from ...net.netrun import is_own_address, same_subnet24
+        op = net_id({"observed": who.get("observed")})
+        if own_lan is None:
+            own_lan = [p["bind"] for p in known.values() if not p.get("agent") and not p.get("ssh") and p.get("bind")
+                       and address_kind(p["bind"]) != "loopback" and is_own_address(p["bind"])]
+        mine = lambda p: op if not p.get("ssh") or any(same_subnet24(str(p.get("bind")), a) for a in own_lan) else None  # noqa: E731
+    return {h: (mine(known.get(h) or {}) if not (known.get(h) or {}).get("agent") else net_id({"observed": (inv.get(h) or {}).get("observed")}))
+            for h in hosts}
 
 
-def lan_ok(hosts: list, peers: dict, reg):
+def home_groups(home: dict) -> str:
+    """The homes of a plan as names, with no address: "m5, lior | air | not known: gtx"."""
+    by: dict = {}
+    for h, v in home.items():
+        by.setdefault(v, []).append(h)
+    out = [", ".join(v) for k, v in by.items() if k is not None]
+    return " | ".join(out + (["not known: " + ", ".join(by[None])] if None in by else []))
+
+
+def lan_ok(hosts: list, peers: dict, reg, who: dict | None = None, own_lan: list | None = None):
     """lan_ok(a, b): may this pair take the LAN step now. The rule of the run's ladder (same_home), on what the plan knows."""
-    home = homes(hosts, peers, reg)
-    return lambda a, b: home.get(a) is not None and home.get(a) == home.get(b)
+    home = homes(hosts, peers, reg, who, own_lan)
+    return lambda a, b: a != b and home.get(a) is not None and home.get(a) == home.get(b)
 
 
 def failed_steps(check: dict | None) -> dict:
@@ -306,13 +359,14 @@ def failed_steps(check: dict | None) -> dict:
     return out
 
 
-def registry_links(reg, hosts: list, peers: dict, steps, now: float, check: dict | None = None) -> tuple:
+def registry_links(reg, hosts: list, peers: dict, steps, now: float, check: dict | None = None, who: dict | None = None,
+                   own_lan: list | None = None) -> tuple:
     """({"a -> b": link with its path}, {"a -> b": source}) for every ordered pair of different machines, on the path
     a run with these steps takes now (paths.pick_links): a pair that is not in one home has no LAN path, and a path a
     probe of this plan just failed on is not read. RuntimeError names the pairs that have no record."""
     known = peers.get("peers") or {}
     by_path = reg.get_links(hosts, by_path=True)
-    ok, skip = lan_ok(hosts, peers, reg), failed_steps(check)
+    ok, skip = lan_ok(hosts, peers, reg, who, own_lan), failed_steps(check)
     picked = plan_paths.pick_links(by_path, steps, ok, skip)
     links, src, missing = {}, {}, []
     lan_only = tuple(steps) == ("lan",)         # a LAN plan reads link numbers alone, as a link file of a LAN probe gives them

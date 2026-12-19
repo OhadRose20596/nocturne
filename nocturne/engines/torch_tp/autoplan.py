@@ -306,20 +306,23 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
     mb = model_bytes(model, dims, opt, pair)
     devices = {h: device_of(known[h]) for h in hosts}
     notes = []
-    reg, check, t_inputs = None, None, time.time()
+    reg, check, who, t_inputs = None, None, None, time.time()
     steps = list(steps or ["lan"])
     if not fresh and not (profiles_file and links_file):          # the registry: profile at join, decide at request (section 13)
         from ...registry.store import DEFAULT_PATH, Registry
         from ...registry import checks as check_rules
         from . import regplan
         reg = Registry(registry or DEFAULT_PATH)
+        who = (check_io or {}).get("who") or (regplan.operator_who(tracker) if tracker is not None else None)
         if checks:
             check = regplan.request_checks(hosts, peers, reg, requester, steps, log, tracker=tracker, peers_path=peers_path,
-                                           links=not links_file and len(hosts) > 1, **(check_io or {}))
+                                           links=not links_file and len(hosts) > 1, **dict(check_io or {}, who=who))
             if not check["hosts"][requester]["reachable"]:
                 raise RuntimeError(f"the requester {requester} does not answer: {check['hosts'][requester].get('error')}")
             hosts = [h for h in hosts if check["hosts"][h]["reachable"]]
             notes += check_rules.notes(check["hosts"], check["pairs"])
+            if check.get("homes"):
+                notes.append(f"Homes as the tracker sees them: {check['homes']}.")
     budget_note = {}
     host_list = []
     for h in hosts:
@@ -381,7 +384,7 @@ def auto_plan(hosts: list, model: str, k: int = 1, peers: dict | None = None, pe
         from . import regplan
         sources["links"] = regplan.file_link_sources(lj["links"], links_file, steps, now)
     elif len(hosts) > 1 and reg is not None:
-        got, sources["links"] = regplan.registry_links(reg, hosts, peers, steps, time.time(), check)
+        got, sources["links"] = regplan.registry_links(reg, hosts, peers, steps, time.time(), check, who, (check_io or {}).get("own_lan"))
         raw_links = {"links": got, "source": f"registry {reg.path}", "steps": steps}
     elif len(hosts) > 1:
         from . import linkprofile
