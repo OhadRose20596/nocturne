@@ -1,8 +1,10 @@
 """The registry from the command line (docs/PLANNER.md section 13.7).
 Usage: python -m nocturne.registry state [HOST] | enroll HOST [--links online|none] [--refresh-links] [--tracker HOST:PORT]
          [--paths lan,relay] | bench HOST [--shapes catalog|KEY,...] [--budget-s S] | import-cache [--keep-stale] | check [--out FILE]
+         | mirror --tracker HOST:PORT [--upload HOST,...]
 enroll is the join: the inventory, the free memory and the links, no benchmark. bench is the fixed test, on the operator's word.
-state, import-cache and check run under any Python. enroll and bench need the engine Python of the coordinator host."""
+mirror is for an operator on another machine than the tracker (ADR-011): the tracker's registry is the one source, this machine reads a copy.
+state, import-cache, check and mirror run under any Python. enroll and bench need the engine Python of the coordinator host."""
 import argparse
 import json
 import sys
@@ -90,7 +92,8 @@ def state_text(rows: list) -> list:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--registry", default=DEFAULT_PATH)
+    ap.add_argument("--registry", default=None, help=f"the registry file (default {DEFAULT_PATH}; with --tracker of another machine, the copy of "
+                                                     "its registry, nocturne/registry/mirror.py)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("state")
     s.add_argument("host", nargs="?")
@@ -115,11 +118,38 @@ def main(argv=None) -> int:
         x.add_argument("--new-machine", action="store_true", help="the name moves to this machine: its old records are no longer read")
     r = sub.add_parser("release", help="give a name away: the next inventory under it may be of another machine")
     r.add_argument("host")
+    m = sub.add_parser("mirror", help="the copy of a tracker's registry on this machine (ADR-011): read what is new, and with --upload "
+                                      "send the records of the operator's own hosts to the tracker")
+    m.add_argument("--tracker", required=True, help="HOST:PORT of the tracker")
+    m.add_argument("--upload", default=None, help="host names, comma separated: their profiles and device summary go from the local registry "
+                                                  "to the tracker (the operator key, ADR-011; security deferred by ADR-009)")
+    m.add_argument("--from", dest="local", default=DEFAULT_PATH, help="the local registry --upload reads")
     c = sub.add_parser("check", help="the leave one out check of the estimate, per host")
     c.add_argument("--out", default=None)
     a = ap.parse_args(argv)
-    reg = Registry(a.registry)
     log = lambda *x: print(*x, flush=True)      # noqa: E731
+    far = None
+    if getattr(a, "tracker", None):
+        from ..net.client import parse
+        far = parse(a.tracker)
+    if a.cmd == "mirror":
+        from . import mirror
+        try:
+            copy = mirror.Mirror(a.registry or mirror.copy_path(far), far, log=log)
+        except RuntimeError as why:
+            print(f"mirror: {why}")
+            return 2
+        got = copy.pull(force=True)
+        if got.get("error"):
+            print(f"mirror: the tracker did not answer ({got['error']}); the copy {copy.path} was read {copy.age_text()}")
+            return 2
+        print(f"mirror: {got['rows']} new rows in {got['s']:.1f} s; the copy {copy.path} holds {copy.count()} rows of {', '.join(Registry.names(copy)) or 'no host'}")
+        if a.upload:
+            res = mirror.upload(Registry(a.local), copy, [h for h in a.upload.split(",") if h], log)
+            return 1 if res["not_sent"] else 0
+        return 0
+    from .mirror import open_registry
+    reg = open_registry(a.registry, far, log)
     if a.cmd == "state":
         rows = state_rows(reg, [a.host] if a.host else None)
         print(json.dumps(rows, indent=1) if a.json else "\n".join(state_text(rows)) or "the registry is empty")
