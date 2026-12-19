@@ -863,3 +863,21 @@ def test_d1b3_a_plan_on_another_machine_reads_the_profiles_and_links_of_the_trac
     same_plan(files, got)
     assert {s["path"] for s in got["summary"]["sources"]["links"].values()} == {"lan", "relay"}
     assert mirror.is_copy(str(tmp_path / "copy.sqlite"))
+
+
+# ---- part 7, D1b 4: the link probe of --fresh listens on a run port of the far host --------------------------------------------
+def test_d1b4_the_link_probe_of_a_fresh_plan_uses_a_port_of_the_run_range():
+    """It listened on 50068. gtx opens 50070 to 50079 only, so --fresh could not finish with gtx (VERIFY.md 25 item 1)."""
+    from nocturne.engines.torch_tp import linkprofile
+    from nocturne.net.portmap import RUN_PORTS
+    from nocturne.registry import enroll
+    seen = []
+
+    def pair(a, b, peers, port, mib, log):
+        seen.append(port)
+        return {"rtt_median_ns": 1e6, "rtt_min_ns": 9e5, "out": {"mb_per_s": 10.0}, "back": {"mb_per_s": 10.0}}
+
+    linkprofile.measure(["m5", "gtx"], PEERS, log=QUIET, pair=pair)
+    assert seen and RUN_PORTS[0] <= seen[0] <= RUN_PORTS[1] and linkprofile.PORT == enroll.LINK_PORT
+    assert linkprofile.measure_pair.__defaults__[0] == linkprofile.PORT
+    assert f"--port {linkprofile.PORT}" in linkprofile.__doc__ and "50068" not in linkprofile.__doc__

@@ -214,7 +214,7 @@ After the Codex review the simulation changed (section 4) and the first logits w
 - **The profile runs steps back to back.** A host that waits long between its steps computes a step slower than its profile: up to 30 percent on the Air, 10 to 16 percent on the M5, 10 percent on gtx, with one request in flight. With three in flight it is within 9 percent (section 11).
 - **One `alpha` for every group size.** An all-reduce of three hosts waits about twice as long as one of two. A group of three is predicted about 29 percent too fast.
 - **One `tp_fixed_ms` for every host.** gtx needs less than the median, so a TP rank on gtx is planned at 171 to 186 ms per step and computes 106 to 109.
-- **The link probe uses port 50068.** A host that allows only the ports of the run (gtx: 50070 to 50079) refuses it, and `--auto` then needs `--links FILE`.
+- **The link probe uses port 50078** (session 14 part 7; it was 50068). It is a run port, so a host that allows only the ports of the run (gtx: 50070 to 50079) takes it, and `--fresh` finishes with such a host. Not yet repeated with gtx itself: nobody is at that home.
 
 ## 9. How to run it
 
