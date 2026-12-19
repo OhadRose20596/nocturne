@@ -1,5 +1,7 @@
 // Two lanes per device, one renderer for the timeline page, the dashboard run page and the explorer export (session 14, C1 to C4).
-// Usage: Lanes.mount(element, data) with the data of timeline.lanes_data(); Lanes.table(element, data.table). docs/MEASUREMENT.md section 23.
+// Usage: Lanes.mount(element, data, opt) with the data of timeline.lanes_data(); Lanes.table(element, data.table). docs/MEASUREMENT.md section 23.
+// opt: mode, view, domain (a time axis shared by two runs), onView (called with the view after every change, so two panels move together),
+// endLabel (a dashed line with this text where the run ends).
 const Lanes = (function () {
   const KIND = ["copy", "send", "read", "wait", "net_wait", "peer_wait"];
   const WORDS = { copy: "copy between the device and the host", send: "send call", read: "receive, the read", wait: "wait (network or peer, not separable)",
@@ -33,11 +35,12 @@ const Lanes = (function () {
   function mount(el, D, opt) {
     opt = opt || {};
     style();
+    const DOM = opt.domain || D.domain;   // the time axis: the run's own, or one shared by two runs
     const C = D.colors, R = D.ranks, DV = D.devices, dpr = window.devicePixelRatio || 1;
     const SLOTS = Math.min(6, Math.max(1, ...(D.requests || []).map(q => (Number.isInteger(q[4]) ? q[4] : 0) + 1)));      // one row of the request band per slot
     const LW = 176, RP = 14, TOP = 8, REQ_ROW = 19, REQ_H = REQ_ROW * SLOTS - 3, AX = 48, GAP = 20;
     const FLIGHTS_MAX = 400;       // more frames in flight than this in one view: no line is drawn, a line of text says so
-    let mode = opt.mode || "two", view = (opt.view || D.domain).slice(), W = 0, H = 0, rows = [], sub = {}, crowded = false;
+    let mode = opt.mode || "two", view = (opt.view || DOM).slice(), W = 0, H = 0, rows = [], sub = {}, crowded = false;
     el.innerHTML = "";
     const bar = document.createElement("div"), wrap = document.createElement("div"), cv = document.createElement("canvas"), leg = document.createElement("div"),
           def = document.createElement("p"), tip = document.createElement("div");
@@ -185,6 +188,15 @@ const Lanes = (function () {
           }
         }
       }
+      if (opt.endLabel) {            // where this run has finished all its tokens
+        const xe = X(D.domain[1]);
+        if (xe >= LW && xe <= W - RP) {
+          ctx.save(); ctx.strokeStyle = C.text; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(xe, TOP - 4); ctx.lineTo(xe, H - AX); ctx.stroke(); ctx.restore();
+          ctx.font = "600 12px -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"; const tw = ctx.measureText(opt.endLabel).width, lx = Math.min(xe + 6, W - RP - tw - 4);
+          ctx.textAlign = "left"; ctx.fillStyle = C.surface; ctx.fillRect(lx - 3, TOP - 2, tw + 6, 16); ctx.fillStyle = C.text; ctx.fillText(opt.endLabel, lx, TOP + 10);
+          ctx.font = "11px -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif";
+        }
+      }
       ctx.restore();
       if (crowded) { ctx.textAlign = "center"; ctx.fillStyle = C.text2; ctx.fillText(`${inView.toLocaleString("en-US")} frames in flight in this view: zoom in to see each one`, LW + (W - LW - RP) / 2, H - 6); }
       // labels
@@ -263,30 +275,56 @@ const Lanes = (function () {
       return `${who}${rq(it[2])}${stp(it[7])}<br>${WORDS[h.kind]}${it[8] ? " and the read of the frame (the start of this read was not recorded)" : ""}, for a frame from ${peer}${fr}` +
         `${it[4] == null ? "" : `<br>bytes received ${nb(it[4])}, bytes sent at the other end ${nb(it[5])}`}${at}`;
     }
-    let drag = null;
-    cv.addEventListener("mousemove", ev => {
-      const bb = cv.getBoundingClientRect(), px = ev.clientX - bb.left, py = ev.clientY - bb.top;
+    // Pointer events (mouse, pen, touch). The wheel zooms at the cursor with no key. A sideways swipe, or Shift and the wheel, moves.
+    // Drag moves, Shift and drag zooms to a range. A touch drag moves, and vertical page scrolling stays with the browser.
+    let drag = null, sel = null;
+    cv.style.touchAction = "pan-y";
+    const rel = ev => { const bb = cv.getBoundingClientRect(); return [ev.clientX - bb.left, ev.clientY - bb.top]; };
+    function drawSel() { if (!sel) return; const a = Math.min(sel[0], sel[1]), b = Math.max(sel[0], sel[1]);
+      ctx.save(); ctx.globalAlpha = C.select_fill || .12; ctx.fillStyle = C.select || C.text; ctx.fillRect(a, 0, b - a, H);     // the colors of palette.py; older data has no select
+      ctx.globalAlpha = 1; ctx.strokeStyle = C.select || C.text; ctx.lineWidth = 1; ctx.strokeRect(a + .5, .5, b - a, H - 1); ctx.restore(); }
+    cv.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
+      const [x] = rel(ev); if (x < LW) return;
+      try { cv.setPointerCapture(ev.pointerId); } catch (e) {}
+      tip.style.display = "none";
+      if (ev.shiftKey) sel = [x, x]; else { drag = { x, v: view.slice() }; cv.style.cursor = "grabbing"; }
+    });
+    cv.addEventListener("pointermove", ev => {
+      const [px, py] = rel(ev);
+      if (sel) { sel[1] = Math.max(LW, Math.min(px, W - RP)); draw(); drawSel(); return; }
       if (drag) { const dt = (drag.x - px) / (W - LW - RP) * (drag.v[1] - drag.v[0]); setView(drag.v[0] + dt, drag.v[1] + dt); return; }
+      if (ev.pointerType && ev.pointerType !== "mouse") return;
       const h = px >= LW ? hit(px, py) : null;
       if (!h) { tip.style.display = "none"; return; }
       tip.innerHTML = words(h); tip.style.display = "block";
       tip.style.left = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8) + "px";
     });
-    cv.addEventListener("mouseleave", () => { tip.style.display = "none"; drag = null; });
-    cv.addEventListener("mousedown", ev => { const bb = cv.getBoundingClientRect(); drag = { x: ev.clientX - bb.left, v: view.slice() }; cv.style.cursor = "grabbing"; });
-    window.addEventListener("mouseup", () => { drag = null; cv.style.cursor = "grab"; });
-    cv.addEventListener("dblclick", ev => { const bb = cv.getBoundingClientRect(); zoom(.25, Tm(ev.clientX - bb.left)); });
-    cv.addEventListener("wheel", ev => { if (!ev.ctrlKey && !ev.metaKey) return; ev.preventDefault(); const bb = cv.getBoundingClientRect(); zoom(ev.deltaY > 0 ? 1.25 : .8, Tm(ev.clientX - bb.left)); }, { passive: false });
+    const endDrag = () => {
+      if (sel) { const a = Math.min(sel[0], sel[1]), b = Math.max(sel[0], sel[1]); sel = null; if (b - a > 4) setView(Tm(a), Tm(b)); else draw(); }
+      drag = null; cv.style.cursor = "grab";
+    };
+    cv.addEventListener("pointerup", endDrag); cv.addEventListener("pointercancel", endDrag);
+    cv.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    cv.addEventListener("dblclick", ev => zoom(ev.shiftKey ? 4 : .25, Tm(rel(ev)[0])));
+    cv.addEventListener("wheel", ev => {
+      const [x] = rel(ev); if (x < LW) return;
+      ev.preventDefault();
+      const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1, dx = ev.deltaX * unit, dy = ev.deltaY * unit, span = view[1] - view[0];
+      if (ev.shiftKey || Math.abs(dx) > Math.abs(dy)) { const d = (Math.abs(dx) > Math.abs(dy) ? dx : dy) / (W - LW - RP) * span; setView(view[0] + d, view[1] + d); }
+      else zoom(Math.exp(Math.max(-300, Math.min(300, dy)) * 0.002), Tm(x));
+    }, { passive: false });
 
     function setView(a, b) {
-      const full = D.domain[1] - D.domain[0], w = Math.min(Math.max(b - a, full * 1e-7), full);
-      a = Math.min(Math.max(a, D.domain[0]), D.domain[1] - w);
+      const full = DOM[1] - DOM[0], w = Math.min(Math.max(b - a, full * 1e-7), full);
+      a = Math.min(Math.max(a, DOM[0]), DOM[1] - w);
       view = [a, a + w]; draw(); mark();
+      if (opt.onView) opt.onView(view.slice());
     }
     function zoom(k, at) { if (at == null) at = (view[0] + view[1]) / 2; setView(at - (at - view[0]) * k, at + (view[1] - at) * k); }
 
     // ---- controls ----
-    const presets = [["whole window", D.domain[0], D.domain[1]]].concat(D.presets || []);
+    const presets = [[opt.domain ? "whole time axis" : "whole window", DOM[0], DOM[1]]].concat(D.presets || []);
     function controls() {
       const b = (label, on, pressed) => { const x = document.createElement("button"); x.textContent = label; if (pressed != null) x.setAttribute("aria-pressed", pressed); x.onclick = on; return x; };
       const sep = () => { const s = document.createElement("span"); s.className = "sep"; return s; };
@@ -295,7 +333,7 @@ const Lanes = (function () {
       presets.forEach((p, k) => { const x = b(p[0], () => setView(p[1], p[2]), false); x.dataset.p = k; bar.append(x); });
       bar.append(sep(), b("zoom in", () => zoom(.5)), b("zoom out", () => zoom(2)), b("earlier", () => setView(view[0] - (view[1] - view[0]) / 2, view[1] - (view[1] - view[0]) / 2)),
                  b("later", () => setView(view[0] + (view[1] - view[0]) / 2, view[1] + (view[1] - view[0]) / 2)));
-      const hint = document.createElement("span"); hint.className = "hint"; hint.textContent = "Drag to move. Double click, or Ctrl and the wheel, to zoom."; bar.append(hint);
+      const hint = document.createElement("span"); hint.className = "hint"; hint.textContent = "Wheel: zoom at the cursor. Drag, a sideways swipe, or Shift and the wheel: move. Shift and drag: zoom to a range. Double click: zoom in (Shift: out)."; bar.append(hint);
     }
     function mark() { bar.querySelectorAll("button[data-p]").forEach(x => { const p = presets[x.dataset.p]; x.setAttribute("aria-pressed", Math.abs(p[1] - view[0]) < 1e-6 && Math.abs(p[2] - view[1]) < 1e-6); }); }
     function setMode(m) { mode = m; controls(); legend(); draw(); mark(); }

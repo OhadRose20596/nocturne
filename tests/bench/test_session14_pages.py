@@ -141,6 +141,15 @@ def test_every_palette_meets_the_bar_or_names_what_else_tells_two_neighbours_apa
     assert all(states["min"][k]["min"] >= (16 if k == "full" else 14) for k in palette_check.KINDS)
 
 
+def test_the_range_selection_of_the_lanes_is_a_palette_color_checked_against_every_color_under_it():
+    sel = next(r for r in palette_check.report() if r["palette"].startswith("range selection"))
+    assert sel["ok"] and len(sel["pairs"]) == 7 and all(p["a"] == "selection" and not p["under"] for p in sel["pairs"])
+    assert {p["b"] for p in sel["pairs"]} == set(palette.STATE_ORDER) | {"wait", "surface"}
+    assert palette_check.neighbours(list("abcd"), "star") == [(0, 1), (0, 2), (0, 3)]
+    c = palette.js_colors()
+    assert c["select"] == palette.SELECT and 0 < c["select_fill"] < 0.3
+
+
 def test_a_palette_with_two_colors_one_cannot_tell_apart_fails_without_a_second_encoding():
     red_green = ["#d03b3b", "#3ba33b"]
     r = palette_check.check("x", red_green, ["a", "b"])
@@ -319,6 +328,78 @@ def test_m13_the_lanes_draw_a_hatched_warm_up_and_name_the_request_of_a_narrow_b
     assert warm_band.startswith("<b>warm-up request 0</b> (not counted)")
     assert "request 1" in wait and "wait, the peer has not started to send" in wait
     assert any(l.startswith("warm-up request (hatched") for l in out["legend"]) and any("its number where it fits" in l for l in out["legend"])
+
+
+# ---- part 7, D2: the interaction of the explorer in the one renderer -------------------------------------------------------
+T = lambda x: (x - 176) / (1000 - 176 - 14) * 41   # noqa: E731 - the time (ms) at a place of that canvas, at the opening view of busy()
+
+
+def test_d2_the_wheel_zooms_at_the_cursor_with_no_key_and_shift_or_a_sideways_swipe_moves(tmp_path):
+    x = X(20.0)
+    out = drawn(busy(), tmp_path=tmp_path, events=[
+        {"type": "wheel", "x": x, "dy": -200}, {"type": "wheel", "x": x, "dy": 200},                  # in at the cursor, and back
+        {"type": "wheel", "x": x, "dy": -400}, {"type": "wheel", "x": x, "dy": 60, "shift": True},     # in, then Shift and the wheel: later
+        {"type": "wheel", "x": x, "dx": -90, "dy": 10}, {"type": "wheel", "x": 100, "dy": -200}])       # a sideways swipe: earlier; over the device names: nothing
+    v = out["views"]
+    assert v[0][1] - v[0][0] == pytest.approx(41 * 2.718281828 ** -0.4, rel=1e-6)                     # no Ctrl, no Cmd
+    assert (20.0 - v[0][0]) / (v[0][1] - v[0][0]) == pytest.approx(20.0 / 41, rel=1e-6), "the time under the cursor stays under it"
+    assert v[1] == pytest.approx([0, 41], abs=1e-6)
+    span = v[2][1] - v[2][0]
+    assert v[3][1] - v[3][0] == pytest.approx(span) and v[3][0] - v[2][0] == pytest.approx(60 / 810 * span), "Shift and the wheel move, the zoom stays"
+    assert v[4][1] - v[4][0] == pytest.approx(span) and v[4][0] - v[3][0] == pytest.approx(-90 / 810 * span), "a sideways swipe moves"
+    assert v[5] == v[4] and out["prevented"] == [True] * 5 + [False], "over the names of the devices the wheel scrolls the page"
+    lines = drawn(busy(), tmp_path=tmp_path, events=[{"type": "wheel", "x": x, "dy": -3, "mode": 1}])["views"][0]      # a wheel that counts lines
+    assert lines[1] - lines[0] == pytest.approx(41 * 2.718281828 ** (-48 * 0.002), rel=1e-6)
+
+
+def test_d2_drag_moves_shift_drag_zooms_to_the_range_and_double_click_zooms(tmp_path):
+    zoomed = [10.0, 30.0]
+    drag = drawn(busy(), tmp_path=tmp_path, view=zoomed, events=[{"type": "pointerdown", "x": 600}, {"type": "pointermove", "x": 500}, {"type": "pointerup", "x": 500},
+                                                              {"type": "pointermove", "x": 400}])
+    assert drag["views"][0] == zoomed and drag["views"][1] == pytest.approx([10 + 100 / 810 * 20, 30 + 100 / 810 * 20]) and drag["views"][3] == drag["views"][2]
+    a, b = X(8.0), X(16.0)
+    out = drawn(busy(), tmp_path=tmp_path, events=[{"type": "pointerdown", "x": a, "shift": True}, {"type": "pointermove", "x": b, "shift": True},
+                                                   {"type": "pointerup", "x": b}])
+    assert out["views"][1] == pytest.approx([0, 41]) and out["views"][2] == pytest.approx([8.0, 16.0], abs=1e-6), "the view moves when the range is let go"
+    C = busy()["colors"]
+    sel = [c for c in out["calls"] if c[0] == "rect" and c[1] == C["select"] and c[2] == pytest.approx(a) and c[4] == pytest.approx(b - a)]
+    assert sel, "the range is drawn in the palette's selection color while it is dragged"
+    tiny = drawn(busy(), tmp_path=tmp_path, events=[{"type": "pointerdown", "x": a, "shift": True}, {"type": "pointerup", "x": a}])
+    assert tiny["views"][1] == pytest.approx([0, 41]), "a Shift click with no range changes nothing"
+    names = drawn(busy(), tmp_path=tmp_path, view=zoomed, events=[{"type": "pointerdown", "x": 90}, {"type": "pointermove", "x": 40}])
+    assert names["views"][1] == zoomed, "a drag that starts on the device names moves nothing"
+    right = drawn(busy(), tmp_path=tmp_path, view=zoomed, events=[{"type": "pointerdown", "x": 600, "button": 2}, {"type": "pointermove", "x": 500}])
+    assert right["views"][1] == zoomed
+    dbl = drawn(busy(), tmp_path=tmp_path, view=zoomed, events=[{"type": "dblclick", "x": 176 + 810 / 2}, {"type": "dblclick", "x": 176 + 810 / 2, "shift": True}])
+    assert dbl["views"][0] == pytest.approx([17.5, 22.5]) and dbl["views"][1] == pytest.approx([10.0, 30.0]), "double click in, Shift and double click out"
+
+
+def test_d2_a_touch_drag_moves_and_leaves_vertical_scrolling_and_the_tooltip_alone(tmp_path):
+    out = drawn(busy(), tmp_path=tmp_path, view=[10.0, 30.0], events=[{"type": "pointermove", "x": X(20), "y": 92, "pointer": "touch"},
+                                                                    {"type": "pointerdown", "x": 600, "pointer": "touch"}, {"type": "pointermove", "x": 519, "pointer": "touch"},
+                                                                    {"type": "pointercancel", "x": 519, "pointer": "touch"}, {"type": "pointermove", "x": 300, "pointer": "touch"}])
+    assert out["touchAction"] == "pan-y" and out["tipAfter"][0] is None, "a finger gets no tooltip, and the browser keeps the vertical scroll"
+    assert out["views"][2] == pytest.approx([12.0, 32.0]) and out["views"][4] == out["views"][2], "the drag ends when the browser takes the gesture"
+    assert {"pointerdown", "pointermove", "pointerup", "pointercancel", "wheel", "dblclick"} <= set(out["listeners"])
+    assert not {"mousedown", "mousemove"} & set(out["listeners"])
+
+
+def test_d2_two_runs_share_one_time_axis_and_each_tells_the_other_its_view(tmp_path):
+    L = busy()
+    assert L["domain"] == [0, 41.0]
+    out = drawn(L, tmp_path=tmp_path, domain=[0, 100.0], endLabel="all 4 tokens done: 41 ms", events=[{"type": "wheel", "x": 176 + 405, "dy": -200}])
+    texts = [c for c in out["calls"] if c[0] == "text"]
+    assert out["told"][0] == pytest.approx([50 - 50 * 2.718281828 ** -0.4, 50 + 50 * 2.718281828 ** -0.4]) and out["views"][0] == out["told"][0]
+    label = [t for t in texts if t[1] == "all 4 tokens done: 41 ms"]
+    end_x = 176 + 41 / 100 * 810
+    assert label and label[0][2] == pytest.approx(end_x + 6), "the end of the run is marked on the shared axis, where its own window ends"
+    assert ["line", [5, 4]] in out["calls"], "with a dashed line"
+    alone = drawn(L, tmp_path=tmp_path)
+    assert alone["start"] == [0, 41.0] and not [c for c in alone["calls"] if c[0] == "text" and "tokens done" in c[1]] and ["line", [5, 4]] not in alone["calls"]
+    wide = drawn(L, tmp_path=tmp_path, domain=[0, 100.0], events=[{"type": "pointermove", "x": 500}])
+    assert wide["views"][0] == [0, 100.0], "with a shared axis the panel opens on the whole of it"
+    js = (Path(timeline.__file__).parent / "lanes.js").read_text()
+    assert "C.select" in js and not re.search(r"rgba\(|#[0-9a-fA-F]{6}\b", js), "the renderer holds no color of its own"
 
 
 def test_m15_m9_the_tooltip_writes_no_field_of_the_data_as_markup_and_says_what_a_flight_ends_at(tmp_path):
