@@ -1,7 +1,8 @@
 """Index of the recorded runs of our engine: every experiments/*/runs/*/record.json, reduced to what the pages show.
 `summarize` is a pure function of one record; `RunIndex` scans the folders and caches by file time and size.
 A run through a public tracker address keeps no record.json in the repo (it holds public addresses): its record is the
-masked copy experiments/<session>/away/records/<run>.record.json, read in its place (docs/DASHBOARD.md section 13)."""
+masked copy experiments/<session>/away/records/<run>.record.json, read in its place (docs/DASHBOARD.md section 13).
+The record.json and job.json of a run started from the dashboard are ignored by git; `keep_masked` writes the copy (section 17)."""
 import json
 import re
 import statistics
@@ -22,6 +23,8 @@ ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?")
 _H = r"[0-9A-Fa-f]{1,4}"
 # an IPv6 address written in full or with "::", and a hardware address: what a page that leaves this machine must not hold
 ADDRESS6 = re.compile(rf"(?<![0-9A-Za-z:.])(?:(?:{_H}:){{4,7}}{_H}|(?:{_H}:){{1,7}}:(?:{_H}(?::{_H}){{0,6}})?|::{_H}(?::{_H}){{0,6}})(?![0-9A-Za-z:])")
+PUBLIC4 = re.compile(r"(?<!\d)(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?!\.\d)")      # four numbers with dots, also at the end of a sentence
+OWN_SESSION = "dashboard"               # the session of the runs started from the page (jobs.SESSION)
 PATH_WORDS = {"lan": "direct, same home", "mapped": "direct, through a mapped port", "reverse": "direct, dialed from the other side",
               "punch": "direct, hole punched", "relay": "through the relay", "loopback": "same machine"}
 
@@ -170,6 +173,47 @@ def summarize(rec: dict, session: str = "", prompt_text: dict | None = None, end
 def no_address(text) -> str | None:
     """A text of a record with every address taken out: the pages never show one."""
     return ADDRESS.sub("(address)", str(text)) if text is not None else None
+
+
+def mask_public(text: str) -> tuple:
+    """(the text of a record with every public address replaced by "(public address N)", how many addresses). Pure.
+    One address keeps one N, so two hosts of one home still read as one home. A private or loopback address stays."""
+    import ipaddress
+    from ..net.ladder import address_kind
+    names: dict = {}
+
+    def v4(m):
+        a = m.group(0)
+        return names.setdefault(a, f"(public address {len(names) + 1})") if address_kind(a) == "public" else a
+
+    def v6(m):
+        a = m.group(0)
+        try:
+            return names.setdefault(a, f"(public address {len(names) + 1})") if ipaddress.ip_address(a).is_global else a
+        except ValueError:
+            return a
+    out = ADDRESS6.sub(v6, PUBLIC4.sub(v4, text))
+    return out, len(names)
+
+
+def keep_masked(experiments: Path, session: str = OWN_SESSION) -> list:
+    """Write the masked copy of every record of a session that has none or an older one, and return the run ids written.
+    The run folder is not written. A record that cannot be read now is left for the next call."""
+    done, out = [], Path(experiments).joinpath(session, *MASKED)
+    for rec in sorted(Path(experiments).glob(f"{session}/runs/*/record.json")):
+        copy = out / (rec.parent.name + ".record.json")
+        try:
+            if rec.is_symlink() or (copy.exists() and copy.stat().st_mtime >= rec.stat().st_mtime):
+                continue
+            text = mask_public(rec.read_text())[0]
+            out.mkdir(parents=True, exist_ok=True)
+            tmp = copy.with_name(copy.name + ".tmp")
+            tmp.write_text(text)
+            tmp.replace(copy)
+            done.append(rec.parent.name)
+        except OSError:
+            continue
+    return done
 
 
 def router_answer(a: dict | None) -> dict | None:
@@ -374,6 +418,7 @@ class RunIndex:
         with self._lock:
             if time.time() - self._listed[0] < max_age:
                 return self._listed[1]
+            keep_masked(self.experiments)
             rows = [s for s in (self._load(p) for p in self.experiments.glob("*/runs/*/record.json")) if s]
             for copy in self.experiments.glob("*/" + "/".join(MASKED) + "/*.record.json"):
                 d = copy.parents[2] / "runs" / copy.name[:-len(".record.json")]

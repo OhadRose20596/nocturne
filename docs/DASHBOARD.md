@@ -272,6 +272,19 @@ So that a guest can watch from anywhere while this page stays on loopback. In tr
 - With no run in flight nothing is sent. A tracker with older code answers 404; the page says so and asks again after a minute.
 - From a terminal: `python -m nocturne.dashboard.push --tracker HOST:PORT RUN_DIR`, `--remove SESSION/RUN_ID`, `--follow`.
 
+## 17. What of a dashboard run goes into git
+
+The `record.json` and the `job.json` of a run started from the page hold the addresses of its hosts.
+In a run between homes one of them is a public address, and the job holds the tracker's address.
+Git ignores both files under `experiments/dashboard/runs/` (`.gitignore`).
+What is committed in their place is a masked copy of the record: `experiments/dashboard/away/records/<run>.record.json`.
+The dashboard writes it when it lists the runs (`runs.keep_masked`), and writes it again when the record is newer than the copy.
+In the copy every public address reads `(public address N)`. One address keeps one N, so two hosts of one home still read as one home.
+Private and loopback addresses stay, as in the records of the other sessions.
+A checkout that has the copy and no record shows the run from the copy (section 13).
+`tests/dashboard/test_private_records.py` holds the rule: git ignores the two files, and no file of `experiments/dashboard` that git holds has a public address.
+The rule does not stop `git add -f`. The second test fails after it.
+
 ## Files
 
 ```
