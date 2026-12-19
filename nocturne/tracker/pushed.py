@@ -1,7 +1,7 @@
 """What the operator of a run pushes to the tracker so that a guest can watch (docs/INTERNET.md section 14): the live
 line of a run in flight, and the two pages of a finished run. The operator sits on another machine (ADR-011) and sends
 these with its key; the tracker keeps the line in memory and the pages in a folder with a size cap.
-Nothing here is run or parsed as code. The pages hold the prompts and the answers of the benchmark set, and anyone who
+Nothing here is run or parsed as code. The pages hold the model, the placement, the host names and the times of a run, and anyone who
 reaches the tracker's port can read them: no sign in, security is deferred by ADR-009."""
 import json
 import os

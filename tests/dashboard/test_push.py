@@ -1,5 +1,6 @@
 """The operator's side of the guest view (docs/DASHBOARD.md section 16): the line of a run in flight and the pages of a
 finished run go to a tracker on loopback. Run: .venv/bin/python -m pytest tests/dashboard/test_push.py"""
+import json
 from pathlib import Path
 
 import httpx
@@ -12,7 +13,7 @@ from nocturne.dashboard.store import Store
 from nocturne.dashboard.trackerview import TrackerView
 from nocturne.net.client import Tracker, TrackerError
 from nocturne.tracker import pages
-from tests.bench.test_session11_report import write_run
+from tests.bench.test_session11_report import write_run as recorded_run
 
 from ..tracker.util import TrackerThread
 from .test_tracker_mode import MINE, PEERS, NotOperator, call
@@ -23,6 +24,18 @@ LOG = ["07:35:28 [hybrid] all 2 ranks ready", "07:35:29 [hybrid] request warmup_
 ROW = {"run_id": "A_r1", "session": "sess", "phase": "generating", "elapsed_s": 12.0, "prompts_total": 9, "prompts_done": 2, "tokens_done": 20, "tokens_per_s": 2.0,
        "ship": [{"rank": "s1/0", "sent": 10, "need": 100, "total": 200, "mb_per_s": 1.5, "left_s": 60, "done": False}],
        "log": ["10:00:00 [net] link to 84.1.2.3:50076"], "cmd": "python -m nocturne.engines.torch_tp.hybrid_run --tracker 84.1.2.3:50080", "pid": 7}
+TEXT = "The input text of request {i} of {run_id}, which stays on this machine."
+
+
+def write_run(root, run_id, job=True):
+    """A recorded run; with `job`, the job that holds the prompt text of each of its requests (a run started from the page)."""
+    d = recorded_run(root, run_id)
+    if job:
+        ids = [q["id"] for q in json.loads((d / "record.json").read_text())["prompts"]]
+        (d / "job.json").write_text(json.dumps({"prompts": [{"id": i, "prompt": TEXT.format(i=i, run_id=run_id)} for i in ids]}))
+    return d
+
+
 CARD = "<!doctype html><title>Run card</title><p>ranks at 192.168.1.5:50076 and 84.1.2.3; model in /Users/somebody/models/m.gguf</p>"
 
 
@@ -50,6 +63,17 @@ def test_a_page_leaves_this_machine_with_no_address_and_no_home_folder_name():
     assert push.public_page("<p>1.5, 2.25 and version 2.5.1</p>") == ("<p>1.5, 2.25 and version 2.5.1</p>", 0)
     assert push.public_page("<p>via fe80::1c2:3ff:fe4:5 and aa:bb:cc:dd:ee:ff at 10:20:30</p><style>a::before{x:1}</style>") == \
         ("<p>via (address) and (address) at 10:20:30</p><style>a::before{x:1}</style>", 2)
+
+
+def test_m4_the_mask_finds_what_the_review_got_through_it():
+    assert push.public_page("label run_192.168.1.5_x and peer_84.1.2.3:50076_y") == ("label run_(address)_x and peer_(address)_y", 2)
+    assert push.public_page("card of AA-BB-CC-00-11-22, id 550e8400-e29b-41d4-a716-446655440000") == ("card of (address), id 550e8400-e29b-41d4-a716-446655440000", 1)
+    assert push.public_page(r"C:\Users\Some Body\models and C:/Users/other/x") == (r"C:\Users\(user)\models and C:/Users/(user)/x", 2)
+    assert push.public_page(json.dumps({"p": "C:\\Users\\somebody\\m.gguf"}))[0] == json.dumps({"p": "C:\\Users\\(user)\\m.gguf"})
+    assert push.public_page("in /Users/Some Body/models/m.gguf and /home/a b") == ("in /Users/(user)/models/m.gguf and /home/(user) b", 2)
+    assert push.public_page("<td>/Users/somebody</td> 3.25 ms, 12-34 and 2026-12-19") == ("<td>/Users/(user)</td> 3.25 ms, 12-34 and 2026-12-19", 1)
+    row = push.run_line({"model": "/Users/somebody/m.gguf", "hosts": ["m5", "192.168.1.7"], "outcome": "failed at 84.1.2.3:50076", "n_ranks": 2})
+    assert row["model"] == "/Users/(user)/m.gguf" and row["hosts"] == ["m5", "(address)"] and row["outcome"] == "failed at (address)" and row["n_ranks"] == 2
 
 
 # ---- against a tracker on loopback ------------------------------------------------------------------------------------
@@ -250,6 +274,37 @@ def test_the_page_script_says_what_guests_see_and_asks_before_it_shows_a_run():
     assert "function guestRow(session, runId)" in js and '"/api/runs/publish"' in js and '"/api/runs/unpublish"' in js and '"/api/published"' in js
     assert "anyone who reaches the tracker's port can read them" in js and "confirm(`Show ${runId} on the tracker's page?" in js
     assert "trackerNote(tk, tkPush)" in js and "trackerNote(md.tracker, md.push)" in js and "tokens per second so far" in js
+
+
+# ---- review of part 7, M4: a page that holds text of its run stays here, and one that cannot be checked waits for the operator ----
+def test_m4_a_page_that_holds_a_text_of_its_run_is_not_sent(env):
+    quote = TEXT.format(i=json.loads((env["run"] / "record.json").read_text())["prompts"][0]["id"], run_id="A_r1")
+    (env["run"] / "timeline.html").write_text(f"<p>timeline</p><script>var d = {json.dumps({'prompt': quote + ' <b>'})};</script>")
+    (env["run"] / "run_card.html").write_text(CARD + "<p>" + quote.replace("which", "which &amp;") + "</p>")      # not the text: one word differs
+    p = env["make"]()
+    env["flying"].append(dict(ROW))
+    p.tick()
+    env["flying"].clear()
+    got = p.tick()["published"][0]
+    assert got["pages"] == ["run_card.html"] and got["held"] == {"timeline.html": push.HOLDS} and rows(env) == {"A_r1": ["run_card.html"]}
+    assert any("timeline.html was not sent: it holds a prompt or answer text of the run" in s for s in env["said"])
+    with pytest.raises(Exception):
+        guest(env, "/view/sess/A_r1/timeline.html").raise_for_status()
+    assert p.publish_run("sess", "A_r1")["held"] == {"timeline.html": push.HOLDS}           # asked for by name: still not sent
+    assert push.holds_text("<p>a &lt;b&gt; text of the run, long enough</p>", {"a <b> text of the run, long enough"})
+
+
+def test_m4_a_run_whose_prompt_texts_are_not_here_shows_its_row_and_its_pages_wait_for_the_operator(env):
+    b = write_run(env["tmp"] / "experiments" / "sess" / "runs", "B_r1", job=False)
+    (b / "run_card.html").write_text("<p>card of B</p>")
+    p = env["make"]()
+    env["flying"].append(dict(ROW, run_id="B_r1"))
+    p.tick()
+    env["flying"].clear()
+    got = p.tick()["published"][0]
+    assert got["pages"] == [] and got["held"] == {"run_card.html": push.UNKNOWN} and rows(env)["B_r1"] == []
+    assert any("run_card.html was not sent: the prompt texts of the run are not known on this machine" in s for s in env["said"])
+    assert p.publish_run("sess", "B_r1")["pages"] == ["run_card.html"] and rows(env)["B_r1"] == ["run_card.html"]      # the operator's own word
 
 
 # ---- review of part 7, H1: off means off, and a second start leaves no other settings in force in silence --------------

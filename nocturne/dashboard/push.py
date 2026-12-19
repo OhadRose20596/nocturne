@@ -1,9 +1,12 @@
 """The operator's side of the guest view (docs/DASHBOARD.md section 16, docs/INTERNET.md section 14): the line of a run
 in flight goes to the tracker every 2 s, and when the run ends its run card and its timeline, with the operator key.
 Usage: python -m nocturne.dashboard.push --tracker HOST:PORT [--follow] [--no-pages] [--remove SESSION/RUN_ID] [RUN_DIR ...]
-The pages hold the prompts and the answers of the run; anyone who reaches the tracker's port reads them (ADR-009).
-Every address (IPv4, IPv6, hardware) and every home folder name in a page is masked before it leaves this machine."""
+The pages hold the model, the workload, the placement, the host names and the times of the run; anyone who reaches the
+tracker's port reads them (ADR-009). Every address (IPv4, IPv6, hardware) and every home folder name in a page is masked
+before it leaves this machine, and a page that holds a prompt or answer text of its run is not sent."""
 import argparse
+import html
+import json
 import re
 import sys
 import threading
@@ -12,13 +15,18 @@ from pathlib import Path
 
 from ..net.client import Tracker, TrackerError, parse
 from . import jobs
-from .runs import ADDRESS, ADDRESS6, RunIndex, brief
+from .runs import ADDRESS6, RunIndex, brief
 
 INTERVAL_S = 2.0
 RUN_PAGES = ("run_card.html", "timeline.html")
 RUN_FIELDS = ("date", "ts", "outcome", "model", "mode", "hosts", "n_ranks", "ms_per_step", "tok_per_s", "tokens_out")
 MODES = ("off", "live", "pages")
-HOME = re.compile(r"/(Users|home)/[^/\s\"'<>]+")
+HOME = re.compile(r"/(Users|home)/(?!\(user\))(?:[^/\n\"'<>\\]+(?=/)|[^/\s\"'<>]+)")      # a name with a space is one name when a folder follows it
+WIN_HOME = re.compile(r"([A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/))(?:[^\\/\n\"'<>]+(?=[\\/])|[^\\/\s\"'<>]+)")
+LABEL4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?!\.\d)(?::\d+)?")     # also inside a label: run_192.168.1.5_x
+MAC_HYPHEN = re.compile(r"(?<![0-9A-Za-z-])[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}(?![0-9A-Za-z-])")
+UNKNOWN = "the prompt texts of the run are not known on this machine, so the page cannot be checked for them; Show on the tracker's page sends it"
+HOLDS = "it holds a prompt or answer text of the run"
 RETRY_S = 60.0              # after a tracker that has no route for the guest view (it runs older code), ask again this late
 OFF = "publishing is off for this dashboard (--publish off): nothing of a run goes to the tracker's page. Start the dashboard with --publish live or pages"
 PENDING_S = 600.0           # a run that ended while the tracker did not answer is published when it answers again, for this long
@@ -51,32 +59,60 @@ def live_line(a: dict) -> dict:
 
 def run_line(s: dict) -> dict:
     """The row of a finished run in the tracker's list, from its summary: a fixed list of fields. Pure."""
-    return {k: s.get(k) for k in RUN_FIELDS}
+    def clean(v):
+        return public_page(v)[0] if isinstance(v, str) else [clean(x) for x in v] if isinstance(v, list) else v
+    return {k: clean(s.get(k)) for k in RUN_FIELDS}
 
 
-def public_page(html: str) -> tuple:
-    """(the page with every address and every home folder name masked, how many were masked). Pure."""
-    out, n = ADDRESS.subn("(address)", html)
+def public_page(page: str) -> tuple:
+    """(the text with every address and every home folder name masked, how many were masked). Pure."""
+    out, n = LABEL4.subn("(address)", page)
     out, k = ADDRESS6.subn("(address)", out)
+    out, j = MAC_HYPHEN.subn("(address)", out)
+    out, w = WIN_HOME.subn(lambda x: x.group(1) + "(user)", out)
     out, m = HOME.subn(lambda x: f"/{x.group(1)}/(user)", out)
-    return out, n + k + m
+    return out, n + k + j + m + w
 
 
-def publish(tr, run_dir: Path, summary: dict, pages: bool = True) -> dict:
-    """Send the row of a finished run and, with `pages`, its two pages. {"session", "run_id", "pages", "masked"}."""
+def texts_of(run_dir: Path) -> tuple:
+    """(the prompt and answer texts of a run that this machine holds, long ones; the request ids whose prompt text it
+    does not hold). A run with no readable record is one unknown."""
+    from . import site
+    try:
+        rec = json.loads((Path(run_dir) / "record.json").read_text())
+    except (OSError, ValueError):
+        return set(), ["the record of the run"]
+    return {t.strip() for t in site.run_texts(Path(run_dir), rec) if len(t.strip()) >= site.MIN_TEXT}, site.unknown_inputs(Path(run_dir), rec)
+
+
+def holds_text(page: str, texts) -> bool:
+    """Is one of the texts in the page, as it is, as JSON writes it or as HTML writes it. Pure."""
+    return any(t in page or json.dumps(t)[1:-1] in page or html.escape(t) in page for t in texts)
+
+
+def publish(tr, run_dir: Path, summary: dict, pages: bool = True, approved: bool = False) -> dict:
+    """Send the row of a finished run and, with `pages`, its two pages. A page that holds a prompt or answer text of the
+    run is never sent. A page of a run whose prompt texts this machine does not hold cannot be checked: it is sent only
+    with `approved` (the operator asked for this run by name). {"session", "run_id", "pages", "masked", "held": {page: why}}."""
     session, run_id = str(summary["session"]), str(summary["run_id"])
     base = f"/api/view/runs/{session}/{run_id}"
     tr.call("PUT", base, json=run_line(summary))
-    sent, masked = [], 0
+    sent, masked, held = [], 0, {}
+    texts, unknown = texts_of(run_dir) if pages else (set(), [])
     for name in RUN_PAGES if pages else ():
         f = Path(run_dir) / name
         if f.is_symlink() or not f.is_file():
             continue
         text, n = public_page(f.read_text(errors="replace"))
-        tr.call("PUT", f"{base}/{name}", content=text.encode(), headers={"content-type": "text/html"}, timeout=120.0)
-        sent.append(name)
-        masked += n
-    return {"session": session, "run_id": run_id, "pages": sent, "masked": masked}
+        if holds_text(text, texts):
+            held[name] = HOLDS
+        elif unknown and not approved:
+            held[name] = UNKNOWN
+        else:
+            tr.call("PUT", f"{base}/{name}", content=text.encode(), headers={"content-type": "text/html"}, timeout=120.0)
+            sent.append(name)
+            masked += n
+    return {"session": session, "run_id": run_id, "pages": sent, "masked": masked, "held": held}
 
 
 class Pusher:
@@ -167,7 +203,8 @@ class Pusher:
             return
         got = publish(tr, d, brief(s))
         self.log(f"[push] {session}/{run_id}: on the tracker's page" + (f" with {', '.join(got['pages'])}" if got["pages"] else ", no page")
-                 + (f"; {got['masked']} address(es) masked" if got["masked"] else ""))
+                 + (f"; {got['masked']} address(es) masked" if got["masked"] else "")
+                 + "".join(f"; {name} was not sent: {why}" for name, why in got["held"].items()))
         with self._lock:
             self.state["published"] = (self.state["published"] + [dict(got, at=self.now())])[-20:]
 
@@ -182,7 +219,7 @@ class Pusher:
             raise jobs.JobError("the tracker takes nothing from this machine: " + (self.view.status().get("why_read_only") or "no operator key"))
         with self._work:
             try:
-                got = publish(self.view.client(), d, brief(s), pages=True)
+                got = publish(self.view.client(), d, brief(s), pages=True, approved=True)
             except TrackerError as e:
                 raise jobs.JobError(f"the tracker did not take the run: {str(e)[-200:]}") from e
             self.removed.discard((session, run_id))
@@ -279,9 +316,10 @@ def main(argv=None) -> int:
             if not s:
                 print(f"[push] {d}: no record of this run in the experiments folder", file=sys.stderr)
                 return 1
-            got = publish(view.client(), d, brief(s), pages=not a.no_pages)
+            got = publish(view.client(), d, brief(s), pages=not a.no_pages, approved=True)
             print(f"[push] {got['session']}/{got['run_id']}: on the tracker's page" + (f" with {', '.join(got['pages'])}" if got["pages"] else ", no page")
-                  + (f"; {got['masked']} address(es) masked" if got["masked"] else ""))
+                  + (f"; {got['masked']} address(es) masked" if got["masked"] else "")
+                  + "".join(f"; {name} was not sent: {why}" for name, why in got["held"].items()))
     except (jobs.JobError, TrackerError) as e:
         print(f"[push] {e}", file=sys.stderr)
         return 1

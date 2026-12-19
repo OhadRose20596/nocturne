@@ -121,7 +121,7 @@ def main(argv=None) -> int:
     ap.add_argument("--registry", default=DEFAULT_PATH)
     ap.add_argument("--blob-dir", default="~/.nocturne/tracker/blobs", help="where collected run files wait for the operator")
     ap.add_argument("--pages-dir", default="~/.nocturne/tracker/pages", help="where the run pages the operator pushes are kept for the read only "
-                    "page (docs/INTERNET.md section 14); they hold the prompts and the answers of the runs, and anyone who reaches the port reads them")
+                    "page (docs/INTERNET.md section 14); they hold the model, the placement, the host names and the times of the runs, and anyone who reaches the port reads them")
     ap.add_argument("--pages-cap-gib", type=float, default=1.0, help="the size the pushed run pages may take; past it the runs pushed first are removed")
     ap.add_argument("--torch", default=None, help="the coordinator's torch version, for example 2.14.1; the join script installs exactly it")
     ap.add_argument("--engine-python", default=None, help="the engine Python of this host; its torch version is what guests install "

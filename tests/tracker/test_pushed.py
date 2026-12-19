@@ -170,4 +170,4 @@ def test_the_pages_are_kept_where_the_tracker_was_told_and_its_page_says_what_th
         html = c.get(tt.url + "/").text
     assert (tmp_path / "pages" / "s" / "R1" / "timeline.html").read_bytes() == b"<p>t</p>"
     assert "sent by the operator" in html and "tokens per second so far" in html and "Phase:" in html
-    assert "show the prompts and the answers of the run" in html and "${a.log ?" in html          # no log box for a pushed line
+    assert "show the model, the placement, the host names and the times of the run" in html and "${a.log ?" in html          # no log box for a pushed line
