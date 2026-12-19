@@ -1,6 +1,6 @@
 """Link profile of the partition planner (session 12, P3): round trip and MB/s between every two hosts, both directions.
-Usage: python -m nocturne.engines.torch_tp.linkprofile listen --bind <address> --port 50068     (on the far host)
-       python -m nocturne.engines.torch_tp.linkprofile probe --host <address> --port 50068 [--mib 2]
+Usage: python -m nocturne.engines.torch_tp.linkprofile listen --bind <address> --port 50078     (on the far host)
+       python -m nocturne.engines.torch_tp.linkprofile probe --host <address> --port 50078 [--mib 2]
 The operator (measure, below) starts a listener on one host of a pair and the probe on the other, one pair at a time.
 The probe is the engine's own link probe (probe.py): 16 round trips of a small frame, then `mib` MiB out and back.
 Measured before every plan and never cached: a link changes from one hour to the next.
@@ -14,7 +14,7 @@ import sys
 import time
 
 MARK = "LINK_JSON "
-PORT = 50068
+PORT = 50078                # a run port (50070 to 50078): a firewall that allows the run allows the probe (registry/enroll.py LINK_PORT)
 MIB = 2
 ACCEPT_S = 60.0
 
