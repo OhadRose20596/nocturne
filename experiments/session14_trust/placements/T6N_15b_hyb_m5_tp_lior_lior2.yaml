@@ -1,0 +1,21 @@
+# Session 14 part 6, the CUDA pair behind one stage on the M5: 1.5B bf16, m5 0-1 | TP(lior + lior2) 1-28, equal shares. The M5 is at Ohad's home, the pair at Lior's home.
+# The nearest thing to rung 4 without a hashed change: the coordinator must be on a shell host, and both laptops are agent hosts.
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+allow_mixed_devices: true
+stages:
+  - name: s0
+    layers: [0, 1]
+    embed: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+  - name: s1
+    layers: [1, 28]
+    lm_head: true
+    ranks:
+      - {host: lior, device: cuda, port: 50070}
+      - {host: lior2, device: cuda, port: 50070}

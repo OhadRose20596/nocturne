@@ -273,3 +273,36 @@ Known when writing. S2 so far: the M5 and `lior`, 5.0 to 5.2 ms per exchange at 
 | 7B, TP2, kept awake | decode step | shorter by 15 to 30 percent | the M5's pieces are 3 times with the wait |
 | every run | identical tokens to the reference | yes | |
 | what would surprise | kept awake not faster at all; kept awake at half the step or less; the floor under 40 percent of the step | | |
+
+### S3 between the homes (TP2 kept awake, the run that the Wi-Fi drop cost), written 2026-12-19 13:49, before any run of it
+
+**This is not the run the prompt asked for, and it is said here before it runs.** The M5 is back at Ohad's home. Lior joined `lior` and `lior2` to the tracker again on Ohad's word. The link is the M5 to the Air on Ohad's Wi-Fi, the relay on the Air, the internet, Lior's Wi-Fi. The Air is the tracker and the relay, not a rank. Paths `lan,relay`: no router is asked. The clock of `lior` is still locked at 2100 MHz from the morning (Lior was asked to give the lock line again; it cannot be read through the tracker). Order: locked, locked with the warmer on the M5, then the reset by Lior, then plain, then the warmer alone. 1.5B, equal shares, W1, three runs each.
+
+Known when writing. S3 on Lior's LAN at 4.2 ms per exchange: plain TP2 431 ms a step, compute per step m5 85 and lior 151 ms; with the lock, one run, 303 ms, lior 51 ms. S1: at waits of 10 to 20 ms a 1.5B piece costs 4.7 to 5.0 times on the M5 (0.47 ms back to back), 2.9 to 5.0 times on `lior`, and 2.4 to 2.7 times on `lior` with the lock (0.53 ms back to back). The warmer process with no pause held the M5's piece at 1.1 times at a wait of 5 ms; it was not checked at longer waits and never inside a run. Between the homes: round trip 14 ms, an all-reduce waited 7.9 ms in C4 on a direct path. The M5 to the Air at home: 7.6 or 16 to 18 ms per exchange (two states). A relayed link with neither end on the tracker's machine never ran. Both laptops said "battery" at 13:47; the runs wait for the charger. Nothing of this series ran.
+
+| run | number | prediction | why |
+|---|---|---|---|
+| every run | the path of the pair m5 and lior | relay, data and control | lior's WSL gets no mapping, Ohad's router has none |
+| every run | all-reduce wait per step, per all-reduce | 600 to 1400 ms, 10 to 25 ms | the home Wi-Fi hop to the Air and the internet, both ways |
+| every run | decode step; tokens per second | 650 to 1500 ms; 0.65 to 1.5 | the link is nearly all of it |
+| every run | identical tokens | yes | |
+| locked | compute per step: m5; lior | 110 to 150 ms; 60 to 95 ms | S1 at these waits: the M5 at 4.7 to 5 times, lior locked at 2.4 to 2.7 times |
+| locked, warmer on the M5 | compute per step: m5; lior | 28 to 50 ms; 60 to 95 ms | the warmer held 1.1 times at 5 ms; 27 ms is the work back to back |
+| the same | compute summed over both devices per token | 90 to 145 ms, 2.5 to 4 times one machine | |
+| plain (after the reset) | compute per step: m5; lior | 110 to 150 ms; 150 to 240 ms | lior's pieces were 2.6 ms at a wait of 4 ms and rise with the wait |
+| the same | compute summed per token | 260 to 390 ms, 7 to 10.5 times one machine | |
+| warmer alone (lior not locked) | compute per step: m5; lior | 28 to 50 ms; 150 to 240 ms | |
+| kept awake against plain | the decode step | shorter by 5 to 20 percent | the slower piece falls by about 1.7 ms of a period of 15 to 25 ms |
+| kept awake against plain | compute summed | lower by 55 to 75 percent | |
+| the warmer | lowers the M5's compute in a real run | 7 in 10 | another process shares the GPU with the engine's process; never tried in a run |
+| what would surprise | the warmer changing nothing on the M5; a relayed link that stalls; a step under 500 ms | | |
+
+The CUDA pair behind one stage on the M5 (`T6N_15b_hyb_m5_tp_lior_lior2.yaml`: m5 layer 0, then TP2 of `lior` and `lior2` on layers 1 to 28), one try after the series, both laptops not locked:
+
+| number | prediction | why |
+|---|---|---|
+| it connects and runs | 5 in 10 | `lior2` is in NAT mode and must dial `lior` on the LAN; that pair never ran; a relayed link between two far hosts never ran |
+| the path of the pair lior and lior2 | lan if it connects; else relay across the internet twice | |
+| if lan: all-reduce wait per all-reduce | 4 to 10 ms | two stations of one access point and the NAT hop |
+| if lan: decode step; tokens per second | 450 to 900 ms; 1.1 to 2.2 | 57 all-reduces, pieces of 2 to 4 ms on lior2, one hop between the homes and back per token |
+| if lan: compute per step: lior; lior2 | 130 to 240 ms; 100 to 250 ms | S1: lior2's 1.5B piece 0.72 ms back to back, 2 to 6 times at 5 to 10 ms |
