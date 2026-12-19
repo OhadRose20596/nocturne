@@ -127,3 +127,23 @@ Known when writing: two runs of rung 3 of the ladder are done (0.57 tokens per s
 Both K 6 runs of the series were refused at the start: on the chosen layout K 6 plans 6.528 GB on gtx against its budget of 6.5 GB (the KV cache of six slots). The planner itself, asked for K 6, moves to another layout (`m5 0-10, gtx 10-22, air 22-28`), whose slice is not in the Air's cache; the Air has 5 GB of free disk. So K 6 runs on the same layout with the budget of gtx raised to 6.6 GB for these runs only (`placements/V5_pp3_choice_gtx66.yaml`, runs `V5_k6_b66_r1`, `_r2`). This is outside the budget the planner was given, and is said so wherever the K 6 point appears. The prediction for K 6 stays: within 10 percent of K 3.
 
 Known when writing: K 1 to 5 are done (K 2 320 tokens in 35.6 and 45.6 s, K 3 in 21.1 to 21.9 s, K 4 in 16.3 and 18.5 s, K 5 in 16.9 and 20.0 s).
+
+## Block I: between two homes (part 5, the away run). The Air is the tracker at Ohad's home, the M5 is the requester at Lior's home
+
+### Links and C1 (relay only, 1.5B bf16, PP 2, the M5 and the Air), written 2026-12-19 09:55, before the link probe and before any run from Lior's home
+
+Known when writing: from Lior's home the tracker answers, the M5 is the operator through the public address, and the Air answered a `status` and a `preflight` order. Six small HTTP requests to the tracker took 13 to 16 ms to connect (the first 59 ms). Nothing else was measured between the homes. The rehearsal on the home LAN this morning (`AW_lan_pp2_15b_relay_r1`, both links through the relay): 11.29 tokens per second, 82 ms per decode step, of which 71 ms compute (29 on the M5, 42 on the Air); the relay probe gave 8 ms round trip and 32 and 23 MB per second. The M5 is on battery now (79 percent). Lior's machine has not joined yet.
+
+| number | prediction | why |
+|---|---|---|
+| round trip M5 to Air through the relay, median | 15 to 35 ms | the connect time is about 14 ms; the relay and the Wi-Fi of both homes add |
+| rate out (M5 to Air), 8 MiB | 1 to 12 MB per second | the uplink of Lior's line, unknown |
+| rate back (Air to M5), 8 MiB | 0.3 to 6 MB per second | the uplink of Ohad's line, unknown; home uplinks are the narrow side |
+| path of both links | relay, taken before the first request | `--paths relay` |
+| the relay is local to one end | yes, the Air's end | the tracker is on the Air |
+| bytes shipped | 0 | the Air holds layers 14 to 28 of 1.5B since this morning |
+| output | identical to the reference, 8 of 8 | a path changes no value |
+| frames per decode step | 2, about 3.1 kB per step | same placement as the rehearsal |
+| workload rate, each of three runs | 8.5 to 10.8 tokens per second | 71 ms compute per step plus one round trip of 15 to 35 ms in place of the 10 ms of the LAN |
+| spread of the three runs | within 10 percent of their mean | an internet path at midday; no other load known |
+| what would surprise | under 7 tokens per second, or a run that does not end | it would mean the relay path stalls or the round trip is far above the connect time |
