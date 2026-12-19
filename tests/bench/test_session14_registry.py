@@ -215,7 +215,7 @@ def test_a_host_that_does_not_answer_is_left_out_and_a_requester_that_does_not_e
     out = autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, registry=reg.path, check_io=io, **plan)
     assert out["rows"][0]["chosen"] and out["rows"][0]["hosts"] == ["m5", "gtx"] and all("air" not in r["hosts"] for r in out["rows"])
     notes = " ".join(out["summary"]["notes"])
-    assert "Left out, no answer at request time: air (TimeoutError: no answer)." in notes and "On battery: gtx." in notes
+    assert "Left out, no answer at request time: air (TimeoutError: no answer; no answer in 8 s, and its last answer is older than 60 s)." in notes and "On battery: gtx." in notes
     assert [p for p in calls["ping"] if "air" in p] == [] and set(out["summary"]["sources"]["hosts"]) == {"m5", "gtx"}
     checks = out["summary"]["registry"]["checks"]
     assert checks["hosts"]["air"]["reachable"] is False and checks["s"] < 5 and out["summary"]["registry"]["fresh"] is False
@@ -711,3 +711,119 @@ def test_m1_a_file_wins_and_is_held_to_the_identity_rule_and_to_the_paths_of_the
     (tmp_path / "p.json").write_text(json.dumps({"hosts": {h: enrolled(SHAPE, 1.0, device="cpu") for h in ("m5", "gtx", "air")}}))
     with pytest.raises(ValueError, match="the profile of m5 in the file .*p.json is not a profile of this run"):      # a plan with both files has no registry
         autoplan.auto_plan(["m5", "gtx", "air"], "m7", 3, profiles_file=str(tmp_path / "p.json"), links_file=str(S12 / "links_s11.json"), **PLAN)
+
+
+# ---- part 7, D1b 1: the home rule when the operator is not on the tracker host (ADR-011) --------------------------------------
+AWAY_PEERS = {"models": PEERS["models"],
+              "peers": {"m5": dict(PEERS["peers"]["m5"], bind="10.100.102.201"),
+                        "air": {"host": "Mac", "agent": True, "backend": "metal", "mem_gb": 16, "python": "python3", "bind": "192.168.1.219"},
+                        "lior": {"host": "far", "agent": True, "backend": "cuda", "mem_gb": 8.0, "python": "python3", "bind": "10.100.102.7", "os": "linux"},
+                        "gtx": dict(PEERS["peers"]["gtx"], bind="192.168.1.168")}}
+AT_LIORS = {"observed": "84.0.0.9", "local": True}                 # what the tracker answers the operator at /api/whoami
+ON_THE_TRACKER_HOST = {"observed": "127.0.0.1", "local": True}
+
+
+def away_registry(tmp_path) -> Registry:
+    reg = Registry(str(tmp_path / "away.sqlite"))
+    reg.put_host({"host": "air", "hostname": "Mac", "observed": "127.0.0.1"}, source="agent")      # the tracker's own machine
+    reg.put_host({"host": "lior", "hostname": "far", "observed": "84.0.0.9"}, source="agent")      # the home the operator is in today
+    return reg
+
+
+def test_d1b1_a_host_of_peers_yaml_is_in_the_operators_home_which_is_where_the_tracker_saw_the_operator(tmp_path):
+    """The away day: the tracker is the Air at Ohad's home, the M5 operates from Lior's home. The old rule put the M5 in
+    the tracker's home: a LAN path was planned for the M5 and the Air (two homes) and refused for the M5 and Lior's laptop
+    (one LAN). VERIFY_INTERNET.md 11.5 item 3; VERIFY_DASHBOARD.md row 24."""
+    reg, hosts = away_registry(tmp_path), ["m5", "air", "lior", "gtx"]
+    here = dict(who=AT_LIORS, own_lan=["10.100.102.201"])
+    assert regplan.homes(hosts, AWAY_PEERS, reg, **here) == {"m5": "84.0.0.9", "air": "tracker-lan", "lior": "84.0.0.9", "gtx": None}
+    ok = regplan.lan_ok(hosts, AWAY_PEERS, reg, **here)
+    assert ok("m5", "lior") and ok("lior", "m5") and not ok("m5", "air") and not ok("air", "lior")
+    assert not ok("m5", "gtx") and not ok("gtx", "gtx")              # an ssh host whose address is not on the operator's network now: no home known
+    home = regplan.homes(hosts, AWAY_PEERS, reg, who=ON_THE_TRACKER_HOST, own_lan=["192.168.1.242"])    # the layout before ADR-011
+    assert home == {"m5": "tracker-lan", "air": "tracker-lan", "lior": "84.0.0.9", "gtx": "tracker-lan"}
+    assert regplan.homes(hosts, AWAY_PEERS, reg)["m5"] == "tracker-lan"   # a plan with no tracker: as before
+    assert regplan.home_groups({"m5": "84.0.0.9", "air": "tracker-lan", "lior": "84.0.0.9", "gtx": None}) == "m5, lior | air | not known: gtx"
+
+
+def test_d1b1_the_plan_takes_the_lan_link_inside_the_operators_home_and_the_relay_to_the_tracker_host(tmp_path):
+    reg, now = away_registry(tmp_path), time.time()
+    for a, b in (("m5", "air"), ("air", "m5"), ("m5", "lior"), ("lior", "m5")):
+        reg.put_link(a, b, {"rtt_ms": 2.0, "mb_per_s": 40.0, "time": now - 300}, path="lan")
+        reg.put_link(a, b, {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": now - 300}, path="relay")
+    for a, b in (("air", "lior"), ("lior", "air")):
+        reg.put_link(a, b, {"rtt_ms": 31.0, "mb_per_s": 2.0, "time": now - 300}, path="relay")
+    links, src = regplan.registry_links(reg, ["m5", "air", "lior"], AWAY_PEERS, ["lan", "relay"], now, who=AT_LIORS, own_lan=["10.100.102.201"])
+    assert {k: s["path"] for k, s in src.items()} == {"m5 -> air": "relay", "air -> m5": "relay", "m5 -> lior": "lan", "lior -> m5": "lan",
+                                                      "air -> lior": "relay", "lior -> air": "relay"}
+    assert src["m5 -> air"]["note"] == "not on lan: the two hosts are not in one home now" and links["m5 -> lior"]["mb_per_s"] == 40.0
+    old = regplan.registry_links(reg, ["m5", "air", "lior"], AWAY_PEERS, ["lan", "relay"], now)[1]          # no tracker given: the old reading
+    assert old["m5 -> air"]["path"] == "lan" and old["m5 -> lior"]["path"] == "relay"
+
+
+def test_d1b1_the_checks_at_request_time_pick_the_link_of_the_same_rule(tmp_path):
+    reg, now = away_registry(tmp_path), time.time()
+    for a, b in (("m5", "lior"), ("lior", "m5")):
+        reg.put_link(a, b, {"rtt_ms": 2.0, "mb_per_s": 40.0, "time": now - 300}, path="lan")
+        reg.put_link(a, b, {"rtt_ms": 30.0, "mb_per_s": 2.0, "time": now - 7 * 3600}, path="relay")       # the relay record is old: it must not decide
+    calls, io = stand_ins(reg)
+    out = regplan.request_checks(["m5", "lior"], AWAY_PEERS, reg, "m5", ["lan", "relay"], QUIET, who=AT_LIORS, own_lan=["10.100.102.201"], **io)
+    assert out["pairs"]["m5 - lior"]["action"] == "keep" and calls["probe"] == []
+    assert out["homes"] == "m5, lior"
+
+
+# ---- part 7, D1b 2: the limit of a light probe, and the answer kept for 60 s ----------------------------------------------------
+def test_d1b2_a_probe_gets_a_limit_a_wsl2_host_meets():
+    """A WSL2 host answers in 3.5 to 4.2 s. The limit was 3 s: 5 of 11 plans of part 2 found no group, and Lior's laptop was left out in part 5."""
+    from nocturne.registry import checks
+    seen = {}
+
+    class FakeTracker:
+        def __init__(self, host, port, timeout=None):
+            seen["http"] = timeout
+
+        def run(self, name, op, args, timeout_s=None, ttl_s=None):
+            seen.update(order=(name, op, args), limit=timeout_s, ttl=ttl_s)
+            return {"state": {"power": "ac"}, "ram": {"available_bytes": 1}}
+
+    import nocturne.net.client as client
+    real, client.Tracker = client.Tracker, FakeTracker
+    try:
+        got = {}
+        io = {"ping": lambda a, b, port: 1.0, "probe": lambda a, b: None}
+
+        class NoRows:                                               # a registry with nothing kept
+            def probe(self, h): return None
+            def put_probe(self, h, body, source=None): got[h] = (body, source)
+            def get_links(self, hosts, by_path=False): return {}
+            def hosts(self): return {}
+        out = regplan.request_checks(["lior"], AWAY_PEERS, NoRows(), "lior", log=QUIET, tracker=("127.0.0.1", 1), who=AT_LIORS, links=False, **io)
+    finally:
+        client.Tracker = real
+    assert checks.PROBE_LIMIT_S >= 2 * 4.2 - 0.5 and seen["limit"] == seen["ttl"] == checks.PROBE_LIMIT_S and seen["order"] == ("lior", "host_probe", {"light": True})
+    assert out["hosts"]["lior"]["reachable"] and out["hosts"]["lior"]["decided"].startswith("answered in ") and out["hosts"]["lior"]["decided"].endswith(f"(limit {checks.PROBE_LIMIT_S:.0f} s)")
+    assert got["lior"][1] == "request"                               # the answer is kept for the next plan
+
+
+def test_d1b2_the_last_good_answer_of_a_host_is_kept_for_60_s_and_the_plan_says_which_decided(tmp_path):
+    from nocturne.registry import checks
+    reg, lines = filled(tmp_path), []
+    reg.put_probe("gtx", {"state": {"power": "ac"}, "ram": {"available_bytes": 5 << 30}}, source="request", t=time.time() - 23)
+    reg.put_probe("air", {"state": {"power": "battery"}, "ram": {"available_bytes": 7 << 30}}, source="request", t=time.time() - 61)
+    calls, io = stand_ins(reg, down=("air",))
+    out = regplan.request_checks(["m5", "gtx", "air"], PEERS, reg, "m5", log=lines.append, **io)
+    assert sorted(calls["light"]) == ["air", "m5"]                   # gtx answered 23 s ago: not asked again
+    h = out["hosts"]
+    assert h["gtx"]["reachable"] and h["gtx"]["free_bytes"] == 5 << 30 and h["gtx"]["decided"] == "the answer of 23 s ago is kept (an answer is kept for 60 s)"
+    assert h["m5"]["decided"].startswith("answered in 0.0 s (limit ")
+    assert not h["air"]["reachable"] and h["air"]["decided"] == f"no answer in {checks.PROBE_LIMIT_S:.0f} s, and its last answer is older than 60 s"
+    assert [l for l in lines if l.startswith("[plan] gtx: ")] == ["[plan] gtx: the answer of 23 s ago is kept (an answer is kept for 60 s)"]
+    notes = " ".join(checks.notes(out["hosts"], out["pairs"]))
+    assert "Left out, no answer at request time: air (TimeoutError: no answer; no answer in 8 s, and its last answer is older than 60 s)." in notes
+    assert "Not probed again, the answer of the last 60 s is kept: gtx (23 s old)." in notes
+    calls2, io2 = stand_ins(reg)
+    regplan.request_checks(["m5", "gtx"], PEERS, reg, "m5", log=QUIET, **io2)
+    assert calls2["light"] == ["m5"]                                 # this machine answers at once and is always asked; gtx is still kept
+    calls3, io3 = stand_ins(reg)
+    regplan.request_checks(["m5", "gtx"], PEERS, reg, "m5", log=QUIET, keep_s=0.0, **io3)
+    assert sorted(calls3["light"]) == ["gtx", "m5"]
