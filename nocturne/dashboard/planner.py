@@ -107,7 +107,11 @@ def read(plan_id: str) -> dict:
     from .regview import plan_badge
     from .runs import no_writer_address
     j = dict(j, summary=no_writer_address(j["summary"]), profile=no_writer_address(j["profile"]))      # the page never gets the address the tracker saw a writer at
-    return {"plan": plan_id, "dir": str(d), "request": v, "summary": j["summary"], "profile": j["profile"], "rows": rows, "chosen": i,
+    try:
+        homes = json.loads((d / "homes.json").read_text())["groups"]
+    except (OSError, ValueError, KeyError, TypeError):
+        homes = None                    # a plan with no tracker, or from before the homes were kept
+    return {"plan": plan_id, "dir": str(d), "request": v, "summary": j["summary"], "profile": j["profile"], "rows": rows, "chosen": i, "homes": homes,
             "badge": plan_badge(j["summary"]), "source_lines": j["summary"].get("source_lines") or [],
             "placement": placement, "links": str(d / "links.json")}
 
@@ -123,6 +127,30 @@ def via_tracker(hosts: list, view, registry: str | None = None) -> list:
     if behind and not view.can_order():
         raise JobError(f"{', '.join(behind)}: behind an agent, and this page is read only: {view.status()['why_read_only']}")
     return ["--registry", view.registry] + (["--tracker", view.text] if behind else [])
+
+
+def home_groups(hosts: list, view) -> list | None:
+    """Which of these hosts share a network now, as the tracker sees them: a sorted list of groups of host names, a host
+    of no known home alone. No address. None when the view cannot say."""
+    homes = getattr(view, "homes", None)
+    if homes is None:
+        return None
+    of = homes(view.peers())
+    by: dict = {}
+    for h in hosts:
+        by.setdefault(of.get(h) if of.get(h) is not None else ("alone", h), []).append(h)
+    return sorted(sorted(g) for g in by.values())
+
+
+def moved(plan: dict, view) -> str | None:
+    """Why a saved plan cannot start a run: its hosts are not grouped in networks as they were when it was made, so the
+    link numbers it keeps were measured on another path (a LAN that is no longer there, or one that is new). None: as it was."""
+    was = plan.get("homes")
+    now = home_groups(list(plan["request"]["hosts"]), view) if was is not None else None
+    if was is None or now is None or [list(g) for g in was] == now:
+        return None
+    text = lambda gs: "; ".join(" and ".join(g) + (" together" if len(g) > 1 else " alone") for g in gs)        # noqa: E731
+    return f"the hosts of this plan changed networks since it was made (then: {text(was)}; now: {text(now)}), and its link numbers are of the paths of then. Press Plan again"
 
 
 def registry_note(sent: dict, got: dict) -> str:
@@ -162,6 +190,10 @@ def decide(req: dict, peers_path: str = PEERS_PATH, latest: dict | None = None, 
         out = _decide(v, peers_path, run, extra)
         if note and isinstance(out, dict):
             out["registry_note"] = note
+        groups = home_groups(v["hosts"], view) if view is not None and isinstance(out, dict) and out.get("dir") else None
+        if groups is not None:          # kept with the plan: a run from it starts only while the hosts are grouped the same way
+            (Path(out["dir"]) / "homes.json").write_text(json.dumps({"groups": groups}) + "\n")
+            out["homes"] = groups
         return out
     finally:
         jobs.machines.release()

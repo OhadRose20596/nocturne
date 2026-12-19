@@ -148,3 +148,32 @@ def test_m6_a_plain_registry_file_is_refused_for_a_tracker_on_another_machine(tm
     assert type(here.reg) is Registry and here.registry == own.path
     far = TrackerView(("203.0.113.7", 50080), str(peers), str(tmp_path / "copy.sqlite"), own_code={"engine": "e", "net": "n", "compute": "c"})
     assert type(far.reg).__name__ == "Mirror"
+
+
+# ---- M7: a saved plan starts a run only while its hosts are grouped in networks as they were when it was made -------------
+class Homes(View):
+    def __init__(self, of):
+        super().__init__()
+        self.of = of
+
+    def homes(self, data):
+        return dict(self.of)
+
+
+def test_m7_a_plan_whose_hosts_changed_networks_does_not_start_a_run(tmp_path, monkeypatch):
+    peers = tmp_path / "peers.yaml"
+    peers.write_text(PEERS)
+    together = Homes({"m5": "home-1", "air": "home-1", "alice": "home-1"})
+    apart = Homes({"m5": "home-1", "air": "home-1", "alice": "home-2"})
+    assert planner.home_groups(["m5", "alice", "air"], together) == [["air", "alice", "m5"]] and planner.home_groups(["m5", "alice"], apart) == [["alice"], ["m5"]]
+    assert planner.home_groups(["m5", "alice"], Homes({"m5": None, "alice": None})) == [["alice"], ["m5"]]         # no known home: each alone
+    assert planner.home_groups(["m5"], View()) is None
+    jobs = plan_of(monkeypatch, tmp_path, ["m5", "alice"], ["m5", "alice"])
+    plan = planner.read("0" * 12)
+    plan["homes"] = planner.home_groups(["m5", "alice"], together)              # alice sat in the operator's network when the plan was made
+    ask = {"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}
+    assert jobs.build(ask, str(peers), now=0, view=together)["net"] is True
+    with pytest.raises(jobs.JobError, match=r"changed networks since it was made \(then: alice and m5 together; now: alice alone; m5 alone\).*Press Plan again"):
+        jobs.build(ask, str(peers), now=1, view=apart)
+    plan["homes"] = None                                                        # a plan from before the homes were kept starts as before
+    assert jobs.build(ask, str(peers), now=2, view=apart)["net"] is True and planner.moved(plan, apart) is None

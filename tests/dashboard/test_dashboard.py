@@ -452,6 +452,47 @@ def test_review_m6_without_a_tracker_the_plan_and_the_run_read_the_registry_file
     assert app.registry == reg and App(Store(str(tmp_path / "s2.sqlite")), peers, probe_interval=0, background_enroll=False).registry is None
 
 
+class PlanView:
+    """The little of a TrackerView a plan uses."""
+    text, registry = "192.168.1.9:50080", "/tmp/copy.sqlite"
+
+    def __init__(self, peers_path, of):
+        from nocturne.dashboard.peers import load_peers
+        self.data, self.of, self.sent = load_peers(peers_path), of, []
+
+    def peers(self):
+        return self.data
+
+    def can_order(self):
+        return True
+
+    def upload_own(self, hosts=None):
+        self.sent.append(list(hosts))
+        return {"hosts": {"m5": {"profiles": 2}}, "not_sent": [{"what": "profile gtx shapeA", "why": "HTTP 500"}]}
+
+    def refresh(self):
+        return {"error": None, "cut": ["air"], "not_sent": []}
+
+    def homes(self, data):
+        return dict(self.of)
+
+
+def test_review_m7_h8_a_plan_in_tracker_mode_keeps_the_networks_of_its_hosts_and_says_what_the_tracker_did_not_take(plan_env):
+    model, peers = plan_env
+    seen, view = {}, PlanView(peers, {"m5": "h1", "gtx": "h1", "air": "h2"})
+    d = planner.decide({"model": model, "machines": [{"name": "gtx"}, {"name": "air"}]}, peers, run=fake_planner(seen), view=view)
+    a = seen["argv"]
+    assert a[a.index("--registry") + 1] == view.registry and "--tracker" not in a and view.sent == [["m5", "gtx", "air"]]
+    assert d["homes"] == [["air"], ["gtx", "m5"]] and planner.read(d["plan"])["homes"] == d["homes"]
+    assert "m5: 2 profiles sent to the tracker" in d["registry_note"] and "1 record(s) of this machine were not taken by the tracker" in d["registry_note"]
+    assert "the copy does not hold the whole history of air" in d["registry_note"]
+    ask = {"plan": d["plan"], "mode": "custom", "prompts": ["hello"], "max_tokens": 8}
+    assert jobs.build(ask, peers, now=0, view=view)["argv"][3] == "--auto"
+    view.of["gtx"] = "h3"                                           # gtx left the operator's network after the plan
+    with pytest.raises(jobs.JobError, match="changed networks since it was made"):
+        jobs.build(ask, peers, now=1, view=view)
+
+
 def test_the_page_request_puts_this_machine_first_and_checks_k_and_budgets(plan_env):
     model, peers = plan_env
     v = planner.request({"model": model, "k": 3, "machines": [{"name": "gtx", "budget_gb": 6.5}, {"name": "nobody"}, {"name": "m5"}]}, peers)

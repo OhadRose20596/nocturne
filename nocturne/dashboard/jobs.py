@@ -279,6 +279,9 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, 
         pl = plan["placement"]
         if not pl:
             raise JobError("the planner chose no placement; nothing to run")
+        why = planner.moved(plan, view) if view is not None else None
+        if why:
+            raise JobError(why)
     else:
         pl = {p["file"]: p for p in placements()}.get(params.get("placement"))
         if not pl:
