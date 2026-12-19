@@ -390,11 +390,21 @@ On Ohad's word, after part 6 stopped. The order is `DEPLOY_DASHBOARD.md`. Each b
   - **This was not a net mode run.** The Air is also an ssh host of `peers.yaml`, so the page started its rank over ssh on the LAN, and the record has `network: None`. A rank started through an agent from the page is still not shown. Only a plan that takes `lior` gives that.
   - Live on the tracker: 99 of 124 reads of `/api/view/active` held the run: planning, hashing the weights, ranks ready, generating, writing the record (1 of 1 prompts, 83 tokens, 5.53 tokens per second). No address in any line. The token count stayed 0 while the one prompt was generating; it moves when a prompt ends.
 
+- **One 1.5B run from the page over `m5` and `lior`, a net mode run** (16:38 to 16:39, on Ohad's word): `D_auto_Qwen2.5-1.5B-Instruct_PP_2m_k1_20261219-163822`, completed. A function check, not a result row.
+  - The plan. `m5` and `lior` ticked, the M5's budget set to 3.2 GB on the page so the model needs two hosts: PP `m5 0-25 / lior 25-28`, predicted 13.1 tokens per second and 69 ms per decode step. "Estimated, low confidence": `lior` has no profile of this shape, its time per layer (2.45 ms) comes from its device summary and its 7B profile. A first plan with 2.5 GB gave `m5 0-18 / lior 18-28` and was not run.
+  - The page started `hybrid_run --tracker`, and the rank of `lior` was started through its agent. Three run files of `lior` came back through the tracker (30,720 bytes).
+  - The run: 1 prompt, 128 tokens, 13.15 tokens per second, 67 and 69 ms per decode step on the two ranks, 3,112 bytes per step (3,096 predicted), 2 frames per step as predicted. 256 frames checked at both ends, none differ. Observed: `m5` 1.31 ms per layer, `lior` 2.46. Total time on the run page 48 s.
+  - Nothing shipped: `lior` held the 0.748 GB of its slice in its cache from the runs of part 6. The plan had priced 3.7 minutes of shipping through the relay.
+  - Paths: both links (`c1`, `d0.1`) took the relay and stayed on it. Neither router answered UPnP or NAT-PMP, so no port was mapped on either side. Every link was on its final path 2.2 s before the first request. Both ends are away from the tracker host, so every byte crossed the Air's link twice.
+  - The run page has the section "Network" (a net mode run, the ladder, the path of each pair and why) and shows no public address. `record.json`, `job.json` and `coordinator.log` of this run hold public addresses; `record.json` is ignored by git (the rule of step 4), and the run folder is not committed.
+  - Live on the tracker: 46 of 65 reads of `/api/view/active` held the run: planning, opening ports, connecting the hosts, ranks ready, generating, writing the record (1 of 1 prompts, 128 tokens, 12.8 tokens per second), with the shipping line of the rank of `lior` (0 of 0 bytes to send). No address in any line.
+
 ### Found in the checks, fixed
 
 - The run page read "Total time 24 h 0 min" for the 1.5B run. The log of a run started from the page begins with the lines of the plan, one second before the start the record names, and `runs.log_end` took that step back for midnight. Now a day is counted only when the clock moves by more than half a day between two lines, in either direction. Test: `test_log_end_does_not_take_a_plan_line_a_second_before_the_start_for_midnight` (fails without the fix). Outside the code hashes. After a restart of the dashboard the page reads 14 s.
 
 ### Not done
 
-- The push, `lior2`, gtx, a run from the page with a rank behind an agent (net mode), and the pages of a run on the tracker (the dashboard runs with `--publish live`). The plan with `lior` and a run over two hosts on the LAN are done, see the checks.
+- The push, `lior2`, gtx, and the pages of a run on the tracker (the dashboard runs with `--publish live`). The tracker's page itself was not looked at in a browser during a run; its data route was read.
+- No run from the page shipped weights through the relay, and none took a mapped port: every host had its slice in the cache, and no router answered.
 - The tracker port of the Air is open to whoever reaches it. No sign in. Security is deferred by ADR-009.
