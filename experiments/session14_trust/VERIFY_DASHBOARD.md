@@ -374,7 +374,12 @@ On Ohad's word, after part 6 stopped. The order is `DEPLOY_DASHBOARD.md`. Each b
 - **A plan from the page, 1.5B, `m5` and `air`:** a layout, "One rank on m5", from the tracker's registry. The plan card says: "air: 12 profiles sent to the tracker". Those are the Air's profiles of the M5's own registry (the Air is also an ssh host of `peers.yaml`), sent up before the plan as `upload_own` does for every ssh host.
 - **One 1.5B run from the page:** `D_auto_Qwen2.5-1.5B-Instruct_single_1m_k1_20261219-162018`, one rank on the M5, 1 prompt, 128 tokens, 29.86 tokens per second, completed. A function check, not a result row.
 - **Live on the tracker:** the tracker's `/api/view/active` was read once a second from the M5 during the run. 13 of 32 reads held the run: planning, ranks ready, generating, writing the record (1 of 1 prompts, 128 tokens, 32.0 tokens per second), then gone. No public address in any line. This is the data the tracker's page draws. The page itself was not looked at in a browser during the run.
-- **Not run:** the plan with `m5`, `air`, `lior`. It may ask Lior's router for a run port and waits for Ohad's yes for this day.
+- **A plan from the page, 7B, `m5`, `air`, `lior`** (16:23 to 16:24, 93 s, on Ohad's yes for Lior's router that day): a layout, "One rank on m5". The M5's budget of 16.7 GB holds the model (15.8 GB planned), so the smallest group is one host. 14 layouts compared, 11 fit; the best with more hosts is PP `m5 0-27 / air 27-28` at 6.74 tokens per second against 7.59 for the M5 alone.
+  - No host was left out. `lior` (WSL2) answered the light probe inside the limit.
+  - Homes as the tracker sees them: `m5`, `air` in one, `lior` in another. `m5 - air` is priced on the LAN (8.0 ms, 15.7 to 17.2 MB/s), which is the home rule fix at work.
+  - `lior` had no profile: the plan measured the 7B shape on it now, through its agent, and its device summary. Both are in the tracker's registry.
+  - `m5 - lior` and `air - lior` had no link record: probed now, both on the relay (20.8 ms and 2.0 to 3.4 MB/s; 14.0 ms and 8.7 to 9.1 MB/s). No link on a mapped port was recorded. Whether Lior's router was asked cannot be read from here.
+  - **Seen, not fixed:** the Air's profile was priced from a row that the registry itself calls stale ("torch changed (2.15.0 to 2.14.1)"). The 12 rows were measured over ssh with the Air's other Python and went up to the tracker before the first plan. The plan table says so in its "where the numbers come from" lines; it did not measure the Air again. The choice here does not hang on it (the Air is in no chosen stage).
 
 ### Found in the checks, fixed
 
