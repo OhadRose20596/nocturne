@@ -35,7 +35,7 @@ def one(d):
     r = json.load(open(d + "/record.json"))
     tl = r.get("timeline") or {}
     c = tl.get("critical") or {}
-    reqs = [q for q in c.get("requests", []) if q.get("counted")]
+    reqs = [q for q in c.get("requests", []) if q.get("counted", True)]
     steps = sum(q["steps"] for q in reqs)
     if not steps or r.get("outcome") not in (None, "ok", "completed"):
         return None
@@ -58,7 +58,7 @@ def main():
                     "device_ms": round(med([o["device_ms"] for o in runs]), 1), "step_ms": round(med([o["step_ms"] for o in runs]), 1),
                     "critical_ms": round(med([o["critical_ms"] for o in runs]), 1), "slots": runs[0]["slots"],
                     "step_min": round(min(o["step_ms"] for o in runs), 1), "step_max": round(max(o["step_ms"] for o in runs), 1)})
-    ref = {m: next((o for o in out if o["label"] == ONE[m]), None) for m in ONE}
+    ref = {m: next((o for o in out if o["label"] == ONE[m] and o["model"] == m), None) for m in ONE}
     for model in ("7B", "1.5B"):
         print(f"\n**{model} bf16**\n")
         print("| configuration | runs | pieces per device per token | latency per token, ms | against one machine | device seconds per token, ms | against one machine | tokens per second |")

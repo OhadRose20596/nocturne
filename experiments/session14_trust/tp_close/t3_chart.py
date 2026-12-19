@@ -18,12 +18,16 @@ NVLINK_MS = 0.005            # 2 to 11 µs per small all-reduce (docs/LEARNING_R
 NAMED = [(0.005, "NVLink class"), (0.052, "loopback"), (0.2, "Thunderbolt"), (4.7, "Wi-Fi, 4.7 ms"), (18.0, "Wi-Fi, 18 ms")]
 
 
-def s1_curve():
-    """[(gap ms, factor)] of the M5, 7B slice, block mode, and the back to back piece in ms."""
-    j = json.load(open("experiments/session14_trust/tp_close/s1/m5/t1_qwen2.5-7b-bf16_mps.json"))
+def s1_curve(path):
+    """[(gap ms, factor)] of the M5 slice in block mode, and the back to back piece in ms."""
+    j = json.load(open(path))
     rows = [s for s in j["series"] if s["mode"] == "block"]
     p0 = next(s["all"]["piece"]["median"] for s in rows if s["gap_ms"] == 0)
     return sorted((s["all"]["gap"]["median"], s["factor"]["piece"]) for s in rows), p0
+
+
+PANELS = [("7B", "one machine (M5), part 2", "TP2 on one M5, loopback (rung 1)", "experiments/session14_trust/tp_close/s1/m5/t1_qwen2.5-7b-bf16_mps.json"),
+          ("1.5B", "one machine (M5), today", "TP2 on one M5, loopback (part 1, B4)", "experiments/session14_trust/tp_close/s1/m5/t1_qwen2.5-1.5b-bf16_mps.json")]
 
 
 def interp(curve, x):
@@ -47,13 +51,12 @@ def crossing(fn, w, lo=1e-4, hi=50.0):
     return lo
 
 
-def main():
-    table = json.load(open(S4 + "/table.json"))
-    row = lambda label: next((o for o in table if o["label"] == label), None)
-    w = row("one machine (M5), part 2")["step_ms"]
-    r1 = row("TP2 on one M5, loopback (rung 1)")
-    curve, p0 = s1_curve()
-    # f: what an all-reduce costs around the piece. In rung 1 both ranks share one GPU, so the pieces of a pair take
+def panel(ax, table, name, one_label, loop_label, s1_path, legend):
+    row = lambda label: next((o for o in table if o["label"] == label and o["model"] == name), None)
+    w = row(one_label)["step_ms"]
+    r1 = row(loop_label)
+    curve, p0 = s1_curve(s1_path)
+    # f: what an all-reduce costs around the piece. On loopback both ranks share one GPU, so the pieces of a pair take
     # 2 p0 together; what is left of the step per all-reduce is the fixed work and the loopback exchange.
     f = max(0.0, r1["step_ms"] / N - 2 * p0 - 0.052)
     c_pp = 2.0
@@ -62,33 +65,20 @@ def main():
     tp_dc = lambda x: w / 2 + N * x
     pp2 = lambda x: w + 2 * x + c_pp
     xs = [10 ** (-2.5 + i * (4.0 / 400)) for i in range(401)]
-    model = {"W_ms": w, "N": N, "p0_ms": round(p0, 3), "f_ms": round(f, 3), "c_pp_ms": c_pp, "curve": curve,
+    model = {"model": name, "W_ms": w, "N": N, "p0_ms": round(p0, 3), "f_ms": round(f, 3), "c_pp_ms": c_pp, "curve": curve,
              "crossing_ms": {"our engine": crossing(tp_ours, w), "our engine, no slowdown": crossing(tp_flat, w), "data centre engine": crossing(tp_dc, w)},
-             "at": {name: {"x_ms": x, "one machine": round(w, 1), "PP2 K 1": round(pp2(x), 1), "TP2 ours": round(tp_ours(x), 1), "TP2 no slowdown": round(tp_flat(x), 1),
-                           "TP2 data centre": round(tp_dc(x), 1)} for x, name in NAMED}}
+             "at": {nm: {"x_ms": x, "one machine": round(w, 1), "PP2 K 1": round(pp2(x), 1), "TP2 ours": round(tp_ours(x), 1), "TP2 no slowdown": round(tp_flat(x), 1),
+                         "TP2 data centre": round(tp_dc(x), 1)} for x, nm in NAMED}}
     points = []
     for o in table:
-        if o["model"] != "7B" or o["exchange_ms"] is None:
+        if o["model"] != name or o["exchange_ms"] is None:
             continue
         kind = "TP2" if o["label"].startswith(("TP2", "the same")) else "PP"
-        points.append({"label": o["label"], "x_ms": o["exchange_ms"], "step_ms": o["step_ms"], "min": o["step_min"], "max": o["step_max"], "kind": kind,
-                       "awake": "awake" in o["label"], "model_ms": round(tp_ours(o["exchange_ms"]), 1) if kind == "TP2" else None})
+        awake = "awake" in o["label"] or "locked" in o["label"]
+        points.append({"label": o["label"], "x_ms": o["exchange_ms"], "step_ms": o["step_ms"], "min": o["step_min"], "max": o["step_max"], "kind": kind, "awake": awake,
+                       "model_ms": round((tp_flat if awake else tp_ours)(o["exchange_ms"]), 1) if kind == "TP2" else None})
     model["points"] = points
-    json.dump(model, open(S4 + "/t3_model.json", "w"), indent=1)
-    for k, v in model["crossing_ms"].items():
-        print(f"TP2 beats one machine below {v:.3f} ms per exchange: {k}" if v else f"TP2 never beats one machine: {k}")
-    for name, v in model["at"].items():
-        print(name, v)
-    for p in points:
-        print(p)
-
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     oi = palette.OKABE_ITO
-    plt.rcParams.update({"font.size": 9, "axes.edgecolor": palette.GRID, "axes.labelcolor": palette.TEXT, "text.color": palette.TEXT,
-                         "xtick.color": palette.TEXT_2, "ytick.color": palette.TEXT_2})
-    fig, ax = plt.subplots(figsize=(9.0, 5.4), dpi=160)
     ax.set_xscale("log"); ax.set_yscale("log")
     ax.plot(xs, [w] * len(xs), color=oi["black"], lw=1.6, label="one machine (measured)")
     ax.plot(xs, [pp2(x) for x in xs], color=oi["bluish green"], lw=1.6, ls=(0, (5, 2)), label="PP2 at K 1 (model)")
@@ -101,26 +91,46 @@ def main():
             ax.plot([cx], [w], marker="o", ms=7, mfc="white", mec=color, mew=1.8, zorder=5)
             ax.annotate(f"{cx:.2f} ms", (cx, w), textcoords="offset points", xytext=(0, -16 if key == "our engine, no slowdown" else 9), ha="center", fontsize=7.5, color=color)
     kinds = {"pp": ("s", oi["bluish green"], oi["bluish green"], "PP run (measured)"), "tp": ("o", oi["vermillion"], oi["vermillion"], "TP2 run, two devices (measured)"),
-             "one_gpu": ("o", "white", oi["vermillion"], "TP2 run, both ranks on one GPU (measured)"), "awake": ("D", oi["orange"], oi["orange"], "TP2 run, devices kept awake (measured)")}
-    seen = set()
-    for p in points:
-        k = "pp" if p["kind"] == "PP" else "awake" if p["awake"] else "one_gpu" if "one M5" in p["label"] else "tp"
-        mk, face, edge, text = kinds[k]
-        ax.plot([p["x_ms"]], [p["step_ms"]], marker=mk, ms=6.5, mfc=face, mec=palette.TEXT if face != "white" else edge, mew=0.7 if face != "white" else 1.6, ls="none", zorder=6,
-                label=None if k in seen else text)
-        seen.add(k)
-    for x, name in NAMED:
+             "one_gpu": ("o", "white", oi["vermillion"], "TP2 run, both ranks on one GPU (measured)"), "awake": ("D", oi["orange"], oi["orange"], "TP2 run, a device kept awake (measured)")}
+    for k, (mk, face, edge, text) in kinds.items():
+        pts = [p for p in points if ("pp" if p["kind"] == "PP" else "awake" if p["awake"] else "one_gpu" if "one M5" in p["label"] else "tp") == k]
+        ax.plot([p["x_ms"] for p in pts], [p["step_ms"] for p in pts], marker=mk, ms=6.5, mfc=face, mec=palette.TEXT if face != "white" else edge,
+                mew=0.7 if face != "white" else 1.6, ls="none", zorder=6, label=text)
+    for x, nm in NAMED:
         ax.axvline(x, color=palette.GRID, lw=0.8, zorder=0)
-        ax.text(x, 0.985, name, transform=ax.get_xaxis_transform(), rotation=90, va="top", ha="right", fontsize=7, color=palette.TEXT_2)
-    ax.set_xlim(xs[0], xs[-1]); ax.set_ylim(25, 3000)
-    ax.set_xlabel("time of one exchange of a hidden state between the two devices, ms (log scale)")
+        ax.text(x, 0.985, nm, transform=ax.get_xaxis_transform(), rotation=90, va="top", ha="right", fontsize=7, color=palette.TEXT_2)
+    ax.set_xlim(xs[0], xs[-1]); ax.set_ylim(w / 5, w * 25)
     ax.set_ylabel("decode step, ms per token (log scale)")
-    ax.set_title("7B bf16, two equal devices of the M5's class: decode step against the latency of the link\n"
-                 "open rings on the black line: where each TP2 line crosses one machine", loc="left", fontsize=9)
+    ax.set_title(f"{name} bf16, two equal devices of the M5's class. Open rings: where each TP2 line crosses one machine", loc="left", fontsize=9)
     ax.grid(True, which="major", color=palette.GRID, lw=0.6)
-    ax.legend(loc="lower right", frameon=True, facecolor="white", edgecolor=palette.GRID, framealpha=0.95, fontsize=7.5)
+    if legend:
+        ax.legend(loc="lower right", frameon=True, facecolor="white", edgecolor=palette.GRID, framealpha=0.95, fontsize=7)
+    return model
+
+
+def main():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.size": 9, "axes.edgecolor": palette.GRID, "axes.labelcolor": palette.TEXT, "text.color": palette.TEXT,
+                         "xtick.color": palette.TEXT_2, "ytick.color": palette.TEXT_2})
+    table = json.load(open(S4 + "/table.json"))
+    fig, axes = plt.subplots(2, 1, figsize=(9.0, 10.0), dpi=160)
+    models = []
+    for ax, (name, one_label, loop_label, s1_path), legend in zip(axes, PANELS, (True, False)):
+        m = panel(ax, table, name, one_label, loop_label, s1_path, legend)
+        models.append(m)
+        print(f"== {name}: W {m['W_ms']} ms, p0 {m['p0_ms']} ms, f {m['f_ms']} ms")
+        for k, v in m["crossing_ms"].items():
+            print(f"   TP2 beats one machine below {v:.3f} ms per exchange: {k}" if v else f"   TP2 never beats one machine: {k}")
+        for nm, v in m["at"].items():
+            print("  ", nm, v)
+        for p in m["points"]:
+            print("   point", p["label"], "| x", p["x_ms"], "| measured", p["step_ms"], "| model", p["model_ms"])
+    axes[-1].set_xlabel("time of one exchange of a hidden state between the two devices, ms (log scale)")
     fig.tight_layout()
     fig.savefig(S4 + "/t3_chart.png")
+    json.dump(models, open(S4 + "/t3_model.json", "w"), indent=1)
 
 
 main()
