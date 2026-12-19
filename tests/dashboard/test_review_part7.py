@@ -53,3 +53,50 @@ def test_h4_the_plan_answer_holds_no_address_the_tracker_saw(tmp_path, monkeypat
     assert SEEN not in text and SEEN6 not in text
     assert got["summary"]["sources"]["hosts"]["m5"] == {"source": "registry", "age_s": 60.0, "stale": [], "row": "agent"}
     assert got["profile"]["links"]["m5 -> air"]["lan"] == {"rtt_ms": 2.0, "_source": "agent"}
+
+
+# ---- H5: a run from a plan names the tracker when any candidate of the plan is behind an agent ---------------------------
+class View:
+    text, registry = "192.168.1.9:50080", "/tmp/copy.sqlite"
+
+    def __init__(self, order=True):
+        self.order = order
+
+    def peers(self):
+        return {"peers": {"m5": {"ssh": None, "backend": "metal", "python": "/usr/bin/true"}, "air": {"ssh": "air", "backend": "metal"},
+                          "alice": {"agent": True, "backend": "cuda"}}}
+
+    def can_order(self):
+        return self.order
+
+    def status(self):
+        return {"why_read_only": "no operator key"}
+
+
+def plan_of(monkeypatch, tmp_path, candidates, winner):
+    from nocturne.dashboard import jobs
+    monkeypatch.setattr(jobs, "SESSION_DIR", tmp_path / "experiments" / "dashboard")
+    monkeypatch.setattr(jobs, "JOBS", tmp_path / "jobs")
+    request = {"hosts": candidates, "model": "/models/M-Q8_0.gguf", "k": 1, "requester": "m5", "budgets": {h: 8.0 for h in candidates},
+               "max_seq_len": 2048, "allow_extra_hosts": False}
+    plan = {"request": request, "links": str(tmp_path / "links.json"),
+            "placement": {"file": str(tmp_path / "placement_auto.yaml"), "name": "auto_M_single_1m_k1", "hosts": winner}}
+    monkeypatch.setattr(planner, "read", lambda plan_id: plan)
+    return jobs
+
+
+def test_h5_the_run_of_a_plan_keeps_the_tracker_when_a_candidate_that_did_not_win_is_behind_an_agent(tmp_path, monkeypatch):
+    peers = tmp_path / "peers.yaml"
+    peers.write_text(PEERS)
+    jobs = plan_of(monkeypatch, tmp_path, ["m5", "alice"], ["m5"])              # the winner is the operator alone
+    b = jobs.build({"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, str(peers), now=0, view=View())
+    argv = b["argv"]
+    assert argv[argv.index("--hosts") + 1] == "m5,alice" and argv[argv.index("--tracker") + 1] == View.text and b["net"] is True
+    assert argv[argv.index("--registry") + 1] == View.registry
+    with pytest.raises(jobs.JobError, match="alice: behind an agent, and this page is read only"):
+        jobs.build({"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, str(peers), now=1, view=View(order=False))
+    with pytest.raises(jobs.JobError, match="hosts not in peers.yaml: alice"):    # with no tracker the candidate cannot resolve: said here, before a launch
+        jobs.build({"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, str(peers), now=2)
+    jobs = plan_of(monkeypatch, tmp_path, ["m5", "air"], ["m5"])                # no candidate behind an agent: a LAN run, as before
+    b = jobs.build({"plan": "0" * 12, "mode": "custom", "prompts": ["hello"], "max_tokens": 8}, str(peers), now=3, view=View())
+    assert "--tracker" not in b["argv"] and b["net"] is False and b["argv"][b["argv"].index("--registry") + 1] == View.registry

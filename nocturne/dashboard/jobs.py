@@ -291,16 +291,18 @@ def build(params: dict, peers_path: str = PEERS_PATH, now: float | None = None, 
         raise JobError(f"run id {run_id} exists; run ids are never reused")
     peers = load_peers(peers_path)
     known = view.peers()["peers"] if view is not None else peers["peers"]
-    missing = [h for h in pl["hosts"] if h not in known]
+    # a run from a plan plans again over every candidate of the request, so each of them must resolve, not the winner alone
+    hosts = list(dict.fromkeys(list(plan["request"]["hosts"]) + list(pl["hosts"]))) if plan else list(pl["hosts"])
+    missing = [h for h in hosts if h not in known]
     if missing:
         raise JobError(f"hosts not in peers.yaml{' and not at the tracker' if view is not None else ''}: {', '.join(missing)}")
-    behind = [h for h in pl["hosts"] if known[h].get("agent")]
+    behind = [h for h in hosts if known[h].get("agent")]
     if behind and view is None:
         raise JobError(f"{', '.join(behind)}: behind an agent. Start the dashboard with --tracker HOST:PORT to run with such a host")
     from . import planner
     source = ["--auto"] + planner.plan_args(plan["request"], plan["links"]) if plan else ["--placement", pl["file"]]
     argv = [operator_python(peers), "-m", "nocturne.dashboard.launch_run"] + source + [
-        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path] + planner.via_tracker(pl["hosts"], view)
+        "--session-dir", f"experiments/{SESSION}", "--run-id", run_id, "--peers", peers_path] + planner.via_tracker(hosts, view)
     if params.get("timeline", True):
         argv.append("--timeline")
     if not params.get("ship_weights", True):
