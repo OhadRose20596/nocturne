@@ -1,0 +1,16 @@
+# Session 14 part 6, S3: 1.5B bf16, one TP group of the M5 and lior over Wi-Fi at Lior's home, equal shares (memory allows them)
+model: qwen2.5-1.5b-bf16
+coordinator: {host: m5}
+reduce_dtype: float32
+max_seq_len: 4096
+prefill_max: 256
+granule: 128
+allow_mixed_devices: true
+stages:
+  - name: s0
+    layers: [0, 28]
+    embed: true
+    lm_head: true
+    ranks:
+      - {host: m5, device: mps, port: 50070}
+      - {host: lior, device: cuda, port: 50070}

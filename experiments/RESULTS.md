@@ -1195,3 +1195,73 @@ Notes, each needed to read the rows.
 - The raw `record.json` and `job.json` of these 16 runs hold the public addresses of the two homes and are not in the repository. Copies of the records with the addresses replaced by names are in `experiments/session14_trust/away/records/`, with the sha256 of each raw file.
 
 Not a result: the comparison with the home runs. They used another day, the M5 on power, and for PP 3 another third host (gtx).
+
+## 2026-12-19: session 14 part 6, the TP question at Lior's home (`06_TP_CLOSE.md`): a wait between pieces, the floor, TP2 against one machine
+
+Date 2026-12-19, 11:27 to 12:55, at Lior's home. Our torch engine, no llama.cpp. Engine hash `1ef69edc03ea`, compute hash `dad1580611c2`, networking hash `80afab2f2052`; no hashed file changed. Commits `9cebebd` to `8dfa42e` (tools under `experiments/session14_trust/tp_close/`, placements, predictions, records; no engine code). Predictions: `PREDICTIONS.md` block T, committed before each step. The record: `VERIFY.md` section 29. The Air was not used.
+
+Hosts: the M5 (MMF4FWRG4R, Apple M5 GPU, mps, torch 2.14.1), on power in every run. `lior` (Lior's laptop, NVIDIA RTX 2000 Ada laptop GPU, 8188 MiB, cuda, WSL2 mirrored, torch 2.14.1+cu130), on power in every series and run. `lior2` (a second laptop, NVIDIA GeForce RTX 2050, 4.3 GB, cuda, WSL2 in NAT mode, torch 2.14.1+cu130), on power, S1 only. All three are Wi-Fi stations of one access point. No wired link.
+
+### S1: a wait between two pieces on one device, no network
+
+Tool `tp_close/t1_gap.py`: one slice of one layer at share 0.5 through the engine's layer code, 500 pieces per gap, the first 20 dropped. Raw files and GPU clocks: `tp_close/s1/`. The table per device and gap: `tp_close/S1_wait.md`. Factor of the median piece against back to back, the host asleep during the wait (`block`):
+
+| device | slice | back to back, ms | 1 ms | 5 ms | 10 ms | 20 ms | 20 ms, host spinning | 20 ms, tiny kernels during the wait | GPU clock back to back, MHz | GPU clock at 20 ms, MHz |
+|---|---|---|---|---|---|---|---|---|---|---|
+| M5 | 7B | 1.30 | 2.88 | 3.07 | 3.18 | 3.31 | 2.27 | 1.03 | 1620 | 338 |
+| M5 | 1.5B | 0.47 | 3.11 | 4.54 | 4.73 | 4.95 | 2.38 | 1.13 | not sampled | not sampled |
+| lior | 7B | 1.1 | 1.10 | 1.47 | 2.13 | 4.47 | 4.02 | 1.28 | 1900 to 2100 | 210 to 255 |
+| lior | 1.5B | 0.6 to 0.8 | 1.1 | 1.29 | 2.85 | 4.95 | 6.99 | 3.14 | 1455 | 210 to 255 |
+| lior2 | 7B | 2.39 | 1.04 | 1.18 | 1.53 | 1.79 | 1.54 | 1.14 | 1717 | 210 |
+| lior2 | 1.5B | 0.72 | 1.27 | 2.00 | 6.03 | 4.84 | 4.10 | 3.45 | 1155 to 1380 | 210 |
+| lior, GPU clock locked at 2100 MHz | 7B | 1.09 | 1.01 | 1.30 | 1.42 | 1.60 | 1.41 | not run | 2100 | 2100 |
+| lior, GPU clock locked at 2100 MHz | 1.5B | 0.53 | 1.19 | 1.66 | 2.38 | 2.67 | 2.93 | not run | 2100 | 2100 |
+
+The M5's clocks are from a second series beside `sudo powermetrics` (`tp_close/s1/m5_pm/`), a sample every 28 ms. The locked series on `lior` is from the tool's printed lines; its files stayed on `lior` when the Wi-Fi fell.
+
+### S2: the floor of the all-reduces, `arfloor`, 57 exchanges per round, 50 rounds, our transport, Wi-Fi
+
+| pair | hidden | time | per exchange, ms | a round: median (10th to 90th percentile), ms | file |
+|---|---|---|---|---|---|
+| M5 and lior | 3584 | 11:51:03 | 5.02 | 286 (262 to 460) | printed only (the file name was used again) |
+| M5 and lior | 1536 | 11:51:24 | 4.34 | 247 (230 to 294) | `tp_close/s2/arfloor_m5_lior_h1536_t1.json` |
+| M5 and lior | 3584 | 11:51:42 | 5.16 | 294 (266 to 440) | `tp_close/s2/arfloor_m5_lior_h3584_t1.json` |
+| M5 and lior | 1536 | 12:02:53 | 4.15 | 236 (227 to 259) | `tp_close/s3/arfloor_m5_lior_h1536_before_tp2_15b.json` |
+| M5 and lior | 3584 | 12:03:10 | 4.77 | 272 (257 to 296) | `tp_close/s3/arfloor_m5_lior_h3584_before_tp2_15b.json` |
+| M5 and lior | 1536 | 12:16 | 4.27 | 244 (231 to 283) | `tp_close/s3/arfloor_m5_lior_h1536_after_tp2_15b.json` |
+| M5 and lior | 3584 | 12:16 | 5.06 | 289 (267 to 329) | `tp_close/s3/arfloor_m5_lior_h3584_after_tp2_15b.json` |
+| M5 and lior | 1536 | 12:49:01 | 4.34 | 247 (232 to 331) | `tp_close/s3/arfloor_m5_lior_h1536_before_awake_15b.json` |
+| M5 and lior | 3584 | 12:49:21 | 4.81 | 274 (260 to 302) | `tp_close/s3/arfloor_m5_lior_h3584_before_awake_15b.json` |
+
+Not measured: the pairs with `lior2` (it cannot be dialed and has no shell; the pasted line did not run before the Wi-Fi fell). Not possible without a hashed change: `arfloor` between the M5 and the Air through the tracker.
+
+### S3: TP2 against one machine, the M5 and `lior`, over ssh on Lior's LAN (no tracker)
+
+Placements `B4_15b_single.yaml`, `T6_15b_single_lior.yaml`, `T6_15b_tp2_m5_lior.yaml` (one group, equal shares), `B4_7b_single.yaml`. Workload W1, `--warmup 1 --link-probe --network wifi --timeline --host-probe`. `lior` ran from its checkout at commit `5ee59a3` (same engine hash). Rank ports were bound to the LAN addresses for the time of a run; security is deferred by ADR-009.
+
+| run | what | start | round trip m5 - lior, ms | tokens | workload tok/s | decode step, ms | compute per step, ms | all-reduce wait per step, ms | compute summed over devices per token, ms | identity |
+|---|---|---|---|---|---|---|---|---|---|---|
+| T6_15b_single_m5_r1 | 1.5B, one rank, M5 (mps) | 11:59 |  | 320 | 28.87 | 33.8 | m5 33.8 |  | 33.8 | 8 of 8 |
+| T6_15b_single_m5_r2 | 1.5B, one rank, M5 (mps) | 12:00 |  | 320 | 26.53 | 37.0 | m5 37.0 |  | 37.0 | 8 of 8 |
+| T6_15b_single_m5_r3 | 1.5B, one rank, M5 (mps) | 12:00 |  | 320 | 26.81 | 36.5 | m5 36.5 |  | 36.5 | 8 of 8 |
+| T6_15b_single_m5_warm_r1 | 1.5B, one rank, M5, the warmer process beside it | 12:29 |  | 320 | 26.78 | 33.7 | m5 33.7 |  | 33.7 | 8 of 8 |
+| T6_15b_single_m5_warm_r2 | 1.5B, one rank, M5, the warmer process beside it | 12:29 |  | 320 | 29.53 | 33.1 | m5 33.1 |  | 33.1 | 8 of 8 |
+| T6_15b_single_m5_warm_r3 | 1.5B, one rank, M5, the warmer process beside it | 12:30 |  | 320 | 29.56 | 33.1 | m5 33.1 |  | 33.1 | 8 of 8 |
+| T6_15b_single_lior_r1 | 1.5B, one rank, lior (cuda) | 12:00 |  | 320 | 29.32 | 33.8 | lior 33.7 |  | 33.7 | no reference for cuda |
+| T6_15b_single_lior_r2 | 1.5B, one rank, lior (cuda) | 12:01 |  | 320 | 34.75 | 28.4 | lior 28.3 |  | 28.3 | no reference for cuda |
+| T6_15b_single_lior_r3 | 1.5B, one rank, lior (cuda) | 12:02 |  | 320 | 33.66 | 29.4 | lior 29.3 |  | 29.3 | no reference for cuda |
+| PRE_T6_15b_single_lior_r1 | 1.5B, one rank, lior, the trial run | 11:58 |  | 320 | 33.73 | 29.3 | lior 29.2 |  | 29.2 | no reference for cuda |
+| PRE_T6_15b_tp2_m5_lior_r1 | 1.5B, TP2 equal shares, the cache fill run | 12:03 | 5.0, 5.5 | 320 | 2.4 | 393.1 | m5 91.2, lior 140.0 | m5 225.4, lior 191.6 | 231.1 | 8 of 8 |
+| T6_15b_tp2_m5_lior_r1 | 1.5B, TP2, M5 and lior, equal shares | 12:06 | 5.0, 5.4 | 320 | 2.24 | 425.4 | m5 85.4, lior 151.4 | m5 263.8, lior 206.9 | 236.8 | 8 of 8 |
+| T6_15b_tp2_m5_lior_r2 | 1.5B, TP2, M5 and lior, equal shares | 12:09 | 6.2, 6.6 | 320 | 2.16 | 430.9 | m5 82.5, lior 151.6 | m5 272.4, lior 213.3 | 234.1 | 8 of 8 |
+| T6_15b_tp2_m5_lior_r3 | 1.5B, TP2, M5 and lior, equal shares | 12:12 | 11.6, 5.2 | 320 | 2.16 | 432.1 | m5 90.4, lior 148.0 | m5 263.0, lior 218.3 | 238.5 | 8 of 8 |
+| T6_15b_tp2_m5_lior_lgc_r1 | 1.5B, TP2, lior's GPU clock locked at 2100 MHz | 12:49 | 5.0, 5.3 | 320 | 3.07 | 303.1 | m5 92.7, lior 50.6 | m5 144.4, lior 207.6 | 143.3 | 8 of 8 |
+| T6_7b_single_m5_r1 | 7B, one rank, M5 (mps) | 12:42 |  | 320 | 8.0 | 122.6 | m5 122.6 |  | 122.6 | 8 of 8 |
+| T6_7b_single_m5_r2 | 7B, one rank, M5 (mps) | 12:43 |  | 320 | 8.08 | 121.3 | m5 121.3 |  | 121.3 | 8 of 8 |
+| T6_7b_single_m5_r3 | 7B, one rank, M5 (mps) | 12:44 |  | 320 | 7.95 | 123.5 | m5 123.5 |  | 123.5 | 8 of 8 |
+
+Not result rows: `T6_15b_tp2_m5_lior_lgc_r2` (outcome error, LinkLost: the Wi-Fi fell at about 12:54), `T6_15b_tp2_m5_lior_lgc_r3` (preflight failed, no ssh), `T6_15b_tp2_m5_lior_awake_r1` (stopped by me before its first request). Not run: TP2 with the clock locked and the warmer on the M5, TP2 of the 7B model on this pair, the pair `lior` with `lior2` (rung 4).
+
+The warmer (`tp_close/warmer.py`, a separate process, a 64 by 64 matmul and a sync in a loop) beside `t1_gap.py` in `block` on the M5, `tp_close/s3/warmer/`: without it a piece after a wait of 5 ms costs 4.3 times (1.5B slice) and 2.9 times (7B slice); with no pause between kernels 1.1 and 1.1 times (5000 kernels per second, 0.28 of one core); with a pause of 0.1 ms 1.2 and 1.3 times; with 0.3 ms 2.0 and 1.1 to 1.2 times; with 1 and 3 ms it does not hold. The first take of this check (`none`, `p0`, `p0.3`, `p1`, `p3`) had a disturbed run without a warmer and is kept as it is; the second take (`*_b`, `none_c`) is the one to read.
+
+What it shows. A wait between two pieces makes the next piece 3 to 5 times slower on every device, with no network, and the GPU clock is the first cause. TP2 on a link of 4.2 ms per exchange gives 2.2 tokens per second against 27 to 29 for one machine, with 6.5 times the device seconds. With the laptop's clock locked, one run: 3.07 tokens per second, its compute a third. The numbers per token and the model for other links are in `FOR_CHEN.md`, section "Work against latency", and `tp_close/s4/`.

@@ -1297,3 +1297,129 @@ On Ohad's word the four hosts were sent to sleep after the last commit.
 - The Surface and gtx: from inside WSL, PowerShell `[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`, started detached with a delay of 4 s. Both stopped answering on their ssh port within 40 s.
 - The Air: the `caffeinate` I had started was ended by its process id, then `pmset sleepnow`. Its power log shows "Entering Sleep state due to 'Software Sleep'" at 00:27:06. On AC a sleeping Mac still answers ping and ssh for a moment (it wakes in the dark and sleeps again), so the log is the check, not ssh.
 - The M5: the `caffeinate` of the runs was ended by its process id, then `pmset sleepnow` with a delay, as the last action of the session.
+
+## 29. Part 6 (`06_TP_CLOSE.md`): the TP question at Lior's home (2026-12-19, 11:10 to 13:05)
+
+The question: TP needs about 0.7 s of device compute per token against 0.13 s for one machine, and section 24.4 explains it by a device that computes slower after a wait. Part 6 tests that directly, finds which side it is, and runs TP2 on the shortest link in this home. The tables are in `experiments/RESULTS.md`, block of 2026-12-19 "session 14 part 6". The page for the supervisor is `FOR_CHEN.md`, section "Work against latency". Predictions: `PREDICTIONS.md` block T, each committed before its step (`9cebebd` 11:25, `a826bf0` 11:47, `6a27fbe` 11:57).
+
+### 29.1 The rules of the prompt, and whether they held
+
+- No file of the engine hash, the compute hash or the networking hash changed. The hashes at the end are `1ef69edc03ea`, `dad1580611c2`, `80afab2f2052`, the same on the M5, the Air, `lior` and `lior2`. Every new tool is under `tp_close/` and imports the engine's code.
+- The Air was used in no run. Its tracker and agent kept running at Ohad's home.
+- Power. The M5 was on AC in every series and run (`pmset`, and the host probe of each run). `lior` was on battery at S0 (62 percent); Lior plugged it in before its first series, and every series and run of `lior` is on AC. `lior2` was on AC.
+- No router was asked for anything. The runs of S3 went over ssh on Lior's LAN with no tracker. Rank ports were bound to the LAN addresses for the time of a run. Security is deferred by ADR-009.
+
+### 29.2 S0: what is here
+
+`tp_close/S0_inventory.md`. Three machines, all Wi-Fi stations of one access point: the M5 (mps), `lior` (RTX 2000 Ada laptop GPU, 8 GB, WSL2 mirrored, ssh on the LAN), `lior2` (RTX 2050, 4.3 GB, WSL2 in NAT mode, no ssh, cannot be dialed). No wired link. Two CUDA machines are here, but rung 4 could not run (29.9).
+
+### 29.3 S1: a wait between two pieces, one device, no network
+
+The tool `tp_close/t1_gap.py` runs one slice of one layer at share 0.5 through the engine's layer code, 500 pieces per gap, the first 20 dropped. Modes: `block` (the host sleeps in the wait), `cpu_spin` (the host polls), `gpu_warm` (tiny kernels on the device in the wait). The record per device is `tp_close/S1_wait.md`. The raw files are under `tp_close/s1/`.
+
+- The slowdown exists on all three devices with no network at all. At a wait of 20 ms a piece costs 3.3 times (M5), 4.5 times (`lior`) and 1.8 times (`lior2`) on the 7B slice, and 4.8 to 5.0 times on the 1.5B slice.
+- The M5 is the most sensitive at short waits: 2.9 times at 1 ms. The CUDA laptops need 10 ms and more.
+- `gpu_warm` removes it on the M5 (1.03 to 1.13) and on the 7B slice of the CUDA laptops (1.14 to 1.28). It does not remove it on their 1.5B slice at 20 ms (3.1 and 3.5).
+- `cpu_spin` removes part of it on the M5 (2.3 to 2.4 at 20 ms) and none of it on `lior`.
+- The clocks say the same. `lior`: about 2000 MHz back to back, 210 to 255 MHz at waits of 10 ms and more (`nvidia-smi`, a sample beside each series). `lior2`: 1717 MHz, then 210 MHz. The M5, from a second series beside `sudo powermetrics` that Ohad started (`tp_close/s1/m5_pm/`, a sample every 28 ms, read by `tp_close/t1_pm.py`): the GPU at 1620 MHz back to back and 338 MHz from a wait of 1 ms on in `block`; in `gpu_warm` 1620 MHz at every gap; in `cpu_spin` 1620 MHz at 1 ms and 338 MHz at 20 ms. The fast CPU cluster falls from 4455 MHz to 2347 MHz at 20 ms in `block` and stays at 4400 to 4500 MHz in `cpu_spin`.
+- So on the M5 both sides take part: the GPU clock (the larger part) and the CPU clock of the host that issues the kernels. On the CUDA laptops it is the GPU clock first.
+- The sampler itself costs: the factors of the M5 in the series beside `powermetrics` are 1.60, 2.50 and 2.32, lower than in the series without it. The clock table is from that series, the factor table from the series without it.
+
+The same series on `lior` with its GPU clock locked at 2100 MHz (Ohad ran `nvidia-smi -lgc 2100,2100` in an administrator PowerShell; the lock was accepted, and `nvidia-smi` showed 2100 MHz idle and under load):
+
+| slice | back to back, ms | 1 ms | 5 ms | 10 ms | 20 ms | 20 ms, `cpu_spin` |
+|---|---|---|---|---|---|---|
+| 7B | 1.09 | 1.01 | 1.30 | 1.42 | 1.60 | 1.41 |
+| 1.5B | 0.53 | 1.19 | 1.66 | 2.38 | 2.67 | 2.93 |
+
+With the lock the device part (the sync time) no longer rises with the wait: 0.62 to 0.92 ms on the 7B slice, 0.13 to 0.15 ms on the 1.5B slice. What still rises is the host's issue time (0.48 to 1.11 ms and 0.41 to 1.04 ms). The cause of that part was not found; `cpu_spin` does not remove it. These numbers are from the tool's printed lines. The files are in `~/tp_close/out_lgc` on `lior` and were not fetched before the Wi-Fi fell.
+
+### 29.4 S2: the floor of the all-reduces
+
+`arfloor`, our transport, 57 exchanges per round, 50 rounds, `lior` serving on port 50075 of its LAN address, the M5 the client. Nine rounds of measurements between 11:51 and 12:49. Per exchange: 4.77 to 5.16 ms at hidden 3584, 4.15 to 4.34 ms at hidden 1536. The 90th percentile of a round is 1.1 to 1.6 times the median. The link did not show two states.
+
+- The pairs with `lior2` were not measured. It cannot be dialed and has no shell, so its side is a line that Ohad pastes there. The listeners on the M5 and on `lior` waited for it. The power cut came first and the listeners expired.
+- `arfloor` between the M5 and the Air through the tracker cannot run without a hashed change: it dials a plain TCP port on the far side, the Air is reached only through the tracker, and the agent's order list has no such order. The wait of one all-reduce in the C4 run (7.9 ms) stands in.
+
+### 29.5 S3: TP2 against one machine
+
+The pair is the M5 and `lior`, not the two CUDA laptops (29.9). How the runs were made: the M5 is the operator, `lior` is reached over ssh on the LAN, the peers file is `~/.nocturne/peers_tpclose.yaml` on the M5, and the series script is `tp_close/s3_series.sh`. `lior` ran from its own checkout, brought from `1d39b45` to `5ee59a3` with `git pull --ff-only` (the same engine hash). The model is 1.5B bf16, because one rank of 7B does not fit on `lior` (8 GB) and equal shares of 7B do not fit either.
+
+Medians of three runs, W1, 320 tokens, the token check 8 of 8 on every run with the M5 in it:
+
+| what | tok/s | decode step, ms | compute per step, ms | all-reduce wait per step, ms | compute summed per token, ms |
+|---|---|---|---|---|---|
+| one rank, M5 | 26.8 | 36.5 | 36.5 | | 36.5 |
+| one rank, `lior` | 33.7 | 29.4 | 29.3 | | 29.3 |
+| TP2, equal shares | 2.16 | 430.9 | m5 85.4, lior 151.4 | m5 263.8, lior 213.3 | 236.8 |
+| TP2, `lior`'s clock locked (one run) | 3.07 | 303.1 | m5 92.7, lior 50.6 | m5 144.4, lior 207.6 | 143.3 |
+
+- The floor of the link is 57 times 4.2 ms, 240 ms: 56 percent of the plain TP2 step and 79 percent of the locked one.
+- The piece against back to back, as in 24.4. The M5: 1.45 to 1.59 ms against 0.47 ms, 3.1 to 3.4 times. `lior`: 2.60 to 2.66 ms against 0.6 to 0.8 ms, 3.3 to 4.4 times. S1 said 1.3 times for `lior` at a wait of 5 ms, so the run is harder on it than the series. In the run the device idles for the all-reduce wait (3.6 to 3.8 ms) and the host copy (about 1 ms) and works about a third of the time. The exact cause was not established.
+- With the clock locked `lior`'s piece is 0.89 ms against 0.53 ms back to back with the lock, 1.7 times. Its compute per step fell to a third. The step fell by 30 percent. This is one run. The second run died with the Wi-Fi.
+- The compute summed over both devices is 6.5 times one machine in plain TP2 and 3.9 times with the laptop locked. The M5's part did not change (it was not kept awake in that run).
+- The TP2 with both devices kept awake (the lock on `lior` and the warmer on the M5) did not run.
+
+The warmer (`tp_close/warmer.py`): a separate process, a 64 by 64 matmul and a device sync in a loop.
+
+- Its cost alone: one rank of 1.5B on the M5 with the warmer beside it, three runs, 26.8 to 29.6 tok/s and 33.1 to 33.7 ms a step, against 26.5 to 28.9 and 33.8 to 37.0 without it. No cost is visible; the runs with it are a little faster, inside the spread of the day.
+- Whether it holds the clock: `t1_gap.py` in `block` beside it (`tp_close/s3/warmer/`, the folders with `_b` and `none_c`). Without it a piece after a wait of 5 ms costs 4.3 times (1.5B) and 2.9 times (7B). With no pause between kernels: 1.1 and 1.1 (5000 kernels a second, 0.28 of one core). With a pause of 0.1 ms: 1.2 and 1.3. With 0.3 ms: 2.0 and 1.1 to 1.2. With 1 ms and 3 ms it does not hold.
+- So a separate process can hold the M5's GPU clock, as predicted, but only at a high rate of kernels. A low duty does not do it.
+- The first take of this check had a run without a warmer that showed no slowdown at all (0.86 ms back to back). The cause was not found; Microsoft Defender and the DLP agent were busy on the M5 at that minute. The take is kept as it is (`none`, `p0`, `p0.3`, `p1`, `p3`) and is not the one to read.
+
+One rank of 7B on the M5 today: 7.95 to 8.08 tok/s, 121.3 to 123.5 ms a step.
+
+### 29.6 S4: the table and the chart
+
+`tp_close/s4_table.py` reads the records of parts 1, 2, 5 and 6 and writes `tp_close/s4/table.json`. Latency per token is the sum of the request times over the sum of the steps of the counted requests. Device milliseconds per token is the device compute in the window over the tokens. Both are in `FOR_CHEN.md`.
+
+`tp_close/t3_chart.py` draws the decode step against the time of one exchange, from the NVLink class to Wi-Fi, for two equal devices of the M5's class: one machine, PP2 at K 1, TP2 of our engine with the slowdown of S1, TP2 with the devices kept awake, and TP2 of a data centre engine (half the work each, the exchange only). The constants and the crossings are in `tp_close/s4/t3_model.json`.
+
+- 7B: TP2 of our engine beats one machine below 0.33 ms per exchange, kept awake below 0.70 ms, a data centre engine below 1.09 ms. 1.5B: our engine never beats one machine; a data centre engine does below 0.32 ms.
+- The model against the runs: rung 5, 502 ms measured and 502 ms in the model. Rung 3, 1437 against 1220 (18 percent under). C4, 796 against 692 (15 percent under). Today's TP2, 431 against 364 (18 percent under). Today with the laptop locked, 303 against 279. The model has two equal devices and the M5's slowdown curve; the runs have a slower second device and unequal shares, so it is low for them.
+- Measured: every point, the floors, the piece times, the slowdown curve of the M5. Assumed: the NVLink class exchange time (two sources in `docs/LEARNING_RESOURCES.md`), the Thunderbolt exchange time, the data centre engine line, the 2 ms of PP2.
+
+### 29.7 Predictions against results
+
+| step | prediction | result | |
+|---|---|---|---|
+| S1 | the slowdown exists with no network | yes, on all three | held |
+| S1 | M5 `block` at 1, 5, 20 ms: 1.3 to 2.0, 2.5 to 3.5, 2.5 to 4.5 | 2.9, 3.1, 3.3 (7B) | 1 ms above the range |
+| S1 | M5 `gpu_warm` 1.2 or less; `cpu_spin` 1.5 to 2.5 | 1.03 to 1.13; 2.3 to 2.4 | held |
+| S1 | CUDA `block` at 1, 5, 20 ms: 1.0 to 1.5, 1.3 to 3, 1.5 to 4 | `lior` 1.1, 1.5, 4.5; `lior2` 1.0, 1.2, 1.8 (7B) | `lior` at 20 ms above |
+| S1 | CUDA `gpu_warm` 1.3 or less at every gap | held on the 7B slice, 3.1 and 3.5 on the 1.5B slice at 20 ms | missed on the small slice |
+| S1 | the two slices within 30 percent | the 1.5B slice is hit harder (up to 5.0 against 3.3) | missed |
+| S2 | M5 and `lior`: 3 to 5.5 ms per exchange | 4.15 to 5.16 | held |
+| S2 | the two hidden sizes within 15 percent | about 16 percent apart | at the edge |
+| S2 | 90th percentile of a round 1.05 to 1.4 of the median | 1.1 to 1.6 | above on some rounds |
+| S3 | one rank M5 26 to 29; `lior` 18 to 35; 7B M5 7.6 to 8.0 | 26.5 to 28.9; 29.3 to 34.8; 7.95 to 8.08 | held, 7B just above |
+| S3 | TP2 step 330 to 520 ms, 1.9 to 3.0 tok/s, the floor 50 to 75 percent | 425 to 432 ms, 2.16 to 2.24, 56 percent | held |
+| S3 | compute summed 3 to 6 times one rank | 6.5 | above |
+| S3 | piece against back to back: M5 3 to 5, `lior` 1.2 to 2 | 3.1 to 3.4; 3.3 to 4.4 | `lior` missed |
+| S3 | the clock lock works, 6 in 10 | it works | |
+| S3 | kept awake: the step shorter by 10 to 30 percent | 30 percent with the laptop alone locked, one run | at the edge, and not the run that was predicted |
+| S3 | the warmer costs 0 to 5 percent alone; holds the factor at 1.3 or less | no visible cost; 1.1 with no pause, not at a low duty | held only at a high rate |
+
+### 29.8 Misses and traps of mine
+
+- An ssh command that starts a server in the background on the far side hangs until the server ends, unless the server's input and output are redirected. My first floor run hung on this.
+- My own floor run used up the listener on `lior` that waited for `lior2` (the server takes one client and exits). After that my floors went to another port.
+- The first S3 table took the decode step from the critical compute. Fixed to the largest `total_ms` of a rank before any number was written to a record.
+- The first S4 table took the 7B reference row for the 1.5B rows. Fixed before the table was committed.
+- `s2/arfloor_m5_lior_h3584_t1.json` was written twice under one name. The first take (5.02 ms per exchange) exists only in the printed output.
+- One address of Lior's home appeared once in tool output through a masking mistake of mine. It is in no file of the repository.
+
+### 29.9 Not done, and why
+
+- Rung 4, the two CUDA laptops. `lior2` has no ssh and runs WSL2 in NAT mode. The coordinator must be on a host the operator reaches over a shell, and the control link from `lior` to `lior2` would need a router mapping or the relay on the Air across the internet. Said in block T before S3.
+- The floors of the pairs with `lior2` (29.4).
+- TP2 with both devices kept awake, and TP2 of the 7B model on this pair, plain and kept awake. The power fell at about 12:25. The Wi-Fi came back at 12:48 and fell again at about 12:54, in the second locked run. The M5 moved to a phone hotspot each time. `T6_15b_tp2_m5_lior_lgc_r2` ended with LinkLost, `lgc_r3` failed its preflight, and I stopped `T6_15b_tp2_m5_lior_awake_r1` before its first request. The three folders are kept and are not result rows.
+- A wired link: none exists here.
+- `arfloor` between the homes (29.4).
+
+### 29.10 The hosts at the end
+
+- `lior`: the GPU clock was still locked at 2100 MHz when the link fell (12:54), and I could not read it after that. At 13:33 the M5 is on the LAN of Ohad's home, so the day at Lior's home is over and nothing more can run on that link. The reset, `nvidia-smi -rgc` in an administrator PowerShell on `lior`, is a step for Ohad or Lior. It is not confirmed here. Left on `lior` by this part: `~/tp_close` (the tool, the shapes, the series files), the checkout at `5ee59a3`, 1.5 GB of 1.5B slices in `~/.nocturne/cache`, the run folders `~/.nocturne/runs/T6_*`. A rank process of the two dead runs may still be there; it could not be ended after the link fell.
+- `lior2`: `~/tp_close` from the pasted line of S1.
+- The M5: no engine process, warmer or listener of mine is left. The registry got the run observations of the runs, as every run writes them.
+- The Air: untouched by this part.

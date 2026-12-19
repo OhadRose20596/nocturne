@@ -72,3 +72,87 @@ What it does not show.
 - The planner did not plan this. It left the laptop out (its probe limit is 3 s, the laptop answers in 4.1 s), and it places the requester in the tracker's home, which was wrong today. The pipeline of three is the choice of 2026-12-12 with the laptop in place of gtx, by hand.
 - The comparison with the runs at home is loose: another day, the M5 on power there, and another third host.
 - Security is still deferred (ADR-009). The tracker's port was open to the internet for the day.
+
+## Work against latency (session 14 part 6, 2026-12-19, at Lior's home)
+
+The question: data centres prefer TP, yet in our runs every device spends more compute seconds per token in TP than in PP. Is the measurement wrong, or does the extra come from our setting?
+
+**The frame.**
+
+- Work is device seconds per token, summed over the devices. One machine needs W. Splitting does not remove work, so TP and PP both need about W at best. TP is not expected to need less.
+- Latency is the wall time per token of one request. In PP at one request in flight the devices take turns: about W plus the hops. In TP the devices work at once: about W / N plus the all-reduces, 57 per token.
+- A data centre uses TP inside a node because the same work finishes N times sooner and each device holds 1 / N of the weights. Its all-reduce of one hidden state takes 2 to 11 µs (sources in `docs/LEARNING_RESOURCES.md`).
+
+**The answer in five sentences.**
+
+1. TP needs more device seconds here because a device computes 57 small pieces per token with a wait of 4 to 20 ms between them, and after a wait of 1 to 10 ms its GPU has dropped its clock, so the next piece takes 3 to 5 times longer.
+2. This is measured with no network at all: on the M5 the clock falls from 1620 to 338 MHz, on Lior's RTX 2000 Ada from about 2000 to 210 MHz, and a piece that takes 1.3 ms back to back takes 4 ms after a wait.
+3. It is our setting and not TP: with no wait (TP2 on one M5) the work is 1.09 W, and when the laptop's GPU clock was locked its compute in a real TP2 run fell from 151 to 51 ms per token.
+4. On a fast link the extra goes away, because the wait is shorter than the time the clock takes to drop; the model puts the point where TP2 beats one machine at 0.33 ms per exchange for our engine and at 0.70 ms with the devices kept awake.
+5. A data centre sits a hundred times below that point, so there TP gives the same work in about half the time on two devices; on home Wi-Fi the link alone is more than half of the step, so the pipeline stays the right split for us.
+
+**The table.** W1, 320 tokens, medians. Latency per token is the time of the requests divided by their tokens, as one request sees it. Device seconds per token is the compute of all devices in the inference window divided by the tokens. A piece is a stretch of compute between two messages.
+
+Qwen2.5 7B bf16, against one rank on the M5:
+
+| configuration | runs | pieces per device per token | latency per token, ms | against one machine | device seconds per token, ms | against one machine |
+|---|---|---|---|---|---|---|
+| one machine (M5), part 2 | 3 | 1 | 126.8 | 1.00 | 126.8 | 1.00 |
+| one machine (M5), today | 3 | 1 | 124.9 | 0.99 | 124.9 | 0.99 |
+| PP3, 1 request in flight, home Wi-Fi (part 2) | 2 | 1 | 170.3 | 1.34 | 150.3 | 1.19 |
+| PP3, 3 requests in flight, home Wi-Fi (part 2) | 3 | 1 | 201.2 | 1.59 | 136.9 | 1.08 |
+| PP2, 1 request in flight, between homes (part 5) | 3 | 1 | 186.2 | 1.47 | 166.4 | 1.31 |
+| TP2 on one M5, loopback (rung 1) | 3 | 57 | 165.8 | 1.31 | 138.7 | 1.09 |
+| TP2, M5 and gtx, home Wi-Fi, 4.7 ms per exchange (rung 5) | 2 | 57 | 554.9 | 4.38 | 348.9 | 2.75 |
+| TP2, M5 and Air, home Wi-Fi, 17 ms per exchange (rung 3) | 3 | 57 | 1487.2 | 11.73 | 563.1 | 4.44 |
+| TP2, M5 and Air, between homes (part 5) | 1 | 57 | 873.5 | 6.89 | 447.6 | 3.53 |
+
+Qwen2.5 1.5B bf16, today, the M5 and Lior's laptop (RTX 2000 Ada) on his Wi-Fi, 4.2 ms per exchange, against one rank on the M5:
+
+| configuration | runs | pieces per device per token | latency per token, ms | against one machine | device seconds per token, ms | against one machine |
+|---|---|---|---|---|---|---|
+| one machine (M5) | 3 | 1 | 37.3 | 1.00 | 37.3 | 1.00 |
+| one machine (the laptop) | 3 | 1 | 29.7 | 0.80 | 29.6 | 0.79 |
+| TP2 on one M5, loopback (part 1) | 3 | 57 | 70.8 | 1.90 | 46.0 | 1.23 |
+| TP2, M5 and the laptop, equal shares | 3 | 57 | 462.0 | 12.39 | 241.4 | 6.47 |
+| the same, the laptop's GPU clock locked at its top | 1 | 57 | 325.6 | 8.73 | 149.0 | 3.99 |
+
+- With three requests in flight the pipeline needs 1.08 W of work and gives 14.6 tokens per second. That is the row that wins on work.
+- TP on one machine is close to W (1.09). TP over Wi-Fi needs 2.75 to 6.5 W. The extra grows with the wait, not with TP.
+- One run with the clock locked: the laptop's compute went from 151 to 51 ms per token, the step from 430 to 303 ms, the tokens identical. The M5's compute stayed at 93 ms, because nothing kept the M5 awake in that run.
+
+**The wait test (no network).** One slice of one layer, 500 pieces, a wait between pieces. Factor of the median piece against back to back:
+
+| device | slice | back to back | wait 1 ms | 5 ms | 20 ms | with tiny kernels during the wait |
+|---|---|---|---|---|---|---|
+| M5 | 7B | 1.30 ms | 2.9 | 3.1 | 3.3 | 1.0 |
+| M5 | 1.5B | 0.47 ms | 3.1 | 4.5 | 5.0 | 1.1 |
+| RTX 2000 Ada (laptop) | 7B | 1.1 ms | 1.1 | 1.5 | 4.5 | 1.3 |
+| RTX 2050 (second laptop) | 7B | 2.4 ms | 1.04 | 1.2 | 1.8 | 1.1 |
+| RTX 2000 Ada, clock locked | 7B | 1.1 ms | 1.0 | 1.3 | 1.6 | |
+
+A host thread that spins in place of sleeping removes the slowdown on the M5 only up to a wait of 1 ms, and not at all on the NVIDIA laptops. So the first cause is the GPU clock. On the M5 a separate process that issues tiny kernels holds the clock up for another process: 4.3 times becomes 1.1.
+
+**The chart.** `tp_close/s4/t3_chart.png`: the decode step against the time of one exchange, log scale, one panel per model.
+
+![decode step against the latency of the link](tp_close/s4/t3_chart.png)
+
+| at one exchange of | one machine | PP2, 1 in flight | TP2, our engine | TP2, devices kept awake | TP2, data centre engine |
+|---|---|---|---|---|---|
+| 0.005 ms (NVLink class) | 124 ms | 126 | 92 | 85 | 62 |
+| 0.05 ms (loopback) | 124 | 126 | 100 | 88 | 65 |
+| 0.2 ms (Thunderbolt) | 124 | 127 | 110 | 96 | 74 |
+| 4.7 ms (Wi-Fi) | 124 | 136 | 502 | 352 | 330 |
+| 18 ms (Wi-Fi) | 124 | 162 | 1278 | 1111 | 1088 |
+
+- Measured inputs: the step of one machine (124 ms), 57 all-reduces per token, the back to back piece (1.30 ms), the slowdown curve of the wait test, the fixed work around an all-reduce (0.18 ms, from rung 1), every point.
+- Assumed: two equal devices of the M5's class; the wait before a piece equals the time of one exchange; a data centre engine does the work W with no host copy and no gap; PP2 pays two hops and 2 ms per token.
+- The model against the runs: rung 5 within 1 percent (502 against 502 ms). Rung 3 and the run between homes are 15 to 18 percent above the line; their second device is the Air, which is slower than the M5. Today's 1.5B run is 18 percent above its line; the laptop's pieces slowed more in the run than in the wait test.
+- For the 1.5B model our engine never beats one machine, on any link: 57 pieces of 0.47 ms and the fixed work already cost more than the 37 ms of one machine. A half slice of a small layer costs more than half a layer.
+- The crossing was not seen on real hardware. No cable and no second GPU in one machine were at hand.
+
+**What is not shown.**
+
+- The pair of two CUDA laptops (rung 4) was not run. The second laptop has no shell access and cannot be dialed, and the coordinator must sit on the first rank's host.
+- TP2 with both devices kept awake, and TP2 of the 7B model on this pair, were not run: the home's power fell at about 12:25 and its Wi-Fi did not hold after that. The locked clock result is one run.
+- Why the host on the NVIDIA laptops takes longer to issue kernels after a wait, even with the clock locked (0.5 against 1.1 ms), is not found.
