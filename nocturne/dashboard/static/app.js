@@ -82,7 +82,7 @@ async function loadRuns(force) {
 async function loadPeers(hours = 24) { cache.peers = await api.get("/api/peers?hours=" + hours); return cache.peers; }
 const reachable = p => p.status && p.status.ok;
 
-let activeSubs = [], timers = [], lastActive = [];
+let activeSubs = [], timers = [], lastActive = [], cleanups = [];
 async function pollActive() {
   try { lastActive = (await api.get("/api/active")).active; } catch { return; }
   sideFoot();
@@ -780,7 +780,10 @@ async function pageRuns(main) {
     }
   }
   function paintBar() {
+    const two = [...picked];
     put(bar, picked.size ? [h("button", { type: "button", class: "btn", disabled: picked.size < 2, onclick: compare }, `Compare ${picked.size} run${picked.size > 1 ? "s" : ""}`),
+      h("button", { type: "button", class: "btn", disabled: picked.size !== 2, title: picked.size === 2 ? "Both timelines on one shared time axis, one above the other" : "Tick exactly two runs",
+        onclick: () => { location.hash = "#/pair/" + two.map(id => id.split("/").map(encodeURIComponent).join("/")).join("/"); } }, "Open on one time axis"),
       h("button", { type: "button", class: "ghost", onclick: () => { picked.clear(); draw(); } }, "Clear"),
       h("span", { class: "muted small" }, "Runs of the same experiment are averaged as one config. Runs that differ are set side by side.")]
       : h("span", { class: "muted small" }, "Tick two or more runs to compare them."));
@@ -908,18 +911,95 @@ async function pageRunDetail(main, session, runId) {
         h("div", { class: "row" }, r.files.filter(f => /\.(html|json|log|csv)$/.test(f)).map(f => h("a", { class: "btn", href: file(f), target: "_blank", rel: "noopener" }, f))))));
 }
 
+// Two runs on one time axis (docs/DASHBOARD.md section 14): both timelines share the axis and move together, and the bar on
+// top shows the part in view. The renderer is /lanes.js with opt.domain, opt.onView and opt.endLabel, as the published explorer uses it.
+async function pagePair(main, sa, ra, sb, rb) {
+  const ids = [[sa, ra], [sb, rb]];
+  const runs = await Promise.all(ids.map(([s, r]) => api.get(`/api/runs/${encodeURIComponent(s)}/${encodeURIComponent(r)}`)));
+  const bad = runs.findIndex(r => r.error);
+  if (bad >= 0) { main.append(head("Run not found", `${ids[bad].join("/")} has no record.`, h("a", { class: "btn", href: "#/runs" }, "All runs"))); return; }
+  const fmt = v => v >= 1000 ? `${(v / 1000).toFixed(v >= 100000 ? 0 : v >= 10000 ? 1 : 2)} s` : `${v.toFixed(v >= 10 ? 0 : 2)} ms`;
+  const track = h("div", { class: "axis-track", title: "The part of the time axis in view. Drag it to move, click the track to jump." }), thumb = h("div", { class: "axis-thumb" }), txt = h("span", { class: "muted small" });
+  track.append(thumb);
+  const panels = ids.map(() => ({ tl: null, d: null, req: null, box: h("div"), tab: h("div", { class: "scroll" }), info: h("p", { class: "muted small" }), pick: h("span") }));
+  let dom = [0, 1], view = [0, 1], syncing = false;
+  const go = (a, b) => { const p = panels.find(x => x.tl); if (p) p.tl.setView(a, b); };
+  const zoomBy = k => { const c = (view[0] + view[1]) / 2, half = (view[1] - view[0]) * k / 2; go(c - half, c + half); };
+  const moveBy = k => { const d = (view[1] - view[0]) * k; go(view[0] + d, view[1] + d); };
+  function setNav(v) {
+    view = v.slice(); const d = dom[1] - dom[0] || 1;
+    thumb.style.left = (100 * (v[0] - dom[0]) / d) + "%"; thumb.style.width = (100 * (v[1] - v[0]) / d) + "%";
+    txt.textContent = `in view ${fmt(v[0])} to ${fmt(v[1])} of ${fmt(dom[1])}`;
+  }
+  function sync(v, self) {
+    setNav(v);
+    if (syncing) return;
+    syncing = true; panels.forEach(p => { if (p !== self && p.tl) p.tl.setView(v[0], v[1]); }); syncing = false;
+  }
+  const ends = () => panels.filter(p => p.d).map(p => p.d.lanes.domain[1]);
+  function mount() {
+    const got = panels.filter(p => p.d);
+    if (!got.length) return;
+    dom = [0, Math.max(...ends())]; setNav(dom);
+    panels.forEach((p, i) => {
+      if (!p.d) return;
+      const r = runs[i], whole = p.d.req == null, end = p.d.lanes.domain[1];
+      p.info.textContent = `Shown: ${p.d.scope}. ` + (whole ? `${int(r.tokens_out)} tokens in ${fmt(end)}` + (r.tokens_out && end ? `, ${(r.tokens_out / (end / 1000)).toFixed(2)} tokens per second over the window.` : ".")
+        : `This run has ${int(p.d.spans)} recorded spans, so it is drawn one request at a time: its axis starts where that request starts.`);
+      put(p.pick, select([...(p.d.spans > p.d.limit ? [] : [["", "Whole run"]]), ...p.d.requests.map(q => [String(q), "Request " + q])], p.d.req == null ? "" : String(p.d.req), v => load(i, v), { "aria-label": "Request of " + r.run_id }));
+      p.box.replaceChildren();
+      p.tl = Lanes.mount(p.box, p.d.lanes, { domain: dom, view: dom, endLabel: whole ? `all ${int(r.tokens_out)} tokens done: ${fmt(end)}` : `request ${p.d.req} done: ${fmt(end)}`, onView: v => sync(v, p) });
+      Lanes.table(p.tab, p.d.table);
+    });
+  }
+  async function load(i, req) {
+    const [s, r] = ids[i], p = panels[i];
+    put(p.box, h("p", { class: "muted small" }, "Reading the recorded timeline. A long TP run takes some seconds."));
+    const d = await api.get(`/api/runs/${encodeURIComponent(s)}/${encodeURIComponent(r)}/lanes` + (req != null && req !== "" ? `?req=${req}` : ""));
+    if (d.error) { p.d = null; p.tl = null; put(p.box, h("div", { class: "empty" }, String(d.error))); put(p.tab); put(p.pick); p.info.textContent = ""; }
+    else p.d = d;
+    mount();
+  }
+  const btn = (label, fn) => h("button", { type: "button", onclick: fn }, label);
+  main.append(head("Two runs on one time axis", "Both timelines share the axis and move together. The dashed line marks where a run has finished. The bar shows the part in view.",
+      h("a", { class: "btn", href: "#/runs" }, "All runs")),
+    h("div", { class: "axis-nav" }, btn("Zoom in", () => zoomBy(.5)), btn("Zoom out", () => zoomBy(2)), btn("Earlier", () => moveBy(-.5)), btn("Later", () => moveBy(.5)),
+      btn("Whole time axis", () => go(dom[0], dom[1])), btn("Up to the faster run's end", () => { const e = ends(); if (e.length) go(0, Math.min(...e) * 1.04); }), track, txt),
+    h("div", { class: "stack" }, panels.map((p, i) => { const r = runs[i];
+      return h("section", { class: "card stack" }, h("header", null, h("div", null,
+          h("h2", null, h("a", { class: "mono", href: `#/runs/${r.session}/${r.run_id}` }, r.run_id), " ", outcomePill(r.outcome)),
+          h("p", null, `${when(r.ts)} · ${shortModel(r.model)} · ${r.mode} · ${r.hosts.join(", ") || NA} · ${ms(r.ms_per_step)} per decode step` + (r.net ? " · net mode" : "")), p.info), p.pick),
+        p.box, h("h3", { class: "small" }, "Seconds per device, and bytes at both ends of every link (the whole run)"), p.tab); })));
+  let dr = null;
+  track.addEventListener("pointerdown", ev => {
+    const bb = track.getBoundingClientRect(), d = dom[1] - dom[0], t = dom[0] + (ev.clientX - bb.left) / bb.width * d;
+    if (ev.target !== thumb) { const half = (view[1] - view[0]) / 2; go(t - half, t + half); }
+    dr = { x: ev.clientX, v: view.slice(), w: bb.width, d }; try { track.setPointerCapture(ev.pointerId); } catch (e) { /* a pointer that cannot be captured still drags */ }
+  });
+  track.addEventListener("pointermove", ev => { if (!dr) return; const dt = (ev.clientX - dr.x) / dr.w * dr.d; go(dr.v[0] + dt, dr.v[1] + dt); });
+  const up = () => { dr = null; }; track.addEventListener("pointerup", up); track.addEventListener("pointercancel", up);
+  const keys = ev => {
+    if (/^(SELECT|INPUT|TEXTAREA|BUTTON)$/.test(ev.target.tagName)) return;
+    if (ev.key === "+" || ev.key === "=") zoomBy(.5); else if (ev.key === "-") zoomBy(2);
+    else if (ev.key === "ArrowLeft") moveBy(-.2); else if (ev.key === "ArrowRight") moveBy(.2); else return;
+    ev.preventDefault();
+  };
+  addEventListener("keydown", keys); cleanups.push(() => removeEventListener("keydown", keys));
+  load(0, null); load(1, null);
+}
+
 // ---- router ----------------------------------------------------------------------------------------------------------------------
 const NAV = [["overview", "Overview"], ["workers", "Workers"], ["connect", "Connect a device"], ["run", "New run"], ["runs", "Runs"]];
 function navCounts(reload) {
   const paint = () => {
-    const page = (location.hash.split("/")[1] || "overview");
+    const at = (location.hash.split("/")[1] || "overview"), page = at === "pair" ? "runs" : at;
     const counts = { workers: cache.peers ? `${cache.peers.peers.filter(reachable).length}/${cache.peers.peers.length}` : "", runs: cache.runs ? String(cache.runs.length) : "" };
     document.getElementById("nav").replaceChildren(...NAV.map(([id, label]) => h("a", { href: "#/" + id, "aria-current": page === id ? "page" : null }, label, counts[id] ? h("span", { class: "count" }, counts[id]) : null)));
   };
   if (reload) loadPeers().then(paint); else paint();
 }
 async function render() {
-  timers.forEach(clearInterval); timers = []; activeSubs = []; hideTip();
+  timers.forEach(clearInterval); timers = []; activeSubs = []; cleanups.forEach(fn => fn()); cleanups = []; hideTip();
   const main = document.getElementById("main"), parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   const page = parts[0] || "overview";
   put(main, h("div", { class: "empty" }, "Loading."));
@@ -931,6 +1011,7 @@ async function render() {
     else if (page === "run") await pageRun(fresh);
     else if (page === "runs" && parts.length >= 3) await pageRunDetail(fresh, parts[1], parts[2]);
     else if (page === "runs") await pageRuns(fresh);
+    else if (page === "pair" && parts.length >= 5) await pagePair(fresh, parts[1], parts[2], parts[3], parts[4]);
     else fresh.append(head("Not found", "No such page.", h("a", { class: "btn", href: "#/overview" }, "Overview")));
   } catch (e) {
     put(fresh, head("Something failed", String(e.message || e)));

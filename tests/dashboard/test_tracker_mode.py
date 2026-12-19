@@ -399,3 +399,25 @@ def test_the_away_runs_of_part_5_are_in_the_index_with_their_paths():
     assert aw["AW_net_pp2_15b_relay_r1"]["network"]["path_counts"] == {"relay": 2}
     text = json.dumps(list(aw.values()))
     assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text) and "PUBLIC_ADDR" not in text
+
+
+# ---- the page script: what it asks the server and the renderer for (the actions themselves were checked in a browser) ----
+def test_the_page_script_opens_two_ticked_runs_on_one_time_axis_with_the_one_renderer():
+    js = (Path(runs.__file__).parent / "static" / "app.js").read_text()
+    assert '"Open on one time axis"' in js and "disabled: picked.size !== 2" in js and 'location.hash = "#/pair/"' in js
+    assert 'page === "pair" && parts.length >= 5' in js and "await pagePair(fresh, parts[1], parts[2], parts[3], parts[4])" in js
+    pair = js[js.index("async function pagePair"):js.index("// ---- router")]
+    assert "Lanes.mount(p.box, p.d.lanes, { domain: dom, view: dom, endLabel:" in pair and "onView: v => sync(v, p)" in pair
+    assert "dom = [0, Math.max(...ends())]" in pair and "/lanes" in pair and "axis-track" in pair and "axis-thumb" in pair
+    assert not re.search(r"#[0-9a-fA-F]{6}\b|rgba?\(", pair), "the view holds no color of its own"
+    css = (Path(runs.__file__).parent / "static" / "app.css").read_text()
+    rule = css[css.index(".axis-thumb"):].split("}")[0]
+    assert "var(--accent)" in rule and not re.search(r"#[0-9a-fA-F]{3,6}\b", rule)
+
+
+def test_the_page_script_shows_tracker_mode_and_never_the_address_the_tracker_saw_a_host_at():
+    js = (Path(runs.__file__).parent / "static" / "app.js").read_text()
+    for text in ('"/api/tracker"', "trackerNote(tk)", "Read only. ", "Join through the tracker", "copyBtn(tk.line)", "paintAgents(n.tracker)", '"Links between the hosts"',
+                 '"Agent online"', '"Check code"', "networkCard(r.network)", 'shipped: ["", "Weights shipped"]', "through the tracker"):
+        assert text in js, text
+    assert "observed" not in js and "why_read_only" in js
