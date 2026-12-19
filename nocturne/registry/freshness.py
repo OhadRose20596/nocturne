@@ -117,6 +117,34 @@ def link_stale(rec: dict, now: float, max_age_s: float = LINK_MAX_AGE_S) -> list
     return time_rules(rec, now) + ([f"older than {max_age_s / 3600:.0f} hours"] if t is None or now - t > max_age_s else [])
 
 
+SELF_TOL = 0.15             # the slope of a kind and its one layer time may differ by this part of the layer
+FIXED_MS = 5.0              # and by this much: the fixed part of a step was under 4 ms on every device measured
+ALONE_TOL = 0.5             # two timings of the same one layer step may differ by this part of the smaller
+
+
+def contradictions(profile: dict) -> list:
+    """What a profile says against itself, as text. Empty: nothing, or it holds no raw times to compare.
+    The benchmark times one layer (raw_ms decode_1) and three (decode_3). decode_ms is the slope, and the fixed part of
+    a step is what is left of decode_1: the same small code for every kind. A kind whose one layer time and slope
+    differ by more than SELF_TOL of the layer and by more than FIXED_MS was timed while something else moved (memory
+    that did not fit, another process): the slope is then not the time of a layer. alone_ms is a second timing of the
+    one layer step of the first kind. A row that contradicts itself is written not valid and is not read (store.py)."""
+    out = []
+    kinds = profile.get("kinds") if isinstance(profile.get("kinds"), list) else []
+    for i, k in enumerate(kinds):
+        raw = k.get("raw_ms") if isinstance(k, dict) and isinstance(k.get("raw_ms"), dict) else {}
+        t1, per = _num(raw.get("decode_1")), _num(k.get("decode_ms")) if isinstance(k, dict) else None
+        if t1 is None or per is None or t1 <= 0:
+            continue
+        if abs(t1 - per) > max(SELF_TOL * t1, FIXED_MS):
+            out.append(f"kind {i + 1}: one layer took {t1:.1f} ms and the slope from one layer to three gives {per:.1f} ms per layer")
+    first = kinds[0].get("raw_ms") if kinds and isinstance(kinds[0], dict) and isinstance(kinds[0].get("raw_ms"), dict) else {}
+    t1, alone = _num(first.get("decode_1")), _num(profile.get("alone_ms"))
+    if t1 and alone and abs(t1 - alone) > max(ALONE_TOL * min(t1, alone), FIXED_MS):
+        out.append(f"the one layer step took {t1:.1f} ms in the slope test and {alone:.1f} ms alone")
+    return out
+
+
 def state(rec: dict | None, reasons: list | None = None) -> str:
     """fresh, stale or missing."""
     return "missing" if rec is None else ("stale" if reasons else "fresh")

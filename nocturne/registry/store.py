@@ -17,6 +17,9 @@ CATALOG = "catalog"                 # the host name the shapes of the fixed test
 DEFAULT_PATH = "~/.nocturne/registry.sqlite"
 
 
+NOT_VALID = "not valid, the profile contradicts itself: "
+
+
 class AliasConflict(ValueError):
     """A name of the registry belongs to one machine. A row of another machine under that name is refused."""
 
@@ -86,6 +89,9 @@ class Registry:
     def put_profile(self, host: str, shape_key: str, mode: str, profile: dict, source: str = "agent", **kw) -> int:
         if kw.get("valid", True):
             self.check_machine(host, profile.get("host"), "profile")
+            why = freshness.contradictions(profile)
+            if why:                 # kept as a row, never read: the fixed test still owes this shape
+                kw = dict(kw, valid=False, note=NOT_VALID + "; ".join(why))
         return self._put("profile", host, f"{shape_key}|{mode}", profile, source, **kw)
 
     def put_device_summary(self, host: str, summary: dict, source: str = "agent", **kw) -> int:
@@ -147,11 +153,12 @@ class Registry:
         return {r["host"]: dict(r["body"], _t=r["t"], _source=r["source"]) for r in self._newest("host")}
 
     def get_profiles(self, hosts, shape_key: str, modes=None) -> dict:
-        """{host: {mode: profile}} for one shape. Each profile carries _t and _source."""
+        """{host: {mode: profile}} for one shape. Each profile carries _t and _source. A row that contradicts itself
+        (freshness.contradictions; written before that check existed) is not read."""
         out: dict = {}
         for r in self._newest("profile", hosts, self._like(shape_key) + "|%"):
             mode = r["key"].split("|", 1)[1]
-            if modes is None or mode in modes:
+            if (modes is None or mode in modes) and not freshness.contradictions(r["body"]):
                 out.setdefault(r["host"], {})[mode] = dict(r["body"], _t=r["t"], _source=r["source"])
         return out
 
@@ -185,11 +192,13 @@ class Registry:
         return [dict(r["body"], _t=r["t"], _key=r["key"]) for r in self._newest("observation", [host], like)]
 
     def host_profiles(self, host: str) -> dict:
-        """{(shape key, mode): profile} of everything the host has a valid profile for."""
+        """{(shape key, mode): profile} of everything the host has a valid profile for. A row that contradicts itself
+        is not one: the planner does not read it, an estimate does not rest on it, and the fixed test owes it."""
         out = {}
         for r in self._newest("profile", [host]):
             key, _, mode = r["key"].rpartition("|")
-            out[(key, mode)] = dict(r["body"], _t=r["t"], _source=r["source"])
+            if not freshness.contradictions(r["body"]):
+                out[(key, mode)] = dict(r["body"], _t=r["t"], _source=r["source"])
         return out
 
     def wanted(self, host: str, compute_sha256: str | None = None, now: float | None = None, only=None, device: str | None = None,
@@ -246,7 +255,8 @@ class Registry:
 
         return {"host": host, "inventory": body, "t": inv[0]["t"], "source": inv[0]["source"],
                 "profiles": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)),
-                              "stale": self.stale_reasons(rec(r), now, compute_sha256=compute_sha256, inventory=body)} for r in prof],
+                              "stale": [NOT_VALID + "; ".join(w) for w in [freshness.contradictions(r["body"])] if w]
+                              + self.stale_reasons(rec(r), now, compute_sha256=compute_sha256, inventory=body)} for r in prof],
                 "links": [{"key": r["key"], "t": r["t"], "source": r["source"], "measured": freshness.measured_at(rec(r)), "rtt_ms": r["body"].get("rtt_ms"), "mb_per_s": r["body"].get("mb_per_s"), "failed": r["body"].get("failed"),
                            "stale": freshness.link_stale(rec(r), now)} for r in links],
                 "probe": self.probe(host),

@@ -491,3 +491,41 @@ def test_h4_a_failed_probe_is_kept_and_is_not_a_link(reg):
     assert reg.get_links(["m5", "pc"], by_path=True)["m5 -> pc"]["lan"]["failed"] == "connection refused"
     st = reg.host_state("m5")
     assert [k["failed"] for k in st["links"]] == ["connection refused", None]
+
+
+# ---- part 7, D1b 5: a profile that contradicts itself -----------------------------------------------------------------
+GTX_32B_Q6K = {"host": "gtx-pc", "kinds": [{"layers": [0], "qtypes": None, "decode_ms": 50.85, "prefill_ms": 2.0,
+                                            "raw_ms": {"decode_1": 406.7, "decode_3": 508.4, "prefill_1": 229.0, "prefill_3": 718.9}}],
+               "step_ms": 355.83, "alone_ms": 178.5, "head_ms": 1.0, "embed_ms": 0.1}       # the row gtx holds; by hand the layer took 137 and 145 ms
+M5_32B_Q6K = {"host": "M5-Mac", "kinds": [{"layers": [0], "qtypes": None, "decode_ms": 393.15, "prefill_ms": 2.0,
+                                           "raw_ms": {"decode_1": 380.8, "decode_3": 1167.1, "prefill_1": 382.8, "prefill_3": 1143.2}}],
+              "step_ms": 0.0, "alone_ms": 376.83, "head_ms": 1.0, "embed_ms": 0.1}
+M5_05B_BF16 = {"kinds": [{"layers": [0], "decode_ms": 0.35, "prefill_ms": 0.1, "raw_ms": {"decode_1": 1.1, "decode_3": 1.9}}], "step_ms": 0.79, "alone_ms": 0.89}
+
+
+def test_d1b5_a_profile_whose_slope_and_one_layer_time_disagree_contradicts_itself():
+    from nocturne.registry import freshness
+    why = freshness.contradictions(GTX_32B_Q6K)
+    assert why == ["kind 1: one layer took 406.7 ms and the slope from one layer to three gives 50.9 ms per layer",
+                   "the one layer step took 406.7 ms in the slope test and 178.5 ms alone"]
+    assert freshness.contradictions(M5_32B_Q6K) == [] and freshness.contradictions(M5_05B_BF16) == []     # a small layer: the fixed part is most of the step
+    assert freshness.contradictions({"kinds": [{"decode_ms": 5.0}], "alone_ms": 9.0}) == []                 # no raw times: no claim
+    slow_first = dict(M5_32B_Q6K, kinds=[dict(M5_32B_Q6K["kinds"][0], decode_ms=196.59, raw_ms={"decode_1": 152.6, "decode_3": 545.8})], alone_ms=148.14)
+    assert len(freshness.contradictions(slow_first)) == 1          # three layers cost more than three times one: the slope is above the layer
+
+
+def test_d1b5_a_contradicting_profile_is_written_not_valid_and_never_read(reg):
+    reg.put_profile("gtx", "k32", "default", dict(GTX_32B_Q6K, decode_note="older, sane", kinds=M5_32B_Q6K["kinds"], alone_ms=376.83, step_ms=0.0))
+    reg.put_profile("gtx", "k32", "default", GTX_32B_Q6K, source="agent@x")
+    row = reg.history("gtx")[0]
+    assert row["valid"] is False and row["note"].startswith("not valid, the profile contradicts itself: kind 1: one layer took 406.7 ms")
+    assert reg.host_profiles("gtx")[("k32", "default")]["decode_note"] == "older, sane"     # the older valid row is still the record
+
+
+def test_d1b5_a_row_written_before_the_check_is_not_read_and_the_state_says_why(reg):
+    reg.put_host({"host": "gtx", "hostname": "gtx-pc", "device": "cuda:0"})
+    reg._put("profile", "gtx", "k32|default", GTX_32B_Q6K, "enroll")                       # as the registry holds it today: a valid row
+    reg.put_profile("gtx", "k7|default".split("|")[0], "default", M5_32B_Q6K | {"host": "gtx-pc"})
+    assert set(reg.host_profiles("gtx")) == {("k7", "default")} and reg.get_profiles(["gtx"], "k32") == {}
+    said = {p["key"]: p["stale"] for p in reg.host_state("gtx")["profiles"]}
+    assert said["k32|default"][0].startswith("not valid, the profile contradicts itself: kind 1") and not said["k7|default"]

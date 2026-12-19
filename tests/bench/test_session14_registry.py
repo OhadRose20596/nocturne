@@ -881,3 +881,21 @@ def test_d1b4_the_link_probe_of_a_fresh_plan_uses_a_port_of_the_run_range():
     assert seen and RUN_PORTS[0] <= seen[0] <= RUN_PORTS[1] and linkprofile.PORT == enroll.LINK_PORT
     assert linkprofile.measure_pair.__defaults__[0] == linkprofile.PORT
     assert f"--port {linkprofile.PORT}" in linkprofile.__doc__ and "50068" not in linkprofile.__doc__
+
+
+# ---- part 7, D1b 5: the planner does not read a profile that contradicts itself -------------------------------------------------
+def test_d1b5_the_planner_measures_again_where_the_record_contradicts_itself(tmp_path):
+    """gtx held 32B Q6_K at 50.9 ms per layer; its own one layer time was 406.7 ms, and by hand the layer took 137 and 145."""
+    reg, measured = Registry(str(tmp_path / "r.sqlite")), []
+    bad = kinds_profile(SHAPE, 0.05)
+    bad["kinds"][0]["raw_ms"] = {"decode_1": 8 * bad["kinds"][0]["decode_ms"], "decode_3": 10 * bad["kinds"][0]["decode_ms"]}
+    reg._put("profile", "gtx", f"{KEY}|default", bad, "enroll")      # a valid row, written before the check existed
+
+    def measure(h):
+        measured.append(h)
+        return kinds_profile(SHAPE, 0.15)
+
+    raw, _, src = regplan.registry_profiles(reg, ["gtx"], {"gtx": "cuda"}, SHAPE, "m7", time.time(), True, measure, QUIET)
+    assert measured == ["gtx"] and src["gtx"]["source"] == "fresh" and raw["gtx"]["kinds"][0]["decode_ms"] == pytest.approx(3 * bad["kinds"][0]["decode_ms"])
+    with pytest.raises(RuntimeError, match="gtx has no record for the shape"):               # --no-checks: nothing is measured, the bad row is not a record
+        regplan.registry_profiles(Registry(str(tmp_path / "r.sqlite")), ["gtx"], {"gtx": "cuda"}, prof.shape_of(Q15B), "m15", time.time(), True, None, QUIET)
