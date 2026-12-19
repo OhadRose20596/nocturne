@@ -208,3 +208,25 @@ Known when writing: C4 gave 1.14 tokens per second, above my range of 0.52 to 0.
 ### C3, a note written 10:19, before any run of C3
 
 The planner ran once (`away/plan_c3.out`, 6.2 s, exit code 3). It left `lior` out: the light probe through the agent did not end inside its limit of 3 s (it takes 4.1 s on that machine, measured right after). With two hosts and these budgets nothing fits. Its table names the pair m5 and air as a LAN link, which is the wrong home, as predicted. So the placement is by hand: the choice of 2026-12-12 with `lior` in place of `gtx` (`placements/AW_pp3_7b_m5_air_lior.yaml`), three runs at K 3, the K recommended on 2026-12-12. This is not a planner's choice of today. The predictions of the block above for the paths, the shipping and the rate at K 3 stand unchanged.
+
+## Block T: the TP question at Lior's home (part 6, `06_TP_CLOSE.md`)
+
+### S1 (T1: a wait between two pieces, on one device, no network), written 2026-12-19 11:25, before any series
+
+Known when writing. `VERIFY.md` 24.4: per all-reduce against back to back, the M5 2.8 to 3.1 times with waits of 13 to 20 ms, 2.0 times at 3.8 ms, 1.3 times at 0.16 ms; gtx 2.8 to 4.1 times; one `nvidia-smi` reading of 683 of 1911 MHz during a TP run. `lior` idle today: state P4, 1455 MHz. **A smoke test of the tool already ran on the M5** (1.5B slice, 60 pieces, two gaps, two modes), so the M5 rows below are not blind: `block` at 5 ms (it waited 6.3 ms) gave a piece of 1.42 ms against 0.46 back to back (3.1 times; issue 0.57 against 0.09, sync 0.83 against 0.36), and `gpu_warm` at 5 ms gave 0.54 against 0.54. `cpu_spin` was not run anywhere. Nothing ran on `lior` or `lior2`.
+
+A piece is the compute between two all-reduces: half a layer at share 0.5. The factor is the median piece time against gap 0 in the same mode.
+
+| device | number | prediction | why |
+|---|---|---|---|
+| M5 (mps) | `block`, factor at 1, 5, 20 ms | 1.3 to 2.0, 2.5 to 3.5, 2.5 to 4.5 | the smoke test and 24.4 |
+| M5 | `cpu_spin`, factor at 5 and 20 ms | 1.5 to 2.5: the issue part back to 1.0 to 1.3, the sync part still 1.5 to 2.5 | a host that polls stays on a fast core; the GPU still idles |
+| M5 | `gpu_warm`, every gap | 1.2 or less | the smoke test |
+| M5 | which side | both; the device part is the larger in milliseconds | sync rose by 0.47 ms and issue by 0.47 ms in the smoke test, so this row is close to a coin flip |
+| lior (RTX 2000 Ada), lior2 (RTX 2050), cuda in WSL2 | `block`, factor at 1, 5, 20 ms | 1.0 to 1.5, 1.3 to 3, 1.5 to 4 | laptop GPUs step their clocks down when idle; gtx showed 2.8 to 4.1 inside runs |
+| the same | `cpu_spin`, factor at 20 ms | 1.3 to 3.5, so not removed | the cause is the GPU clock |
+| the same | `gpu_warm`, every gap | 1.3 or less | the device never idles |
+| the same | `clocks.sm` in `block` at 5 ms and more against gap 0 | lower by 20 percent or more; in `gpu_warm` within 10 percent of gap 0 | the reading of part 2 |
+| all three | the slowdown exists with no network at all | yes | the wait is all it needs |
+| 7B slice against 1.5B slice | the same factors within 30 percent; the 7B piece is 2 to 4 times longer in milliseconds | the cause is the gap, not the size |
+| what would surprise | a CUDA laptop with no slowdown in `block`; `gpu_warm` that does not remove it; `cpu_spin` that removes all of it on CUDA | |
